@@ -1,3 +1,4 @@
+use crate::panels::resolve_bg;
 use crate::quad::{QuadTrait, TripleLayerQuadAllocator, TripleLayerQuadAllocatorTrait};
 use crate::termwindow::render::{
     resolve_fg_color_attr, same_hyperlink, update_next_frame_time, ClusterStyleCache,
@@ -148,6 +149,7 @@ impl crate::TermWindow {
                 window_is_transparent: params.window_is_transparent,
                 reverse_video: params.dims.reverse_video,
                 shape_key: &params.shape_key,
+                panel: params.panel.as_ref(),
             };
 
             let (shaped, invalidate_on_hover) = self.build_line_element_shape(params)?;
@@ -209,6 +211,15 @@ impl crate::TermWindow {
                 &params.config,
                 &Default::default(),
             );
+
+            // Inside a panel the colors become ink before reverse video
+            // swaps them, so a reversed cell reads as a dark block.
+            let (fg_color, bg_color, bg_is_default) = match &params.panel {
+                Some(panel) => {
+                    panel.ink(fg_color, resolve_bg(attrs.background(), &params.palette))
+                }
+                None => (fg_color, bg_color, bg_is_default),
+            };
 
             let (bg_color, bg_is_default) = {
                 let mut fg = fg_color;
@@ -462,7 +473,6 @@ impl crate::TermWindow {
             };
 
             // TODO: remember logical/visual mapping for selection
-            #[allow(unused_variables, unused_assignments)]
             let mut phys_cell_idx = cluster.first_cell_idx;
 
             // Pre-decrement by the cluster width when doing RTL,
@@ -477,6 +487,12 @@ impl crate::TermWindow {
 
             for info in glyph_info.iter() {
                 let glyph = &info.glyph;
+                // A glyph whose first cell is hidden in its panel (Ben's `❯`
+                // marker) is not drawn; its cells keep their place.
+                let hidden = params
+                    .panel
+                    .as_ref()
+                    .map_or(false, |panel| panel.hidden.contains(&phys_cell_idx));
 
                 if params.use_pixel_positioning
                     && params.left_pixel_x + cluster_x_pos + glyph.x_advance.get() as f32
@@ -527,7 +543,7 @@ impl crate::TermWindow {
                         }
                     }
 
-                    if let Some(texture) = texture {
+                    if let Some(texture) = texture.filter(|_| !hidden) {
                         // TODO: clipping, but we can do that based on pixels
 
                         let pos_x = cluster_x_pos
@@ -691,10 +707,7 @@ impl crate::TermWindow {
                         }
                     }
                 }
-                #[allow(unused_assignments)]
-                {
-                    phys_cell_idx += info.pos.num_cells as usize;
-                }
+                phys_cell_idx += info.pos.num_cells as usize;
                 visual_cell_idx += info.pos.num_cells as usize;
                 cluster_x_pos += if params.use_pixel_positioning {
                     glyph.x_advance.get() as f32 * width_scale
@@ -806,6 +819,14 @@ impl crate::TermWindow {
                     &params.config,
                     style,
                 );
+                // Inside a panel the colors become ink before reverse video
+                // swaps them, as in the background pass.
+                let (fg_color, bg_color, bg_is_default) = match params.panel {
+                    Some(panel) => {
+                        panel.ink(fg_color, resolve_bg(attrs.background(), &params.palette))
+                    }
+                    None => (fg_color, bg_color, bg_is_default),
+                };
                 let (fg_color, bg_color, bg_is_default) = {
                     let mut fg = fg_color;
                     let mut bg = bg_color;
@@ -855,7 +876,14 @@ impl crate::TermWindow {
                 let glyph_color = fg_color;
                 let underline_color = match attrs.underline_color() {
                     ColorAttribute::Default => fg_color,
-                    c => resolve_fg_color_attr(&attrs, c, &params.palette, &params.config, style),
+                    c => {
+                        let color =
+                            resolve_fg_color_attr(&attrs, c, &params.palette, &params.config, style);
+                        match params.panel {
+                            Some(panel) => panel.ink(color, None).0,
+                            None => color,
+                        }
+                    }
                 };
 
                 let (bg_r, bg_g, bg_b, _) = bg_color.tuple();

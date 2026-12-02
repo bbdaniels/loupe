@@ -1,4 +1,5 @@
 use crate::colorease::ColorEase;
+use crate::panels::PanelLine;
 use crate::customglyph::{BlockKey, *};
 use crate::glyphcache::{CachedGlyph, GlyphCache};
 use crate::quad::{
@@ -72,6 +73,8 @@ pub struct LineQuadCacheKey {
     pub cursor: Option<CursorProperties>,
     pub reverse_video: bool,
     pub password_input: bool,
+    /// The pop panel the line is drawn in, if any.
+    pub panel: Option<PanelLine>,
 }
 
 pub struct LineQuadCacheValue {
@@ -90,6 +93,7 @@ pub struct LineToElementParams<'a> {
     pub window_is_transparent: bool,
     pub reverse_video: bool,
     pub shape_key: &'a Option<LineToEleShapeCacheKey>,
+    pub panel: Option<&'a PanelLine>,
 }
 
 #[derive(Debug, Hash, PartialEq, Eq, Clone)]
@@ -97,6 +101,8 @@ pub struct LineToEleShapeCacheKey {
     pub shape_hash: [u8; 16],
     pub composing: Option<(usize, String)>,
     pub shape_generation: usize,
+    /// The pop panel the line is drawn in, if any: its colors are remapped.
+    pub panel: Option<PanelLine>,
 }
 
 pub struct LineToElementShapeItem {
@@ -168,6 +174,9 @@ pub struct RenderScreenLineParams<'a> {
     pub render_metrics: RenderMetrics,
     pub shape_key: Option<LineToEleShapeCacheKey>,
     pub password_input: bool,
+    /// The pop panel the line is drawn in: colors become ink and the
+    /// hidden columns draw no glyphs. `None` draws the line as it is.
+    pub panel: Option<PanelLine>,
 }
 
 #[derive(Debug, Hash, PartialEq, Eq, Clone)]

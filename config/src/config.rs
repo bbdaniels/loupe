@@ -784,6 +784,11 @@ pub struct Config {
     #[dynamic(default)]
     pub use_box_model_render: bool,
 
+    /// Loupe: draw the turns of a Claude Code session as pop panels, in
+    /// panes that Lua marks with the user variable `LOUPE_PANELS=1`.
+    #[dynamic(default)]
+    pub loupe_panels: bool,
+
     /// When true, watch the config file and reload it automatically
     /// when it is detected as changing.
     #[dynamic(default = "default_true")]

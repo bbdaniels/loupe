@@ -6,7 +6,10 @@
 //! yet used.
 #![allow(dead_code)]
 
+use classify::RowPlan;
 use std::collections::HashMap;
+use std::ops::Range;
+use termwiz::color::LinearRgba;
 use wezterm_term::color::{ColorAttribute, ColorPalette};
 use wezterm_term::Line;
 
@@ -70,6 +73,59 @@ pub enum PanelKind {
     PromptBox,
 }
 
+/// How a row inside a panel is drawn: what the panel holds, the fill its
+/// colors are remapped against, and the model columns whose glyphs are not
+/// drawn.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PanelLine {
+    pub kind: PanelKind,
+    pub fill: Rgb,
+    pub hidden: Range<usize>,
+}
+
+impl PanelLine {
+    /// The colors of a cell inside the panel, before reverse video is
+    /// applied. `fg` is the resolved foreground and `bg` the resolved
+    /// background, `None` for the default. Returns the foreground as ink, the
+    /// background, and whether the background is left undrawn so the panel's
+    /// fill shows (it is then the fill itself, for anything that compares a
+    /// glyph against its background).
+    pub fn ink(&self, fg: LinearRgba, bg: Option<Rgb>) -> (LinearRgba, LinearRgba, bool) {
+        let (.., alpha) = fg.tuple();
+        let ink = to_linear(colors::ink_fg(to_rgb(fg), self.fill)).mul_alpha(alpha);
+        match colors::ink_bg(bg) {
+            Some(tint) => (ink, to_linear(tint), false),
+            None => (ink, to_linear(self.fill), true),
+        }
+    }
+}
+
+/// The panel line of a row plan, `None` for a row in no panel.
+pub fn panel_line_for(plan: &RowPlan) -> Option<PanelLine> {
+    let kind = plan.panel?;
+    let fill = match kind {
+        PanelKind::Ben => BEN_FILL,
+        PanelKind::Claude | PanelKind::PromptBox => CLAUDE_FILL,
+    };
+    Some(PanelLine {
+        kind,
+        fill,
+        hidden: plan.hidden.clone(),
+    })
+}
+
+fn to_linear((r, g, b): Rgb) -> LinearRgba {
+    LinearRgba::with_srgba(r, g, b, 255)
+}
+
+/// Back to sRGB bytes. `LinearRgba::to_srgb` misplaces the threshold of the
+/// sRGB curve and lifts dark colors (#373737 comes back as #7e7e7e), so this
+/// goes through `srgba_pixel`, which the renderer's own table backs.
+fn to_rgb(color: LinearRgba) -> Rgb {
+    let (r, g, b, _) = color.srgba_pixel().as_rgba();
+    (r, g, b)
+}
+
 /// One screen row as the classifier reads it: one entry per cell.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowView {
@@ -84,14 +140,7 @@ impl RowView {
         let mut text = vec![' '; line.len()];
         let mut bg = vec![None; line.len()];
         for cell in line.visible_cells() {
-            let attr = cell.attrs().background();
-            let color = match attr {
-                ColorAttribute::Default => None,
-                other => {
-                    let (r, g, b, _) = palette.resolve_bg(other).to_srgb_u8();
-                    Some((r, g, b))
-                }
-            };
+            let color = resolve_bg(cell.attrs().background(), palette);
             // One cell, one entry: the first character of the cell's
             // grapheme stands for it, so a combining mark, variation selector
             // or joined sequence never moves the columns after it. A wide
@@ -117,6 +166,18 @@ impl RowView {
     /// The column of the last cell that is not a space.
     pub fn last_nonblank(&self) -> Option<usize> {
         self.text.iter().rposition(|c| *c != ' ')
+    }
+}
+
+/// A cell background as the classifier and the ink remap read it: `None` for
+/// the default background.
+pub fn resolve_bg(attr: ColorAttribute, palette: &ColorPalette) -> Option<Rgb> {
+    match attr {
+        ColorAttribute::Default => None,
+        other => {
+            let (r, g, b, _) = palette.resolve_bg(other).to_srgb_u8();
+            Some((r, g, b))
+        }
     }
 }
 
@@ -202,6 +263,56 @@ mod tests {
         v.insert("LOUPE_PANELS".into(), "1".into());
         assert!(panels_enabled(true, &v));
         assert!(!panels_enabled(false, &v));
+    }
+
+    #[test]
+    fn a_row_outside_a_panel_has_no_panel_line() {
+        assert_eq!(panel_line_for(&RowPlan::default()), None);
+    }
+
+    #[test]
+    fn a_panel_line_carries_its_fill_and_hidden_columns() {
+        let plan = |kind| RowPlan {
+            panel: Some(kind),
+            shift: 7,
+            hidden: 0..2,
+            skip: false,
+        };
+        let ben = panel_line_for(&plan(PanelKind::Ben)).unwrap();
+        assert_eq!(ben.kind, PanelKind::Ben);
+        assert_eq!(ben.fill, BEN_FILL);
+        assert_eq!(ben.hidden, 0..2);
+        assert_eq!(panel_line_for(&plan(PanelKind::Claude)).unwrap().fill, CLAUDE_FILL);
+        assert_eq!(panel_line_for(&plan(PanelKind::PromptBox)).unwrap().fill, CLAUDE_FILL);
+    }
+
+    #[test]
+    fn ink_turns_light_text_dark_and_lets_the_fill_show() {
+        let claude = panel_line_for(&RowPlan {
+            panel: Some(PanelKind::Claude),
+            ..RowPlan::default()
+        })
+        .unwrap();
+        let white = to_linear((0xff, 0xff, 0xff));
+        let (fg, bg, bg_is_default) = claude.ink(white, None);
+        assert_eq!(to_rgb(fg), INK);
+        assert_eq!(to_rgb(bg), CLAUDE_FILL);
+        assert!(bg_is_default);
+        // Ben's message background gives way to the fill.
+        assert!(claude.ink(white, Some(BEN_BG[0])).2);
+        // A diff background is kept as a pale tint, drawn.
+        let (_, tint, drawn_default) = claude.ink(white, Some((0x22, 0x5c, 0x2b)));
+        assert!(!drawn_default);
+        assert!(colors::contrast(INK, to_rgb(tint)) >= 4.5);
+    }
+
+    #[test]
+    fn colors_survive_the_linear_round_trip() {
+        for v in 0..=255u8 {
+            for c in [(v, 0, 0), (0, v, 0), (0, 0, v), (v, v, v)] {
+                assert_eq!(to_rgb(to_linear(c)), c);
+            }
+        }
     }
 
     #[test]

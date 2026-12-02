@@ -448,6 +448,10 @@ pub struct TermWindow {
 
     line_quad_cache: RefCell<LfuCache<LineQuadCacheKey, LineQuadCacheValue>>,
 
+    /// The pop panel layout of each pane classified as a Claude Code
+    /// session in the current frame; a pane with no panels has no entry.
+    pub panel_layouts: RefCell<HashMap<PaneId, crate::panels::classify::PanelLayout>>,
+
     last_status_call: Instant,
     cursor_blink_state: RefCell<ColorEase>,
     blink_state: RefCell<ColorEase>,
@@ -769,6 +773,7 @@ impl TermWindow {
                 &config,
             )),
             next_line_state_id: 0,
+            panel_layouts: RefCell::new(HashMap::new()),
             line_quad_cache: RefCell::new(LfuCache::new(
                 "line_quad_cache.hit.rate",
                 "line_quad_cache.miss.rate",

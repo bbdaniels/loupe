@@ -1,3 +1,5 @@
+use crate::panels::classify::classify_width;
+use crate::panels::{panel_line_for, panels_enabled, RowView};
 use crate::quad::{HeapQuadAllocator, QuadTrait, TripleLayerQuadAllocator};
 use crate::selection::SelectionRange;
 use crate::termwindow::box_model::*;
@@ -311,6 +313,34 @@ impl crate::TermWindow {
             pos.pane
                 .apply_hyperlinks(stable_range.clone(), &self.config.hyperlink_rules);
 
+            // Classify the visible rows of a pane marked as a Claude session.
+            // Rows are indexed from the top of the visible screen,
+            // `stable_range.start`, here and wherever the layout is read.
+            let layout = if panels_enabled(config.loupe_panels, &pos.pane.copy_user_vars()) {
+                let (first, lines) = pos.pane.get_lines(stable_range.clone());
+                let rows: Vec<RowView> = lines
+                    .iter()
+                    .map(|line| RowView::from_line(line, &palette))
+                    .collect();
+                // The visible range always starts where asked; if it did not,
+                // the row indices would not match, so draw no panels.
+                if first == stable_range.start {
+                    classify_width(&rows, dims.cols)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match layout {
+                Some(layout) => {
+                    self.panel_layouts.borrow_mut().insert(pane_id, layout);
+                }
+                None => {
+                    self.panel_layouts.borrow_mut().remove(&pane_id);
+                }
+            }
+
             struct LineRender<'a, 'b> {
                 term_window: &'a mut crate::TermWindow,
                 selrange: Option<SelectionRange>,
@@ -320,6 +350,8 @@ impl crate::TermWindow {
                 left_pixel_x: f32,
                 pos: &'a PositionedPane,
                 pane_id: PaneId,
+                /// The stable row of the classifier's row 0.
+                panel_top: StableRowIndex,
                 cursor: &'a StableCursorPosition,
                 palette: &'a ColorPalette,
                 default_bg: LinearRgba,
@@ -350,6 +382,7 @@ impl crate::TermWindow {
                 left_pixel_x,
                 pos,
                 pane_id,
+                panel_top: stable_range.start,
                 cursor: &cursor,
                 palette: &palette,
                 cursor_border_color,
@@ -375,6 +408,25 @@ impl crate::TermWindow {
                     line: &&mut Line,
                 ) -> anyhow::Result<()> {
                     let stable_row = stable_top + line_idx as StableRowIndex;
+
+                    // The row's plan in a pop panel layout; a pane with none,
+                    // or a row in no panel, draws as it always has.
+                    let plan = self
+                        .term_window
+                        .panel_layouts
+                        .borrow()
+                        .get(&self.pane_id)
+                        .and_then(|layout| {
+                            let idx = stable_row - self.panel_top;
+                            (idx >= 0).then(|| layout.row(idx as usize))
+                        });
+                    if plan.as_ref().map_or(false, |plan| plan.skip) {
+                        return Ok(());
+                    }
+                    let shift = plan.as_ref().map_or(0, |plan| plan.shift);
+                    let panel = plan.as_ref().and_then(panel_line_for);
+                    let cell_width = self.term_window.render_metrics.cell_size.width as f32;
+                    let left_pixel_x = self.left_pixel_x + shift as f32 * cell_width;
                     let selrange = self
                         .selrange
                         .map_or(0..0, |sel| sel.cols_for_row(stable_row, self.rectangular));
@@ -437,9 +489,10 @@ impl crate::TermWindow {
                         top_pixel_y: NotNan::new(self.top_pixel_y).unwrap()
                             + (line_idx + self.pos.top) as f32
                                 * self.term_window.render_metrics.cell_size.height as f32,
-                        left_pixel_x: NotNan::new(self.left_pixel_x).unwrap(),
+                        left_pixel_x: NotNan::new(left_pixel_x).unwrap(),
                         phys_line_idx: line_idx,
                         reverse_video: self.dims.reverse_video,
+                        panel: panel.clone(),
                     };
 
                     if let Some(cached_quad) =
@@ -484,6 +537,7 @@ impl crate::TermWindow {
                         } else {
                             None
                         },
+                        panel: panel.clone(),
                     };
 
                     let render_result = self
@@ -491,9 +545,11 @@ impl crate::TermWindow {
                         .render_screen_line(
                             RenderScreenLineParams {
                                 top_pixel_y: *quad_key.top_pixel_y,
-                                left_pixel_x: self.left_pixel_x,
-                                pixel_width: self.dims.cols as f32
-                                    * self.term_window.render_metrics.cell_size.width as f32,
+                                left_pixel_x,
+                                // A shifted row still ends at the pane's
+                                // right edge.
+                                pixel_width: self.dims.cols.saturating_sub(shift) as f32
+                                    * cell_width,
                                 stable_line_idx: Some(stable_row),
                                 line: &line,
                                 selection: selrange.clone(),
@@ -523,6 +579,7 @@ impl crate::TermWindow {
                                 render_metrics: self.term_window.render_metrics,
                                 shape_key: Some(shape_key),
                                 password_input,
+                                panel,
                             },
                             &mut TripleLayerQuadAllocator::Heap(&mut buf),
                         )
