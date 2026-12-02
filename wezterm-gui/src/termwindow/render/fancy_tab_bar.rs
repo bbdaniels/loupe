@@ -3,10 +3,10 @@ use crate::tabbar::{TabBarItem, TabEntry};
 use crate::termwindow::box_model::*;
 use crate::termwindow::render::corners::*;
 
+use crate::panels::{pt_to_px, to_linear, PLATE, TAB_PLATE_DX_PT, TAB_PLATE_DY_PT};
 use crate::termwindow::render::window_buttons::window_button_element;
 use crate::termwindow::{UIItem, UIItemType};
 use crate::utilsprites::RenderMetrics;
-use crate::panels::{pt_to_px, to_linear, PLATE, TAB_PLATE_DX_PT, TAB_PLATE_DY_PT};
 use ::window::RectF;
 use config::{Dimension, DimensionContext, TabBarColors};
 use std::rc::Rc;
@@ -179,7 +179,8 @@ impl crate::TermWindow {
                     text: new_tab_hover.fg_color.to_linear().into(),
                 })),
                 TabBarItem::Tab { active, .. } if active => element
-                    .zindex(tab_zindex)                    .vertical_align(tab_vertical_alignment)
+                    .zindex(tab_zindex)
+                    .vertical_align(tab_vertical_alignment)
                     .item_type(UIItemType::TabBar(item.item.clone()))
                     .margin(if is_bottom {
                         BoxDimension {
@@ -250,7 +251,8 @@ impl crate::TermWindow {
                             .into(),
                     }),
                 TabBarItem::Tab { .. } => element
-                    .zindex(tab_zindex)                    .vertical_align(tab_vertical_alignment)
+                    .zindex(tab_zindex)
+                    .vertical_align(tab_vertical_alignment)
                     .item_type(UIItemType::TabBar(item.item.clone()))
                     .margin(if is_bottom {
                         BoxDimension {

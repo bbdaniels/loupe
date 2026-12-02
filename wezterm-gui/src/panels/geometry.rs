@@ -201,9 +201,13 @@ mod tests {
         let l = classify(&screen("one-line")).unwrap();
         let r = panel_rects(&l, &grid, 46.);
         for w in r.windows(2) {
-            let lower_edge =
-                (w[0].plate.y + w[0].plate.h).max(w[0].outline.y + w[0].outline.h);
-            assert!(lower_edge < w[1].outline.y, "{:?} {:?}", w[0].kind, w[1].kind);
+            let lower_edge = (w[0].plate.y + w[0].plate.h).max(w[0].outline.y + w[0].outline.h);
+            assert!(
+                lower_edge < w[1].outline.y,
+                "{:?} {:?}",
+                w[0].kind,
+                w[1].kind
+            );
         }
     }
 

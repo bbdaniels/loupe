@@ -215,9 +215,7 @@ impl crate::TermWindow {
             // Inside a panel the colors become ink before reverse video
             // swaps them, so a reversed cell reads as a dark block.
             let (fg_color, bg_color, bg_is_default) = match &params.panel {
-                Some(panel) => {
-                    panel.ink(fg_color, resolve_bg(attrs.background(), &params.palette))
-                }
+                Some(panel) => panel.ink(fg_color, resolve_bg(attrs.background(), &params.palette)),
                 None => (fg_color, bg_color, bg_is_default),
             };
 
@@ -877,8 +875,13 @@ impl crate::TermWindow {
                 let underline_color = match attrs.underline_color() {
                     ColorAttribute::Default => fg_color,
                     c => {
-                        let color =
-                            resolve_fg_color_attr(&attrs, c, &params.palette, &params.config, style);
+                        let color = resolve_fg_color_attr(
+                            &attrs,
+                            c,
+                            &params.palette,
+                            &params.config,
+                            style,
+                        );
                         match params.panel {
                             Some(panel) => panel.ink(color, None).0,
                             None => color,

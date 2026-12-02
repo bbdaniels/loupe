@@ -15,9 +15,9 @@ use wezterm_term::Line;
 
 pub mod classify;
 pub mod colors;
-pub mod geometry;
 #[cfg(test)]
 mod fixtures;
+pub mod geometry;
 
 /// An opaque color as red, green and blue bytes.
 pub type Rgb = (u8, u8, u8);
@@ -191,10 +191,7 @@ pub fn pt_to_px(pt: f32, dpi: usize) -> f32 {
 /// Panels are drawn when the configuration switch is on and Lua has marked
 /// the pane with the user variable `LOUPE_PANELS=1`. The pane's user
 /// variables are read only when the switch is on.
-pub fn panels_enabled(
-    switch: bool,
-    user_vars: impl FnOnce() -> HashMap<String, String>,
-) -> bool {
+pub fn panels_enabled(switch: bool, user_vars: impl FnOnce() -> HashMap<String, String>) -> bool {
     switch && user_vars().get("LOUPE_PANELS").map(String::as_str) == Some("1")
 }
 
@@ -217,8 +214,10 @@ mod tests {
             let rows = fixtures::screen(name);
             assert_eq!(rows.len(), 40, "{}", name);
             assert!(
-                rows.iter().all(|r| r.text.len() == 120 && r.bg.len() == 120),
-                "{}", name
+                rows.iter()
+                    .all(|r| r.text.len() == 120 && r.bg.len() == 120),
+                "{}",
+                name
             );
         }
         assert_eq!(fixtures::screen("cutoff").len(), 20);
@@ -244,7 +243,9 @@ mod tests {
         let palette = ColorPalette::default();
         let row = RowView::from_line(&line, &palette);
         assert_eq!(row.text, ['a', '❤', ' ', 'b']);
-        let red = palette.resolve_bg(ColorAttribute::PaletteIndex(1)).to_srgb_u8();
+        let red = palette
+            .resolve_bg(ColorAttribute::PaletteIndex(1))
+            .to_srgb_u8();
         assert!(row.bg.iter().all(|b| *b == Some((red.0, red.1, red.2))));
         assert_eq!(row.last_nonblank(), Some(3));
     }
@@ -290,8 +291,14 @@ mod tests {
         assert_eq!(ben.kind, PanelKind::Ben);
         assert_eq!(ben.fill, BEN_FILL);
         assert_eq!(ben.hidden, 0..2);
-        assert_eq!(panel_line_for(&plan(PanelKind::Claude)).unwrap().fill, CLAUDE_FILL);
-        assert_eq!(panel_line_for(&plan(PanelKind::PromptBox)).unwrap().fill, CLAUDE_FILL);
+        assert_eq!(
+            panel_line_for(&plan(PanelKind::Claude)).unwrap().fill,
+            CLAUDE_FILL
+        );
+        assert_eq!(
+            panel_line_for(&plan(PanelKind::PromptBox)).unwrap().fill,
+            CLAUDE_FILL
+        );
     }
 
     #[test]

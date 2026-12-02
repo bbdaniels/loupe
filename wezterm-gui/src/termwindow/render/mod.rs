@@ -1,7 +1,7 @@
 use crate::colorease::ColorEase;
-use crate::panels::PanelLine;
 use crate::customglyph::{BlockKey, *};
 use crate::glyphcache::{CachedGlyph, GlyphCache};
+use crate::panels::PanelLine;
 use crate::quad::{
     HeapQuadAllocator, QuadAllocator, QuadImpl, QuadTrait, TripleLayerQuadAllocator,
     TripleLayerQuadAllocatorTrait,

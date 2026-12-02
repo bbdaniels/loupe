@@ -10,8 +10,8 @@ use crate::termwindow::render::{
 };
 use crate::termwindow::{ScrollHit, UIItem, UIItemType};
 use ::window::bitmaps::TextureRect;
-use ::window::RectF;
 use ::window::DeadKeyStatus;
+use ::window::RectF;
 use anyhow::Context;
 use config::VisualBellTarget;
 use mux::pane::{PaneId, WithPaneLines};

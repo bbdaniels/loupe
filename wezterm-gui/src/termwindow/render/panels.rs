@@ -3,9 +3,7 @@
 
 use crate::panels::classify::PanelLayout;
 use crate::panels::geometry::{self, dot_positions, panel_rects, Grid};
-use crate::panels::{
-    to_linear, PanelKind, BEN_FILL, CLAUDE_FILL, DOT_ALPHA, DOT_TINT, INK, PLATE,
-};
+use crate::panels::{to_linear, PanelKind, BEN_FILL, CLAUDE_FILL, DOT_ALPHA, DOT_TINT, INK, PLATE};
 use crate::quad::{QuadTrait, TripleLayerQuadAllocator, TripleLayerQuadAllocatorTrait};
 use ::window::RectF;
 use anyhow::Context;

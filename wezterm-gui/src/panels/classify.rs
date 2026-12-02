@@ -123,7 +123,9 @@ fn is_rule_row(row: &RowView, ncols: usize) -> bool {
 /// Where a dialog may begin: a full-width rule of `─`, or a full-width row
 /// of `▔` or `▁` (a picker's edge), which is never a prompt box rule.
 fn is_dialog_edge(row: &RowView, ncols: usize) -> bool {
-    is_rule_row(row, ncols) || is_full_width_of(row, ncols, '▔') || is_full_width_of(row, ncols, '▁')
+    is_rule_row(row, ncols)
+        || is_full_width_of(row, ncols, '▔')
+        || is_full_width_of(row, ncols, '▁')
 }
 
 /// A right-aligned hint, such as "◐ medium · /effort": its first nonblank
@@ -315,7 +317,11 @@ mod tests {
 
     fn row_of(text: &str, ncols: usize, bg: Option<Rgb>) -> RowView {
         RowView {
-            text: text.chars().chain(std::iter::repeat(' ')).take(ncols).collect(),
+            text: text
+                .chars()
+                .chain(std::iter::repeat(' '))
+                .take(ncols)
+                .collect(),
             bg: vec![bg; ncols],
         }
     }
@@ -529,7 +535,11 @@ mod tests {
     #[test]
     fn grey_row_without_prompt_marker_below_the_top_is_not_ben() {
         let row = RowView {
-            text: "  hello".chars().chain(std::iter::repeat(' ')).take(40).collect(),
+            text: "  hello"
+                .chars()
+                .chain(std::iter::repeat(' '))
+                .take(40)
+                .collect(),
             bg: vec![Some((55, 55, 55)); 40],
         };
         assert!(classify(&[plain_row("", 40), row]).is_none());

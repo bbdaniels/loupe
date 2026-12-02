@@ -587,8 +587,7 @@ impl RenderState {
     ) -> anyhow::Result<Self> {
         loop {
             let glyph_cache = RefCell::new(GlyphCache::new_gl(&context, fonts, atlas_size)?);
-            let result =
-                UtilSprites::new(&mut *glyph_cache.borrow_mut(), metrics, fonts.get_dpi());
+            let result = UtilSprites::new(&mut *glyph_cache.borrow_mut(), metrics, fonts.get_dpi());
             match result {
                 Ok(util_sprites) => {
                     let glyph_prog = match &context {
