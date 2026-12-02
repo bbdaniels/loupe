@@ -177,6 +177,11 @@ impl crate::TermWindow {
         self.ui_items.clear();
 
         let panes = self.get_panes_to_render();
+        // Drop the layouts of panes no longer painted (closed, or in another
+        // tab), so a pane that returns is never read against an old layout.
+        self.panel_layouts
+            .borrow_mut()
+            .retain(|id, _| panes.iter().any(|pos| pos.pane.pane_id() == *id));
         let focused = self.focused.is_some();
         let window_is_transparent =
             !self.window_background.is_empty() || self.config.window_background_opacity != 1.0;

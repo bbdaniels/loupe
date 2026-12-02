@@ -28,6 +28,16 @@ pub struct RowPlan {
     pub skip: bool,
 }
 
+/// The column in the terminal model of the cell drawn at viewport row `row`
+/// and column `drawn`. A pane with no layout, or a row above the viewport,
+/// gets the column unchanged.
+pub fn model_column_for(layout: Option<&PanelLayout>, row: i64, drawn: usize) -> usize {
+    match (layout, std::convert::TryFrom::try_from(row)) {
+        (Some(layout), Ok(row)) => layout.model_column(row, drawn),
+        _ => drawn,
+    }
+}
+
 /// The panels of one screen and the plan of each of its rows.
 #[derive(Clone, Debug)]
 pub struct PanelLayout {
@@ -527,6 +537,16 @@ mod tests {
         assert_eq!(l.model_column(r, s + 2), 2);
         assert_eq!(l.model_column(r, 0), 0);
         assert_eq!(l.model_column(l.zones[1].rows.start, 7), 7);
+    }
+
+    #[test]
+    fn model_column_for_is_the_identity_without_a_layout_or_row() {
+        let l = classify(&screen("one-line")).unwrap();
+        let r = l.zones[0].rows.start;
+        let s = l.row(r).shift;
+        assert_eq!(model_column_for(None, r as i64, s + 2), s + 2);
+        assert_eq!(model_column_for(Some(&l), r as i64, s + 2), 2);
+        assert_eq!(model_column_for(Some(&l), -1, 9), 9);
     }
 
     #[test]

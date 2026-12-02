@@ -38,6 +38,8 @@ impl crate::TermWindow {
         layers: &mut TripleLayerQuadAllocator,
     ) -> anyhow::Result<()> {
         if self.config.use_box_model_render {
+            // The box model path draws no panels, so no layout is current.
+            self.panel_layouts.borrow_mut().remove(&pos.pane.pane_id());
             return self.paint_pane_box_model(pos);
         }
 

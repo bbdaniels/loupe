@@ -876,6 +876,16 @@ impl super::TermWindow {
             }
         }
 
+        // A row shifted right in a pop panel was drawn away from its cells in
+        // the terminal model; map the drawn column back before the event is
+        // used for selection, hyperlinks or mouse reporting. A pane with no
+        // layout keeps its column.
+        column = crate::panels::classify::model_column_for(
+            self.panel_layouts.borrow().get(&pane.pane_id()),
+            row,
+            column,
+        );
+
         if capture_mouse {
             self.current_mouse_capture = Some(MouseCapture::TerminalPane(pane.pane_id()));
         }
