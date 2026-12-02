@@ -40,7 +40,8 @@
 //! the local copy and the pane it came from.
 //!
 //! A file a session sends Ben (Claude Code's SendUserFile) is printed as
-//! `[file]<path> (<size>)`. The path after that marker is a reference
+//! `[file]<path> (<size>)`, or `[image]<path> (<size>)` for an image. The
+//! path after that marker is a reference
 //! whatever its name ends in: it is the message that is read, not a list
 //! of file types. It is resolved, fetched and marked as the others are; an
 //! image among them previews as any image does, and any other file opens
@@ -473,8 +474,9 @@ fn join_rows(rows: &[RowCells], first: usize, last: usize) -> (Vec<char>, Vec<(u
     (chars, positions)
 }
 
-/// What Claude Code prints before the path of a file a session sent.
-const SENT_MARKER: &str = "[file]";
+/// What Claude Code prints before the path of a file a session sent:
+/// `[image]` for an image, `[file]` for any other (Claude Code 2.1.334).
+const SENT_MARKERS: [&str; 2] = ["[file]", "[image]"];
 /// Most rows the line of a sent file is read across.
 const MAX_SENT_ROWS: usize = 6;
 
@@ -505,27 +507,75 @@ impl SentPath {
     }
 }
 
-/// The index in `row` of the marker of a sent file's line: nothing but
-/// spaces and symbols before it, and a path (`/` or `~`) right after it,
-/// so a sentence that mentions the marker is not one.
-fn sent_marker_index(row: &RowCells) -> Option<usize> {
-    let marker: Vec<char> = SENT_MARKER.chars().collect();
+/// The marker of a sent file's line in `row`, with nothing but spaces and
+/// symbols before it, so a sentence that mentions the marker is not one:
+/// the index of its first char and of the char after it.
+fn marker_in(row: &RowCells) -> Option<(usize, usize)> {
     let chars = &row.chars;
-    if chars.len() <= marker.len() {
-        return None;
-    }
-    for m in 0..chars.len() - marker.len() {
+    for m in 0..chars.len() {
         if chars[m].is_alphanumeric() {
             return None;
         }
-        if chars[m..m + marker.len()] == marker[..] {
-            return match chars[m + marker.len()] {
-                '/' | '~' => Some(m),
-                _ => None,
-            };
+        for marker in SENT_MARKERS.iter() {
+            let marker: Vec<char> = marker.chars().collect();
+            if chars[m..].starts_with(&marker) {
+                return Some((m, m + marker.len()));
+            }
         }
     }
     None
+}
+
+fn starts_path(c: Option<&char>) -> bool {
+    matches!(c, Some('/') | Some('~'))
+}
+
+/// The index in `row` of the marker of a sent file's line whose path (`/`
+/// or `~`) follows the marker right after it.
+fn sent_marker_index(row: &RowCells) -> Option<usize> {
+    match marker_in(row) {
+        Some((m, after)) if starts_path(row.chars.get(after)) => Some(m),
+        _ => None,
+    }
+}
+
+/// Where the path of a sent file's line starts in `rows[r]`, and the row
+/// whose margin holds the marker. The marker sits in a column of its own
+/// left of the path; one too wide for it (`  › [image]` in ten cells)
+/// wraps there, leaving the `›` on the path's first row and the marker on
+/// the row under it:
+///
+/// ```text
+///   ›       /tmp/claude/scratchpa (868.4K
+/// [image]   d/shots/shot.png      B)
+/// ```
+fn sent_path_start(rows: &[RowCells], r: usize) -> Option<(usize, usize)> {
+    let row = &rows[r];
+    if let Some((_, after)) = marker_in(row) {
+        return if starts_path(row.chars.get(after)) {
+            Some((after, r))
+        } else {
+            None
+        };
+    }
+    let below = rows.get(r + 1)?;
+    let (_, after) = marker_in(below)?;
+    let rest = below.chars[after..]
+        .iter()
+        .position(|c| !c.is_whitespace())?;
+    if rest == 0 {
+        return None;
+    }
+    let path_col = below.cols[after + rest];
+    let start = row.cols.iter().position(|&col| col >= path_col)?;
+    let margin = &row.chars[..start];
+    let pointer =
+        margin.iter().any(|c| !c.is_whitespace()) && margin.iter().all(|c| !c.is_alphanumeric());
+    if pointer && row.cols[start] == path_col && starts_path(row.chars.get(start)) {
+        Some((start, r + 1))
+    } else {
+        None
+    }
 }
 
 /// True if `tail`, the chars after an opening parenthesis, reads as a size
@@ -572,8 +622,8 @@ pub fn find_sent_files(rows: &[RowCells]) -> Vec<Vec<SentPath>> {
     let mut found = vec![];
     for r in 0..rows.len() {
         let row = &rows[r];
-        let start = match sent_marker_index(row) {
-            Some(m) => m + SENT_MARKER.chars().count(),
+        let (start, marker_row) = match sent_path_start(rows, r) {
+            Some(found) => found,
             None => continue,
         };
         let mut end = row.chars.len();
@@ -620,7 +670,7 @@ pub fn find_sent_files(rows: &[RowCells]) -> Vec<Vec<SentPath>> {
             let mut k = r + 1;
             while k < rows.len() && k - r < MAX_SENT_ROWS && (path_open || !size_closed) {
                 let next = &rows[k];
-                if sent_marker_index(next).is_some() {
+                if k != marker_row && marker_in(next).is_some() {
                     break;
                 }
                 let mut margin_blank = true;
@@ -628,7 +678,7 @@ pub fn find_sent_files(rows: &[RowCells]) -> Vec<Vec<SentPath>> {
                 let mut size_piece = String::new();
                 for (&c, &col) in next.chars.iter().zip(&next.cols) {
                     if col < path_col {
-                        margin_blank = margin_blank && c.is_whitespace();
+                        margin_blank = margin_blank && (k == marker_row || c.is_whitespace());
                     } else if col < size_col {
                         piece.push((c, col));
                     } else {
@@ -2575,6 +2625,40 @@ mod test {
         assert!(sent(&["  [file] /tmp/x.pdf (9 bytes)"]).is_empty());
         assert!(sent(&["  [file]relative.pdf (9 bytes)"]).is_empty());
         assert!(sent(&["  [file]", "[file", ""]).is_empty());
+    }
+
+    #[test]
+    fn a_sent_image_whose_marker_wraps_under_its_path_is_read() {
+        // As Claude Code 2.1.334 drew a sent image on 2026-12-02 (Ben's
+        // screenshot): `  › [image]` is too wide for its column, so the
+        // marker wraps under the `›`, beside the path's second row.
+        let rows = [
+            "\u{25cf} After the fix",
+            "",
+            "  \u{203a}       /tmp/claude/scratchpa (868.4K",
+            "[image]   d/shots/shot6s.png    B)",
+            "",
+        ];
+        assert_eq!(
+            sent(&rows),
+            vec![vec![
+                "/tmp/claude/scratchpad/shots/shot6s.png".to_string(),
+                "/tmp/claude/scratchpa".to_string(),
+            ]]
+        );
+        let cells: Vec<RowCells> = rows.iter().map(|r| RowCells::from_str(r)).collect();
+        let whole = &find_sent_files(&cells)[0][0];
+        assert_eq!(whole.positions.first(), Some(&(2, 10)));
+        assert_eq!(whole.positions[21], (3, 10));
+        assert_eq!(whole.reference().kind, ReferenceKind::Image);
+        // On one row, as `[file]` is printed.
+        assert_eq!(
+            sent(&["  \u{203a} [image]/x/fig.png (9 KB)"]),
+            vec![vec!["/x/fig.png".to_string()]]
+        );
+        // Text above a marker that is not a pointer is not a path's first row.
+        assert!(sent(&["see       /tmp/x.png (9", "[image]   KB)"]).is_empty());
+        assert!(sent(&["          /tmp/x.png (9", "[image]   KB)"]).is_empty());
     }
 
     #[test]
