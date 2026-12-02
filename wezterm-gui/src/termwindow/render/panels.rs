@@ -38,16 +38,21 @@ impl crate::TermWindow {
         };
         let panels = panel_rects(layout, grid, pane_area.y);
 
-        for panel in &panels {
+        for (panel, zone) in panels.iter().zip(&layout.zones) {
             let fill = match panel.kind {
                 PanelKind::Ben => BEN_FILL,
                 PanelKind::Claude | PanelKind::PromptBox => CLAUDE_FILL,
             };
-            for (rect, color) in [
+            // A label set into a rule sits on a tag of the fill over the
+            // outline, so its text reads.
+            let tag = geometry::label_rect(zone, grid).map(|tag| (tag, fill));
+            for (rect, color) in std::array::IntoIter::new([
                 (panel.plate, PLATE),
                 (panel.outline, INK),
                 (panel.fill, fill),
-            ] {
+            ])
+            .chain(tag)
+            {
                 if let Some(rect) = clip(rect, pane_area) {
                     self.filled_rectangle(layers, 0, rect, to_linear(color))
                         .context("filled_rectangle")?

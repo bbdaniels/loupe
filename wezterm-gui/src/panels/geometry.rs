@@ -1,7 +1,7 @@
 //! Where the panels, their plates and the dots of the dot screen lie on the
 //! screen, in pixels (spec, "The look").
 
-use super::classify::PanelLayout;
+use super::classify::{PanelLayout, Zone};
 use super::{
     pt_to_px, PanelKind, DOT_GRID_PT, DOT_RADIUS_PT, OUTLINE_PT, PAD_X_PT, PAD_Y_PT, PLATE_DX_PT,
     PLATE_DY_PT,
@@ -62,22 +62,39 @@ pub struct PanelRects {
 }
 
 /// The rectangles of every zone of `layout`, in the layout's order.
-/// `pane_top` is the top of the pane's rectangle, where a panel open at the
-/// top begins.
+/// `pane_top` is the top of the pane's rectangle. A panel open at the top
+/// begins one pad above its first row, flat and with no top edge, so the
+/// strip of pane above it (under the tabs) keeps the project color.
+///
+/// Two zones with no blank row between them (a queued message and Claude's
+/// note under it) share one edge on the line between their rows: each fill
+/// stops half an outline short of it, and the upper plate stops there, so
+/// neither panel covers the other's text.
 pub fn panel_rects(layout: &PanelLayout, grid: &Grid, pane_top: f32) -> Vec<PanelRects> {
     let pad_x = grid.px(PAD_X_PT);
     let pad_y = grid.px(PAD_Y_PT);
     let outline_w = grid.px(OUTLINE_PT);
     let (plate_dx, plate_dy) = (grid.px(PLATE_DX_PT), grid.px(PLATE_DY_PT));
+    let zones = &layout.zones;
+    let touches = |upper: usize| {
+        zones.get(upper + 1).map_or(false, |next| {
+            zones[upper].kind != PanelKind::PromptBox
+                && next.kind != PanelKind::PromptBox
+                && zones[upper].rows.end == next.rows.start
+        })
+    };
 
-    layout
-        .zones
+    zones
         .iter()
-        .map(|zone| {
+        .enumerate()
+        .map(|(i, zone)| {
             let left = grid.col_left(zone.cols.start) - pad_x;
             let right = grid.col_left(zone.cols.end) + pad_x;
+            let shared_top = i > 0 && touches(i - 1);
+            let shared_bottom = touches(i);
             // The prompt box's outline sits on its two rule rows, through
-            // their vertical centers; every other panel pads its rows.
+            // their vertical centers; every other panel pads its rows, or
+            // meets its neighbor on a shared edge.
             let (top, bottom) = if zone.kind == PanelKind::PromptBox {
                 let half = grid.cell_h / 2.;
                 (
@@ -85,12 +102,18 @@ pub fn panel_rects(layout: &PanelLayout, grid: &Grid, pane_top: f32) -> Vec<Pane
                     grid.row_top(zone.rows.end.saturating_sub(1)) + half,
                 )
             } else {
-                (
-                    grid.row_top(zone.rows.start) - pad_y,
-                    grid.row_top(zone.rows.end) + pad_y,
-                )
+                let top = if shared_top {
+                    grid.row_top(zone.rows.start) + outline_w / 2.
+                } else {
+                    (grid.row_top(zone.rows.start) - pad_y).max(pane_top)
+                };
+                let bottom = if shared_bottom {
+                    grid.row_top(zone.rows.end) - outline_w / 2.
+                } else {
+                    grid.row_top(zone.rows.end) + pad_y
+                };
+                (top, bottom)
             };
-            let top = if zone.open_top { pane_top } else { top };
             let fill = RectF {
                 x: left,
                 y: top,
@@ -98,7 +121,7 @@ pub fn panel_rects(layout: &PanelLayout, grid: &Grid, pane_top: f32) -> Vec<Pane
                 h: bottom - top,
             };
             // A panel open at the top has no top edge: its outline and plate
-            // start at the pane top with the fill.
+            // start with the fill.
             let grow_up = if zone.open_top { 0. } else { outline_w };
             let outline = RectF {
                 x: fill.x - outline_w,
@@ -106,19 +129,21 @@ pub fn panel_rects(layout: &PanelLayout, grid: &Grid, pane_top: f32) -> Vec<Pane
                 w: fill.w + 2. * outline_w,
                 h: fill.h + grow_up + outline_w,
             };
-            let plate = if zone.open_top {
-                RectF {
-                    x: outline.x + plate_dx,
-                    y: outline.y,
-                    w: outline.w,
-                    h: outline.h + plate_dy,
-                }
+            let plate_top = if zone.open_top {
+                outline.y
             } else {
-                RectF {
-                    x: outline.x + plate_dx,
-                    y: outline.y + plate_dy,
-                    ..outline
-                }
+                outline.y + plate_dy
+            };
+            let plate_bottom = if shared_bottom {
+                outline.y + outline.h
+            } else {
+                outline.y + outline.h + plate_dy
+            };
+            let plate = RectF {
+                x: outline.x + plate_dx,
+                y: plate_top,
+                w: outline.w,
+                h: plate_bottom - plate_top,
             };
             PanelRects {
                 kind: zone.kind,
@@ -128,6 +153,20 @@ pub fn panel_rects(layout: &PanelLayout, grid: &Grid, pane_top: f32) -> Vec<Pane
             }
         })
         .collect()
+}
+
+/// Where the label set into a prompt box rule is drawn: a fill-colored tag
+/// over the outline, one pad wider than the label on each side.
+pub fn label_rect(zone: &Zone, grid: &Grid) -> Option<RectF> {
+    let (row, cols) = zone.label.as_ref()?;
+    let pad_x = grid.px(PAD_X_PT);
+    let left = grid.col_left(cols.start) - pad_x;
+    Some(RectF {
+        x: left,
+        y: grid.row_top(*row),
+        w: grid.col_left(cols.end) + pad_x - left,
+        h: grid.cell_h,
+    })
 }
 
 /// The centers of the dots of the dot screen over `area`: points of a grid
@@ -220,10 +259,52 @@ mod tests {
     }
 
     #[test]
-    fn open_top_reaches_the_pane_top() {
+    fn open_top_begins_one_pad_above_its_row_under_a_strip() {
         let grid = GRID;
         let l = classify(&screen("cutoff")).unwrap();
+        // Row 0 at 46, pad 3: the fill begins at 43, below a strip from 30.
+        let r = &panel_rects(&l, &grid, 30.)[0];
+        assert!((r.fill.y - 43.).abs() < 0.01);
+        assert_eq!(r.outline.y, r.fill.y);
+        assert_eq!(r.plate.y, r.fill.y);
+        // With no room above the row, it begins at the pane top.
         assert_eq!(panel_rects(&l, &grid, 46.)[0].fill.y, 46.);
+    }
+
+    #[test]
+    fn back_to_back_zones_share_an_edge_off_each_others_text() {
+        use crate::panels::classify::Zone;
+        let grid = GRID;
+        let mut l = classify(&screen("one-line")).unwrap();
+        // A queued message (rows 5..7) and Claude's note right under it.
+        l.zones = vec![
+            Zone {
+                kind: PanelKind::Ben,
+                rows: 5..7,
+                cols: 60..120,
+                open_top: false,
+                label: None,
+            },
+            Zone {
+                kind: PanelKind::Claude,
+                rows: 7..8,
+                cols: 0..120,
+                open_top: false,
+                label: None,
+            },
+        ];
+        let r = panel_rects(&l, &grid, 46.);
+        let line = 46. + 7. * 18.5;
+        for (rect, name) in [
+            (r[0].fill, "upper fill"),
+            (r[0].outline, "upper outline"),
+            (r[0].plate, "upper plate"),
+        ] {
+            assert!(rect.y + rect.h <= line + 1.26, "{} crosses row 7", name);
+        }
+        for (rect, name) in [(r[1].fill, "lower fill"), (r[1].outline, "lower outline")] {
+            assert!(rect.y >= line - 1.26, "{} crosses row 6", name);
+        }
     }
 
     #[test]

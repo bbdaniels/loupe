@@ -486,11 +486,11 @@ impl crate::TermWindow {
             for info in glyph_info.iter() {
                 let glyph = &info.glyph;
                 // A glyph whose first cell is hidden in its panel (Ben's `❯`
-                // marker) is not drawn; its cells keep their place.
-                let hidden = params
-                    .panel
-                    .as_ref()
-                    .map_or(false, |panel| panel.hidden.contains(&phys_cell_idx));
+                // marker, a labeled rule's `─`) is not drawn; its cells keep
+                // their place.
+                let hidden = params.panel.as_ref().map_or(false, |panel| {
+                    panel.hidden.iter().any(|r| r.contains(&phys_cell_idx))
+                });
 
                 if params.use_pixel_positioning
                     && params.left_pixel_x + cluster_x_pos + glyph.x_advance.get() as f32

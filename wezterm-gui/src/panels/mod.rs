@@ -81,7 +81,7 @@ pub enum PanelKind {
 pub struct PanelLine {
     pub kind: PanelKind,
     pub fill: Rgb,
-    pub hidden: Range<usize>,
+    pub hidden: Vec<Range<usize>>,
 }
 
 impl PanelLine {
@@ -284,13 +284,13 @@ mod tests {
         let plan = |kind| RowPlan {
             panel: Some(kind),
             shift: 7,
-            hidden: 0..2,
+            hidden: vec![0..2],
             skip: false,
         };
         let ben = panel_line_for(&plan(PanelKind::Ben)).unwrap();
         assert_eq!(ben.kind, PanelKind::Ben);
         assert_eq!(ben.fill, BEN_FILL);
-        assert_eq!(ben.hidden, 0..2);
+        assert_eq!(ben.hidden, vec![0..2]);
         assert_eq!(
             panel_line_for(&plan(PanelKind::Claude)).unwrap().fill,
             CLAUDE_FILL

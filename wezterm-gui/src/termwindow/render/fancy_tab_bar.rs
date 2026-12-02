@@ -561,7 +561,7 @@ impl crate::TermWindow {
         Ok(ui_items)
     }
 
-    /// Paints a pink plate behind each tab: the tab's box moved right and up
+    /// Paints a pink plate behind the active tab: its box moved right and up
     /// by the tab plate offsets, clipped to the bar so the upward offset
     /// never leaves it. The bar's content layer is the bar's own zindex plus
     /// that of its content row, one below the tabs, and the plates are
@@ -595,9 +595,10 @@ impl crate::TermWindow {
     }
 }
 
-/// The visible box (inside the margin) of every tab under `element`.
+/// The visible box (inside the margin) of the active tab under `element`,
+/// the only tab with a plate, so the tab in front is the one that pops.
 fn collect_tab_rects(element: &ComputedElement, out: &mut Vec<RectF>) {
-    if let Some(UIItemType::TabBar(TabBarItem::Tab { .. })) = &element.item_type {
+    if let Some(UIItemType::TabBar(TabBarItem::Tab { active: true, .. })) = &element.item_type {
         out.push(element.border_rect);
     }
     if let ComputedElementContent::Children(kids) = &element.content {

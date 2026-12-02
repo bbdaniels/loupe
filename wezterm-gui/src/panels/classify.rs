@@ -13,6 +13,9 @@ pub struct Zone {
     /// The turn continues above the top of the screen, so its panel has no
     /// top edge.
     pub open_top: bool,
+    /// A label set into one of the prompt box's rules, as Claude Code draws
+    /// a named session's name: its row and its columns.
+    pub label: Option<(usize, Range<usize>)>,
 }
 
 /// How one screen row is drawn.
@@ -22,8 +25,9 @@ pub struct RowPlan {
     pub panel: Option<PanelKind>,
     /// Columns the row's text is moved right on screen (display only).
     pub shift: usize,
-    /// Model columns not drawn (the `❯ ` or `! ` marker of Ben's first row).
-    pub hidden: Range<usize>,
+    /// Model columns not drawn (the `❯ ` or `! ` marker of Ben's first row,
+    /// the `─` of a labeled rule).
+    pub hidden: Vec<Range<usize>>,
     /// The row is not drawn at all (the rules of the prompt box).
     pub skip: bool,
 }
@@ -116,8 +120,31 @@ fn is_full_width_of(row: &RowView, ncols: usize, edge: char) -> bool {
 }
 
 /// A full-width rule of `─`: the prompt box's edges, or a dialog's top edge.
+/// A rule may carry a label set into it, as in `──── my session ─`.
 fn is_rule_row(row: &RowView, ncols: usize) -> bool {
-    is_full_width_of(row, ncols, '─')
+    rule_label(row, ncols).is_some()
+}
+
+/// For a rule row, the columns of the label set into it (`None` for a plain
+/// rule); `None` for any other row. A label is one run of other characters
+/// between `─`s, at most half the width.
+fn rule_label(row: &RowView, ncols: usize) -> Option<Option<Range<usize>>> {
+    let s = row.text.iter().position(|c| *c != ' ')?;
+    let e = row.text.iter().rposition(|c| *c != ' ')?;
+    if row.text[s] != '─' || row.text[e] != '─' || e + 1 - s < ncols.saturating_sub(2) {
+        return None;
+    }
+    let other = |c: &char| *c != '─';
+    match (
+        row.text[s..=e].iter().position(other),
+        row.text[s..=e].iter().rposition(other),
+    ) {
+        (None, _) | (_, None) => Some(None),
+        (Some(a), Some(b)) => {
+            let label = s + a..s + b + 1;
+            (label.len() <= ncols / 2).then(|| Some(label))
+        }
+    }
 }
 
 /// Where a dialog may begin: a full-width rule of `─`, or a full-width row
@@ -253,6 +280,7 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
                 // With no Ben turn above it and no header, the turn began
                 // above the screen, even when row 0 is blank.
                 open_top: at_top,
+                label: None,
             });
         }
     }
@@ -273,9 +301,9 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
                 shift: last_nonblank(r)
                     .map_or(0, |c| (ncols.saturating_sub(1)).saturating_sub(c + 1)),
                 hidden: if r == turn.start && !open_top {
-                    0..1
+                    vec![0..1]
                 } else {
-                    0..0
+                    vec![]
                 },
                 skip: false,
             };
@@ -285,15 +313,36 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
             rows: turn.clone(),
             cols: ncols - (width + 2).min(ncols)..ncols,
             open_top,
+            label: None,
         });
     }
 
     if let Some(pb) = &prompt_box {
+        // A rule is not drawn: the outline sits on it. A label set into a
+        // rule keeps its text, on a tag of its own over the outline.
+        let mut label = None;
         for r in pb.clone() {
-            plans[r] = RowPlan {
-                panel: Some(PanelKind::PromptBox),
-                skip: r == pb.start || r + 1 == pb.end,
-                ..RowPlan::default()
+            let rule = r == pb.start || r + 1 == pb.end;
+            let found = if rule {
+                rule_label(&rows[r], ncols).flatten()
+            } else {
+                None
+            };
+            plans[r] = match found {
+                Some(cols) => {
+                    let plan = RowPlan {
+                        panel: Some(PanelKind::PromptBox),
+                        hidden: vec![0..cols.start, cols.end..ncols],
+                        ..RowPlan::default()
+                    };
+                    label.get_or_insert((r, cols));
+                    plan
+                }
+                None => RowPlan {
+                    panel: Some(PanelKind::PromptBox),
+                    skip: rule,
+                    ..RowPlan::default()
+                },
             };
         }
         zones.push(Zone {
@@ -301,6 +350,7 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
             rows: pb.clone(),
             cols: 0..ncols,
             open_top: false,
+            label,
         });
     }
 
@@ -380,7 +430,7 @@ mod tests {
         assert_eq!(ben.rows.len(), 1);
         assert!(ben.cols.len() < 120 * 3 / 4);
         assert!(l.row(ben.rows.start).shift > 0);
-        assert_eq!(l.row(ben.rows.start).hidden, 0..1);
+        assert_eq!(l.row(ben.rows.start).hidden, vec![0..1]);
     }
 
     #[test]
@@ -433,6 +483,24 @@ mod tests {
         assert!(l.zones[0].rows.start > 0);
         assert!(!l.text_rows().is_empty());
         assert!(l.text_rows().contains(&1));
+    }
+
+    #[test]
+    fn a_labeled_rule_bounds_the_prompt_box_and_keeps_its_label() {
+        let n = 40;
+        let mut rows = streaming_screen();
+        // As Claude Code draws a named session: `──── my session ─`.
+        let label = format!("{} my session {}", "─".repeat(26), "─");
+        rows[4] = plain_row(&label, n);
+        let l = classify(&rows).unwrap();
+        assert_eq!(kinds(&l), vec![Ben, Claude, PromptBox]);
+        assert_eq!(l.zones[1].rows, 2..4);
+        let pb = &l.zones[2];
+        assert_eq!(pb.rows, 4..7);
+        assert_eq!(pb.label, Some((4, 26..38)));
+        assert!(!l.row(4).skip);
+        assert_eq!(l.row(4).hidden, vec![0..26, 38..n]);
+        assert!(l.row(6).skip);
     }
 
     #[test]
@@ -534,7 +602,7 @@ mod tests {
         assert_eq!(kinds(&l), [Ben, Ben]);
         assert_eq!(l.zones[0].rows, 0..2);
         assert_eq!(l.zones[1].rows, 2..3);
-        assert_eq!(l.row(2).hidden, 0..1);
+        assert_eq!(l.row(2).hidden, vec![0..1]);
     }
 
     #[test]
@@ -571,7 +639,7 @@ mod tests {
         assert!(ben.cols.start > 0 && ben.cols.end == 120);
         assert!(l.row(0).shift > 0);
         assert_eq!(l.row(0).panel, Some(Ben));
-        assert_eq!(l.row(0).hidden, 0..0);
+        assert_eq!(l.row(0).hidden, Vec::<Range<usize>>::new());
         assert!(!l.zones[1].open_top);
     }
 
@@ -592,7 +660,7 @@ mod tests {
         assert_eq!(l.zones[0].rows, 0..1);
         assert!(!l.zones[0].open_top);
         // The `!` is hidden as the `❯` is; the cell keeps it, so copy does.
-        assert_eq!(l.row(0).hidden, 0..1);
+        assert_eq!(l.row(0).hidden, vec![0..1]);
         assert_eq!(l.zones[2].rows, 4..7);
     }
 
