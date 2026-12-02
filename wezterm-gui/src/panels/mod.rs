@@ -11,6 +11,7 @@ use wezterm_term::color::{ColorAttribute, ColorPalette};
 use wezterm_term::Line;
 
 pub mod classify;
+pub mod colors;
 #[cfg(test)]
 mod fixtures;
 
