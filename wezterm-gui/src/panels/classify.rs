@@ -227,13 +227,21 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
 
     for (gap, at_top) in gaps {
         // Right-aligned hints just above the prompt box or a dialog are
-        // drawn plain, so the turn ends above them.
+        // drawn plain, so the turn ends above them, unless no blank row
+        // parts them from the turn: then the turn's bottom edge would cross
+        // their text, so they are drawn inside it.
         let at_edge = gap.end == transcript_end && transcript_end < n;
         let first = gap.clone().find(|&r| !blank[r]);
         let last = gap
             .clone()
             .rev()
-            .find(|&r| !blank[r] && !(at_edge && is_hint_row(&rows[r], ncols)));
+            .find(|&r| !blank[r] && !(at_edge && is_hint_row(&rows[r], ncols)))
+            .map(|mut last| {
+                while last + 1 < gap.end && !blank[last + 1] {
+                    last += 1;
+                }
+                last
+            });
         if let (Some(first), Some(last)) = (first, last) {
             for plan in &mut plans[first..=last] {
                 plan.panel = Some(PanelKind::Claude);
@@ -474,12 +482,14 @@ mod tests {
         assert!(rows[32].text.iter().position(|c| *c != ' ').unwrap() >= 60);
         let l = classify(&rows).unwrap();
         assert_eq!(l.row(32).panel, None);
-        // A hint with no blank row before the prompt box is plain too, and a
-        // left-aligned spinner row in the same place stays in the turn.
+        // A hint with no blank row between it and the turn is drawn inside
+        // the turn, so the turn's bottom edge does not cross its text
+        // (ruling 2026-12-02, from the Mac check: "6% until auto-compact").
         let mut rows = streaming_screen();
         rows[3] = plain_row(&format!("{:>40}", "◐ medium"), 40);
         let l = classify(&rows).unwrap();
-        assert_eq!(l.zones[1].rows, 2..3);
+        assert_eq!(l.zones[1].rows, 2..4);
+        assert_eq!(l.row(3).panel, Some(Claude));
     }
 
     #[test]
