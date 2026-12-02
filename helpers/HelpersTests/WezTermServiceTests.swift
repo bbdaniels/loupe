@@ -63,7 +63,8 @@ final class WezTermServiceTests: XCTestCase {
         XCTAssertEqual(WezTerm.sendTextArgs(paneId: 7), ["cli", "--no-auto-start", "send-text", "--pane-id", "7"])
         XCTAssertEqual(WezTerm.activatePaneArgs(paneId: 7), ["cli", "--no-auto-start", "activate-pane", "--pane-id", "7"])
         XCTAssertEqual(WezTerm.shellArgv("claude attach abc"),
-                       ["/bin/zsh", "-l", "-c", "source ~/.zshrc 2>/dev/null; unset CLAUDECODE; claude attach abc"])
+                       ["/bin/zsh", "-l", "-c", "source ~/.zshrc 2>/dev/null; unset CLAUDECODE; "
+                        + "/usr/bin/python3 ~/.config/wezterm/sessions.py --paint \"$PWD\" 2>/dev/null; claude attach abc"])
     }
 
     /// The WezTerm config opens a tab for every live iMac session that has no
@@ -122,7 +123,8 @@ final class WezTermServiceTests: XCTestCase {
     func testAMacBookGateSessionsTabRunsTheGatesAttach() {
         XCTAssertEqual(WezTerm.macGateAttachArgv(session: "rc-land-1118"),
                        ["/bin/zsh", "-l", "-c",
-                        "source ~/.zshrc 2>/dev/null; unset CLAUDECODE; exec tmux -L pi-gate attach -t '=rc-land-1118'"])
+                        "source ~/.zshrc 2>/dev/null; unset CLAUDECODE; " + WezTerm.paintCommand
+                        + "exec tmux -L pi-gate attach -t '=rc-land-1118'"])
         for bad in ["land-1118", "rc-", "rc-Land", "rc-a b", "rc-a;rm", "rc-" + String(repeating: "a", count: 41)] {
             XCTAssertNil(WezTerm.macGateAttachArgv(session: bad), bad)
         }

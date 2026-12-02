@@ -167,9 +167,22 @@ enum WezTerm {
     /// The argv of a tab running `command` in a login zsh, as any shell
     /// window would (PATH entries such as ~/.local/bin, which holds `claude`,
     /// live in ~/.zprofile), outside any Claude session's environment.
+    /// Before `command` it sets the tab's text and background to its
+    /// folder's project colors (`paintCommand`).
     static func shellArgv(_ command: String) -> [String] {
-        ["/bin/zsh", "-l", "-c", "source ~/.zshrc 2>/dev/null; unset CLAUDECODE; " + command]
+        ["/bin/zsh", "-l", "-c", "source ~/.zshrc 2>/dev/null; unset CLAUDECODE; " + paintCommand + command]
     }
+
+    /// Sets the tab's text color and its folder's project color as its
+    /// background, from the WezTerm config's one implementation of them
+    /// (bbdaniels/personal `deploy/mac/wezterm/sessions.py --paint`), before
+    /// anything else runs in it. Claude Code reads the terminal's colors once,
+    /// as it starts, and mixes its faint text from them; a Mac tab left in the
+    /// theme's colors until the config paints it a few seconds later drew that
+    /// text nearly invisible on the project color (Ben, 2026-12-02). The
+    /// config paints the same colors again, so nothing changes when it does;
+    /// without the script the tab starts as before.
+    static let paintCommand = "/usr/bin/python3 ~/.config/wezterm/sessions.py --paint \"$PWD\" 2>/dev/null; "
 
     /// One tab's dot as LoupeHUD lights it: the WezTerm pane, its tab's
     /// title, the session's `SessionLight` and working directory.
