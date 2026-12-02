@@ -22,10 +22,11 @@ pub mod geometry;
 /// An opaque color as red, green and blue bytes.
 pub type Rgb = (u8, u8, u8);
 
-/// Dark ink: text and outlines (#151515).
-pub const INK: Rgb = (0x15, 0x15, 0x15);
-/// Muted ink for the greys Claude Code draws (#6b6b6b).
-pub const INK_MUTED: Rgb = (0x6b, 0x6b, 0x6b);
+/// Dark ink: text and outlines (#000000; #151515 until Ben asked for
+/// "slightly darker text", 2026-12-02).
+pub const INK: Rgb = (0x00, 0x00, 0x00);
+/// Muted ink for the greys Claude Code draws (#505050; was #6b6b6b).
+pub const INK_MUTED: Rgb = (0x50, 0x50, 0x50);
 /// Fill of Claude's panels (#ffffff).
 pub const CLAUDE_FILL: Rgb = (0xff, 0xff, 0xff);
 /// Fill of Ben's panels (#ffe135).
