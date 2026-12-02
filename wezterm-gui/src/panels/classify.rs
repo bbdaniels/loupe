@@ -77,6 +77,11 @@ fn starts_with_marker(row: &RowView) -> bool {
     row.text.get(0) == Some(&'❯') && row.text.get(1) == Some(&' ')
 }
 
+/// The prompt box's input row: its first nonblank character is `❯`.
+fn starts_with_input_marker(row: &RowView) -> bool {
+    row.text.iter().find(|c| **c != ' ') == Some(&'❯')
+}
+
 /// The row's text, trimmed, is all `edge` and spans at least `ncols - 2`
 /// cells.
 fn is_full_width_of(row: &RowView, ncols: usize, edge: char) -> bool {
@@ -132,13 +137,16 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
     let n = rows.len();
     let blank: Vec<bool> = rows.iter().map(RowView::is_blank).collect();
 
-    // Ben turns: maximal runs of Ben rows whose first row starts with `❯ `.
+    // Ben turns: runs of Ben rows whose first row starts with `❯ `. A run
+    // also splits at every row starting with `❯ `, so two messages with no
+    // blank row between them are two turns.
     let mut ben_turns: Vec<Range<usize>> = Vec::new();
     let mut i = 0;
     while i < n {
         if is_ben_row(&rows[i], ncols) {
             let start = i;
-            while i < n && is_ben_row(&rows[i], ncols) {
+            i += 1;
+            while i < n && is_ben_row(&rows[i], ncols) && !starts_with_marker(&rows[i]) {
                 i += 1;
             }
             if starts_with_marker(&rows[start]) {
@@ -149,12 +157,15 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
         }
     }
 
-    // The prompt box: the last two rule rows and the rows between.
+    // The prompt box: the last pair of rule rows with no rule row between
+    // them whose first row between starts with `❯` (after leading spaces),
+    // and the rows between.
     let rules: Vec<usize> = (0..n).filter(|&i| is_rule_row(&rows[i], ncols)).collect();
-    let prompt_box = match rules.as_slice() {
-        [.., top, bottom] => Some(*top..*bottom + 1),
-        _ => None,
-    };
+    let prompt_box = rules
+        .windows(2)
+        .rev()
+        .find(|pair| pair[0] + 1 < pair[1] && starts_with_input_marker(&rows[pair[0] + 1]))
+        .map(|pair| pair[0]..pair[1] + 1);
 
     if ben_turns.is_empty() && prompt_box.is_none() {
         return None;
@@ -433,6 +444,51 @@ mod tests {
         rows[3] = plain_row(&format!("{:>40}", "◐ medium"), 40);
         let l = classify(&rows).unwrap();
         assert_eq!(l.zones[1].rows, 2..3);
+    }
+
+    #[test]
+    fn a_rule_in_claudes_reply_is_no_prompt_box() {
+        // Controller ruling: a pair of `─` rules is a prompt box only when
+        // the first row between them starts with `❯`. Here a full-width
+        // rule in Claude's reply and a dialog's top rule do not pair.
+        let n = 40;
+        let rows = vec![
+            ben_row("❯ hi", n),
+            plain_row("", n),
+            plain_row("● reply", n),
+            rule_row(n),
+            plain_row("● more", n),
+            plain_row("", n),
+            rule_row(n),
+            plain_row(" Bash command", n),
+            plain_row(" Do you want to proceed?", n),
+        ];
+        let l = classify(&rows).unwrap();
+        assert!(!kinds(&l).contains(&PromptBox));
+        assert_eq!(kinds(&l), [Ben, Claude]);
+        // The prompt box is still found below such a rule.
+        let mut rows = rows;
+        rows.truncate(6);
+        rows.extend([rule_row(n), plain_row("  ❯ ", n), rule_row(n)]);
+        let l = classify(&rows).unwrap();
+        assert_eq!(l.zones.last().unwrap().kind, PromptBox);
+        assert_eq!(l.zones.last().unwrap().rows, 6..9);
+    }
+
+    #[test]
+    fn adjacent_messages_are_two_ben_turns() {
+        // Controller ruling: a Ben run splits at every row starting `❯ `.
+        let n = 40;
+        let rows = vec![
+            ben_row("❯ one", n),
+            ben_row("  more of one", n),
+            ben_row("❯ two", n),
+        ];
+        let l = classify(&rows).unwrap();
+        assert_eq!(kinds(&l), [Ben, Ben]);
+        assert_eq!(l.zones[0].rows, 0..2);
+        assert_eq!(l.zones[1].rows, 2..3);
+        assert_eq!(l.row(2).hidden, 0..1);
     }
 
     #[test]
