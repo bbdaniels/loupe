@@ -77,17 +77,37 @@ fn starts_with_marker(row: &RowView) -> bool {
     row.text.get(0) == Some(&'❯') && row.text.get(1) == Some(&' ')
 }
 
-/// A full-width rule: the row's text, trimmed, is all `─` and spans at least
-/// `ncols - 2` cells.
-fn is_rule_row(row: &RowView, ncols: usize) -> bool {
+/// The row's text, trimmed, is all `edge` and spans at least `ncols - 2`
+/// cells.
+fn is_full_width_of(row: &RowView, ncols: usize, edge: char) -> bool {
     let start = row.text.iter().position(|c| *c != ' ');
     let end = row.text.iter().rposition(|c| *c != ' ');
     match (start, end) {
         (Some(s), Some(e)) => {
-            row.text[s..=e].iter().all(|c| *c == '─') && e + 1 - s >= ncols.saturating_sub(2)
+            row.text[s..=e].iter().all(|c| *c == edge) && e + 1 - s >= ncols.saturating_sub(2)
         }
         _ => false,
     }
+}
+
+/// A full-width rule of `─`: the prompt box's edges, or a dialog's top edge.
+fn is_rule_row(row: &RowView, ncols: usize) -> bool {
+    is_full_width_of(row, ncols, '─')
+}
+
+/// Where a dialog may begin: a full-width rule of `─`, or a full-width row
+/// of `▔` or `▁` (a picker's edge), which is never a prompt box rule.
+fn is_dialog_edge(row: &RowView, ncols: usize) -> bool {
+    is_rule_row(row, ncols) || is_full_width_of(row, ncols, '▔') || is_full_width_of(row, ncols, '▁')
+}
+
+/// A right-aligned hint, such as "◐ medium · /effort": its first nonblank
+/// column is at or beyond the middle of the pane.
+fn is_hint_row(row: &RowView, ncols: usize) -> bool {
+    row.text
+        .iter()
+        .position(|c| *c != ' ')
+        .map_or(false, |c| c >= ncols / 2)
 }
 
 /// The logo header is on screen when one of the first six rows holds `▐▛`.
@@ -141,12 +161,14 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
     }
 
     // Where the transcript ends: the prompt box, or with none, the first
-    // full-width rule after the last Ben turn (where a dialog begins).
+    // dialog edge after the last Ben turn (where a dialog begins).
     let transcript_end = match &prompt_box {
         Some(pb) => pb.start,
         None => {
             let after = ben_turns.last().map_or(0, |t| t.end);
-            rules.iter().copied().find(|&r| r >= after).unwrap_or(n)
+            (after..n)
+                .find(|&r| is_dialog_edge(&rows[r], ncols))
+                .unwrap_or(n)
         }
     };
 
@@ -169,8 +191,14 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
     let mut plans = vec![RowPlan::default(); n];
 
     for (gap, at_top) in gaps {
+        // Right-aligned hints just above the prompt box or a dialog are
+        // drawn plain, so the turn ends above them.
+        let at_edge = gap.end == transcript_end && transcript_end < n;
         let first = gap.clone().find(|&r| !blank[r]);
-        let last = gap.clone().rev().find(|&r| !blank[r]);
+        let last = gap
+            .clone()
+            .rev()
+            .find(|&r| !blank[r] && !(at_edge && is_hint_row(&rows[r], ncols)));
         if let (Some(first), Some(last)) = (first, last) {
             for plan in &mut plans[first..=last] {
                 plan.panel = Some(PanelKind::Claude);
@@ -372,6 +400,39 @@ mod tests {
         assert_eq!(kinds(&l), [Ben, Claude, Ben, Claude]);
         assert_eq!(l.zones[3].rows, 14..16);
         assert!(l.text_rows().contains(&33));
+    }
+
+    #[test]
+    fn picker_edge_ends_the_turn_above_it() {
+        // Controller ruling: a full-width `▔` row is a dialog edge. The
+        // /model picker begins at row 26, so Claude's turn ends at row 10.
+        let l = classify(&screen("picker")).unwrap();
+        assert_eq!(kinds(&l), [Ben, Claude]);
+        assert_eq!(l.zones[1].rows, 8..11);
+        assert!(l.text_rows().contains(&27) && l.text_rows().contains(&34));
+    }
+
+    #[test]
+    fn hints_above_the_prompt_box_are_plain() {
+        // Controller ruling: the right-aligned "◐ medium · /effort" at row
+        // 34 is no part of Claude's turn, which ends at its last reply row.
+        for name in ["one-line", "tmux"] {
+            let l = classify(&screen(name)).unwrap();
+            assert_eq!(l.zones[1].rows, 8..11, "{}", name);
+            assert_eq!(l.row(34).panel, None, "{}", name);
+            assert!(l.text_rows().contains(&34), "{}", name);
+        }
+        // "ctrl+g to edit in Vim" at row 32 is right-aligned and plain.
+        let rows = screen("multiline-paste");
+        assert!(rows[32].text.iter().position(|c| *c != ' ').unwrap() >= 60);
+        let l = classify(&rows).unwrap();
+        assert_eq!(l.row(32).panel, None);
+        // A hint with no blank row before the prompt box is plain too, and a
+        // left-aligned spinner row in the same place stays in the turn.
+        let mut rows = streaming_screen();
+        rows[3] = plain_row(&format!("{:>40}", "◐ medium"), 40);
+        let l = classify(&rows).unwrap();
+        assert_eq!(l.zones[1].rows, 2..3);
     }
 
     #[test]

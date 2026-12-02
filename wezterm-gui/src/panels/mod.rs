@@ -91,26 +91,17 @@ impl RowView {
                     Some((r, g, b))
                 }
             };
-            let mut column = cell.cell_index();
-            for ch in cell.str().chars() {
-                if column >= text.len() {
-                    break;
-                }
-                text[column] = ch;
-                let width = termwiz::cell::unicode_column_width(ch.encode_utf8(&mut [0; 4]), None);
-                for offset in 0..width.max(1) {
-                    if let Some(slot) = bg.get_mut(column + offset) {
-                        *slot = color;
-                    }
-                }
-                column += width.max(1);
+            // One cell, one entry: the first character of the cell's
+            // grapheme stands for it, so a combining mark, variation selector
+            // or joined sequence never moves the columns after it. A wide
+            // cell carries its background across its whole span.
+            let column = cell.cell_index();
+            if let Some(slot) = text.get_mut(column) {
+                *slot = cell.str().chars().next().unwrap_or(' ');
             }
-            // A cell with no text (blank) still carries its background.
-            if cell.str().is_empty() {
-                for offset in 0..cell.width().max(1) {
-                    if let Some(slot) = bg.get_mut(cell.cell_index() + offset) {
-                        *slot = color;
-                    }
+            for offset in 0..cell.width().max(1) {
+                if let Some(slot) = bg.get_mut(column + offset) {
+                    *slot = color;
                 }
             }
         }
@@ -173,6 +164,34 @@ mod tests {
             .find(|r| r.text.starts_with(&['❯', ' ']) && r.bg[0] == Some((55, 55, 55)))
             .expect("a Ben row");
         assert!(ben.bg.iter().filter(|b| **b == Some((55, 55, 55))).count() >= 60);
+    }
+
+    #[test]
+    fn a_grapheme_of_several_codepoints_is_one_cell() {
+        // "❤️" is a heart and a variation selector: two codepoints, one
+        // wide grapheme. The columns after it must stay in place.
+        let mut attrs = wezterm_term::CellAttributes::default();
+        attrs.set_background(ColorAttribute::PaletteIndex(1));
+        let line = Line::from_text("a❤️b", &attrs, termwiz::surface::SEQ_ZERO, None);
+        let palette = ColorPalette::default();
+        let row = RowView::from_line(&line, &palette);
+        assert_eq!(row.text, ['a', '❤', ' ', 'b']);
+        let red = palette.resolve_bg(ColorAttribute::PaletteIndex(1)).to_srgb_u8();
+        assert!(row.bg.iter().all(|b| *b == Some((red.0, red.1, red.2))));
+        assert_eq!(row.last_nonblank(), Some(3));
+    }
+
+    #[test]
+    fn tmux_paints_bens_rows_in_palette_237() {
+        let ben_bg = |name: &str| {
+            fixtures::screen(name)
+                .iter()
+                .find(|r| r.text.starts_with(&['❯', ' ']) && r.bg[0].is_some())
+                .map(|r| r.bg[0])
+                .expect("a Ben row")
+        };
+        assert_eq!(ben_bg("tmux"), Some((58, 58, 58)));
+        assert_eq!(ben_bg("tmux-truecolor"), Some((55, 55, 55)));
     }
 
     #[test]
