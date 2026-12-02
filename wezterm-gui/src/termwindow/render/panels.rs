@@ -10,17 +10,19 @@ use crate::quad::{QuadTrait, TripleLayerQuadAllocator, TripleLayerQuadAllocatorT
 use ::window::RectF;
 use anyhow::Context;
 use mux::tab::PositionedPane;
-use wezterm_term::color::SrgbaTuple;
+use wezterm_term::color::{ColorPalette, SrgbaTuple};
 use window::color::LinearRgba;
 
 impl crate::TermWindow {
     /// Paints the panels of `layout` and the dot screen over the pane's
     /// `background_rect`, clipped to it. `grid` is the pane's cell grid,
-    /// as its lines are drawn.
+    /// as its lines are drawn. `palette` is the pane's, read before its lines
+    /// were locked, since this runs while they are.
     pub fn paint_panels(
         &self,
         pos: &PositionedPane,
         layout: &PanelLayout,
+        palette: &ColorPalette,
         layers: &mut TripleLayerQuadAllocator,
         background_rect: RectF,
         grid: &Grid,
@@ -59,7 +61,7 @@ impl crate::TermWindow {
         let gl_state = self.render_state.as_ref().unwrap();
         let dot = gl_state.util_sprites.dot.texture_coords();
         let size = gl_state.util_sprites.dot_size as f32;
-        let color = dot_color(pos.pane.palette().background);
+        let color = dot_color(palette.background);
         let left_offset = self.dimensions.pixel_width as f32 / 2.;
         let top_offset = self.dimensions.pixel_height as f32 / 2.;
         for (x, y) in dot_positions(pane_area, grid, &panels, &layout.text_rows()) {

@@ -10,6 +10,7 @@ use crate::termwindow::render::{
 };
 use crate::termwindow::{ScrollHit, UIItem, UIItemType};
 use ::window::bitmaps::TextureRect;
+use ::window::RectF;
 use ::window::DeadKeyStatus;
 use anyhow::Context;
 use config::VisualBellTarget;
@@ -96,37 +97,12 @@ impl crate::TermWindow {
             None => dims.physical_top..dims.physical_top + dims.viewport_rows as StableRowIndex,
         };
 
-        // Classify the visible rows of a pane marked as a Claude session.
-        // Rows are indexed from the top of the visible screen,
-        // `stable_range.start`, here and wherever the layout is read.
-        // `get_lines` here and `with_lines_mut` below each take the pane's
-        // lock on their own, so output arriving between them can pair a row
-        // with the previous classification for one frame; the panel in both
-        // line cache keys makes the next frame correct it.
-        let layout = if panels_enabled(config.loupe_panels, || pos.pane.copy_user_vars()) {
-            let (first, lines) = pos.pane.get_lines(stable_range.clone());
-            let rows: Vec<RowView> = lines
-                .iter()
-                .map(|line| RowView::from_line(line, &palette))
-                .collect();
-            // The visible range always starts where asked; if it did not,
-            // the row indices would not match, so draw no panels.
-            if first == stable_range.start {
-                classify_width(&rows, dims.cols)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        match layout {
-            Some(layout) => {
-                self.panel_layouts.borrow_mut().insert(pane_id, layout);
-            }
-            None => {
-                self.panel_layouts.borrow_mut().remove(&pane_id);
-            }
-        }
+        // Whether this pane is a Claude session that gets pop panels. Read
+        // here, since the pane's lock is held while its lines are drawn. Its
+        // rows are classified from the very lines that are drawn, below, and
+        // until then the pane has no layout.
+        let panels_on = panels_enabled(config.loupe_panels, || pos.pane.copy_user_vars());
+        self.panel_layouts.borrow_mut().remove(&pane_id);
 
         let gl_state = self.render_state.as_ref().unwrap();
 
@@ -264,20 +240,13 @@ impl crate::TermWindow {
         }
 
         let left_pixel_x = padding_left + border.left.get() as f32 + pos.left as f32 * cell_width;
-
-        // Pop panels and the dot screen, over the pane background and under
-        // the text; a pane with no layout this frame gets neither.
-        if let Some(layout) = self.panel_layouts.borrow().get(&pane_id) {
-            let grid = Grid {
-                left: left_pixel_x,
-                top: top_pixel_y + pos.top as f32 * cell_height,
-                cell_w: cell_width,
-                cell_h: cell_height,
-                dpi: self.fonts.get_dpi(),
-            };
-            self.paint_panels(pos, layout, layers, background_rect, &grid)
-                .context("paint_panels")?;
-        }
+        let panel_grid = Grid {
+            left: left_pixel_x,
+            top: top_pixel_y + pos.top as f32 * cell_height,
+            cell_w: cell_width,
+            cell_h: cell_height,
+            dpi: self.fonts.get_dpi(),
+        };
 
         // TODO: we only have a single scrollbar in a single position.
         // We only update it for the active pane, but we should probably
@@ -373,8 +342,14 @@ impl crate::TermWindow {
                 left_pixel_x: f32,
                 pos: &'a PositionedPane,
                 pane_id: PaneId,
+                /// The pane is a Claude session whose rows are classified.
+                panels_on: bool,
                 /// The stable row of the classifier's row 0.
                 panel_top: StableRowIndex,
+                /// The pane's cell grid and background, where its panels and
+                /// dot screen are painted.
+                panel_grid: Grid,
+                background_rect: RectF,
                 cursor: &'a StableCursorPosition,
                 palette: &'a ColorPalette,
                 default_bg: LinearRgba,
@@ -401,7 +376,10 @@ impl crate::TermWindow {
                 left_pixel_x,
                 pos,
                 pane_id,
+                panels_on,
                 panel_top: stable_range.start,
+                panel_grid,
+                background_rect,
                 cursor: &cursor,
                 palette: &palette,
                 cursor_border_color,
@@ -420,6 +398,46 @@ impl crate::TermWindow {
             };
 
             impl<'a, 'b> LineRender<'a, 'b> {
+                /// Classifies the rows about to be drawn and stores the
+                /// layout, then paints the panels and the dot screen over
+                /// the pane background and under the text. Rows are indexed
+                /// from the top of the visible screen, `panel_top`, here and
+                /// wherever the layout is read.
+                fn classify_and_paint_panels(
+                    &mut self,
+                    stable_top: StableRowIndex,
+                    lines: &[&mut Line],
+                ) -> anyhow::Result<()> {
+                    // The visible range always starts where asked; if it did
+                    // not, the row indices would not match, so draw no panels.
+                    if !self.panels_on || stable_top != self.panel_top {
+                        return Ok(());
+                    }
+                    let rows: Vec<RowView> = lines
+                        .iter()
+                        .map(|line| RowView::from_line(line, self.palette))
+                        .collect();
+                    let layout = match classify_width(&rows, self.dims.cols) {
+                        Some(layout) => layout,
+                        None => return Ok(()),
+                    };
+                    self.term_window
+                        .paint_panels(
+                            self.pos,
+                            &layout,
+                            self.palette,
+                            self.layers,
+                            self.background_rect,
+                            &self.panel_grid,
+                        )
+                        .context("paint_panels")?;
+                    self.term_window
+                        .panel_layouts
+                        .borrow_mut()
+                        .insert(self.pane_id, layout);
+                    Ok(())
+                }
+
                 fn render_line(
                     &mut self,
                     stable_top: StableRowIndex,
@@ -632,6 +650,10 @@ impl crate::TermWindow {
 
             impl<'a, 'b> WithPaneLines for LineRender<'a, 'b> {
                 fn with_lines_mut(&mut self, stable_top: StableRowIndex, lines: &mut [&mut Line]) {
+                    if let Err(err) = self.classify_and_paint_panels(stable_top, lines) {
+                        self.error.replace(err);
+                        return;
+                    }
                     for (line_idx, line) in lines.iter().enumerate() {
                         if let Err(err) = self.render_line(stable_top, line_idx, line) {
                             self.error.replace(err);
