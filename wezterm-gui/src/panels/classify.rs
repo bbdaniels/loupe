@@ -1,0 +1,429 @@
+//! Finds Ben's turns, Claude's turns and the prompt box in a Claude Code
+//! screen, and plans how each row is drawn (spec, "How Loupe finds the turns").
+
+use super::{PanelKind, Rgb, RowView, BEN_BG};
+use std::ops::Range;
+
+/// One panel: a run of rows of one kind and the columns its fill covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Zone {
+    pub kind: PanelKind,
+    pub rows: Range<usize>,
+    pub cols: Range<usize>,
+    /// The turn continues above the top of the screen, so its panel has no
+    /// top edge.
+    pub open_top: bool,
+}
+
+/// How one screen row is drawn.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RowPlan {
+    /// The panel the row lies in, if any.
+    pub panel: Option<PanelKind>,
+    /// Columns the row's text is moved right on screen (display only).
+    pub shift: usize,
+    /// Model columns not drawn (the `❯ ` marker of Ben's first row).
+    pub hidden: Range<usize>,
+    /// The row is not drawn at all (the rules of the prompt box).
+    pub skip: bool,
+}
+
+/// The panels of one screen and the plan of each of its rows.
+#[derive(Clone, Debug)]
+pub struct PanelLayout {
+    pub zones: Vec<Zone>,
+    pub ncols: usize,
+    plans: Vec<RowPlan>,
+    blank: Vec<bool>,
+}
+
+impl PanelLayout {
+    /// The plan of row `idx`; the default plan for a row off the screen.
+    pub fn row(&self, idx: usize) -> RowPlan {
+        self.plans.get(idx).cloned().unwrap_or_default()
+    }
+
+    /// The column in the terminal model of the cell drawn at column `drawn`.
+    pub fn model_column(&self, row: usize, drawn: usize) -> usize {
+        let shift = self.plans.get(row).map_or(0, |p| p.shift);
+        drawn.saturating_sub(shift)
+    }
+
+    /// The nonblank rows in no zone (the header, dialogs, status lines): the
+    /// dot screen leaves these rows clear.
+    pub fn text_rows(&self) -> Vec<usize> {
+        (0..self.plans.len())
+            .filter(|&i| !self.blank[i] && self.plans[i].panel.is_none())
+            .collect()
+    }
+}
+
+fn cell_bg(row: &RowView, col: usize) -> Option<Rgb> {
+    row.bg.get(col).copied().flatten()
+}
+
+fn is_ben_bg(bg: Option<Rgb>) -> bool {
+    bg.map_or(false, |c| BEN_BG.contains(&c))
+}
+
+/// A row Claude Code painted as part of Ben's message: its first cell and at
+/// least half the pane's cells carry one of `BEN_BG`.
+fn is_ben_row(row: &RowView, ncols: usize) -> bool {
+    let painted = (0..ncols).filter(|&c| is_ben_bg(cell_bg(row, c))).count();
+    is_ben_bg(cell_bg(row, 0)) && painted * 2 >= ncols
+}
+
+fn starts_with_marker(row: &RowView) -> bool {
+    row.text.get(0) == Some(&'❯') && row.text.get(1) == Some(&' ')
+}
+
+/// A full-width rule: the row's text, trimmed, is all `─` and spans at least
+/// `ncols - 2` cells.
+fn is_rule_row(row: &RowView, ncols: usize) -> bool {
+    let start = row.text.iter().position(|c| *c != ' ');
+    let end = row.text.iter().rposition(|c| *c != ' ');
+    match (start, end) {
+        (Some(s), Some(e)) => {
+            row.text[s..=e].iter().all(|c| *c == '─') && e + 1 - s >= ncols.saturating_sub(2)
+        }
+        _ => false,
+    }
+}
+
+/// The logo header is on screen when one of the first six rows holds `▐▛`.
+fn has_header(rows: &[RowView]) -> bool {
+    rows.iter()
+        .take(6)
+        .any(|r| r.text.windows(2).any(|w| w == ['▐', '▛']))
+}
+
+/// Classifies rows whose width is that of the widest row. Rows recorded or
+/// padded to the pane's width give its true width; a caller that holds the
+/// pane's width uses `classify_width`.
+pub fn classify(rows: &[RowView]) -> Option<PanelLayout> {
+    let ncols = rows.iter().map(|r| r.text.len()).max().unwrap_or(0);
+    classify_width(rows, ncols)
+}
+
+/// Classifies the visible rows of a pane `ncols` cells wide. A row shorter
+/// than the pane counts its missing cells as blank with no background.
+/// Returns `None` unless the screen holds a Ben turn or a prompt box.
+pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
+    let n = rows.len();
+    let blank: Vec<bool> = rows.iter().map(RowView::is_blank).collect();
+
+    // Ben turns: maximal runs of Ben rows whose first row starts with `❯ `.
+    let mut ben_turns: Vec<Range<usize>> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if is_ben_row(&rows[i], ncols) {
+            let start = i;
+            while i < n && is_ben_row(&rows[i], ncols) {
+                i += 1;
+            }
+            if starts_with_marker(&rows[start]) {
+                ben_turns.push(start..i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    // The prompt box: the last two rule rows and the rows between.
+    let rules: Vec<usize> = (0..n).filter(|&i| is_rule_row(&rows[i], ncols)).collect();
+    let prompt_box = match rules.as_slice() {
+        [.., top, bottom] => Some(*top..*bottom + 1),
+        _ => None,
+    };
+
+    if ben_turns.is_empty() && prompt_box.is_none() {
+        return None;
+    }
+
+    // Where the transcript ends: the prompt box, or with none, the first
+    // full-width rule after the last Ben turn (where a dialog begins).
+    let transcript_end = match &prompt_box {
+        Some(pb) => pb.start,
+        None => {
+            let after = ben_turns.last().map_or(0, |t| t.end);
+            rules.iter().copied().find(|&r| r >= after).unwrap_or(n)
+        }
+    };
+
+    // Claude turns: the gaps between Ben turns, trimmed of blank rows. With
+    // the header on screen, nothing above the first Ben turn is a turn.
+    let header = has_header(rows);
+    let mut gaps: Vec<(Range<usize>, bool)> = Vec::new();
+    if !header {
+        let end = ben_turns.first().map_or(transcript_end, |t| t.start);
+        gaps.push((0..end.min(transcript_end), true));
+    }
+    for (k, turn) in ben_turns.iter().enumerate() {
+        let end = ben_turns
+            .get(k + 1)
+            .map_or(transcript_end, |next| next.start);
+        gaps.push((turn.end..end.min(transcript_end).max(turn.end), false));
+    }
+
+    let mut zones: Vec<Zone> = Vec::new();
+    let mut plans = vec![RowPlan::default(); n];
+
+    for (gap, at_top) in gaps {
+        let first = gap.clone().find(|&r| !blank[r]);
+        let last = gap.clone().rev().find(|&r| !blank[r]);
+        if let (Some(first), Some(last)) = (first, last) {
+            for plan in &mut plans[first..=last] {
+                plan.panel = Some(PanelKind::Claude);
+            }
+            zones.push(Zone {
+                kind: PanelKind::Claude,
+                rows: first..last + 1,
+                cols: 0..ncols,
+                open_top: at_top && first == 0,
+            });
+        }
+    }
+
+    for turn in &ben_turns {
+        let last_nonblank = |r: usize| rows[r].last_nonblank().filter(|&c| c < ncols);
+        let width = turn
+            .clone()
+            .filter_map(last_nonblank)
+            .map(|c| (c + 1).saturating_sub(2))
+            .max()
+            .unwrap_or(0);
+        for r in turn.clone() {
+            plans[r] = RowPlan {
+                panel: Some(PanelKind::Ben),
+                shift: last_nonblank(r)
+                    .map_or(0, |c| (ncols.saturating_sub(1)).saturating_sub(c + 1)),
+                hidden: if r == turn.start { 0..1 } else { 0..0 },
+                skip: false,
+            };
+        }
+        zones.push(Zone {
+            kind: PanelKind::Ben,
+            rows: turn.clone(),
+            cols: ncols - (width + 2).min(ncols)..ncols,
+            open_top: false,
+        });
+    }
+
+    if let Some(pb) = &prompt_box {
+        for r in pb.clone() {
+            plans[r] = RowPlan {
+                panel: Some(PanelKind::PromptBox),
+                skip: r == pb.start || r + 1 == pb.end,
+                ..RowPlan::default()
+            };
+        }
+        zones.push(Zone {
+            kind: PanelKind::PromptBox,
+            rows: pb.clone(),
+            cols: 0..ncols,
+            open_top: false,
+        });
+    }
+
+    zones.sort_by_key(|z| z.rows.start);
+    Some(PanelLayout {
+        zones,
+        ncols,
+        plans,
+        blank,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::fixtures::screen;
+    use PanelKind::{Ben, Claude, PromptBox};
+
+    fn kinds(l: &PanelLayout) -> Vec<PanelKind> {
+        l.zones.iter().map(|z| z.kind).collect()
+    }
+
+    fn row_of(text: &str, ncols: usize, bg: Option<Rgb>) -> RowView {
+        RowView {
+            text: text.chars().chain(std::iter::repeat(' ')).take(ncols).collect(),
+            bg: vec![bg; ncols],
+        }
+    }
+
+    /// A row of Ben's message, painted across the full width.
+    fn ben_row(text: &str, ncols: usize) -> RowView {
+        row_of(text, ncols, Some(BEN_BG[0]))
+    }
+
+    /// A row on the default background.
+    fn plain_row(text: &str, ncols: usize) -> RowView {
+        row_of(text, ncols, None)
+    }
+
+    fn rule_row(ncols: usize) -> RowView {
+        plain_row(&"─".repeat(ncols), ncols)
+    }
+
+    /// Ben's turn, then Claude's reply still streaming above the prompt box.
+    fn streaming_screen() -> Vec<RowView> {
+        let n = 40;
+        vec![
+            ben_row("❯ hello", n),
+            plain_row("", n),
+            plain_row("● partial", n),
+            plain_row("✻ Calculating…", n),
+            rule_row(n),
+            plain_row("❯ ", n),
+            rule_row(n),
+        ]
+    }
+
+    /// One Ben row of `ncols` cells whose last character is at `last_nonblank`.
+    fn ben_screen_with_last_nonblank(last_nonblank: usize, ncols: usize) -> Vec<RowView> {
+        let text: String = "❯ "
+            .chars()
+            .chain(std::iter::repeat('x'))
+            .take(last_nonblank + 1)
+            .collect();
+        vec![ben_row(&text, ncols)]
+    }
+
+    #[test]
+    fn one_line_session() {
+        let l = classify(&screen("one-line")).unwrap();
+        assert_eq!(kinds(&l), [Ben, Claude, PromptBox]);
+        let ben = &l.zones[0];
+        assert_eq!(ben.rows.len(), 1);
+        assert!(ben.cols.len() < 120 * 3 / 4);
+        assert!(l.row(ben.rows.start).shift > 0);
+        assert_eq!(l.row(ben.rows.start).hidden, 0..1);
+    }
+
+    #[test]
+    fn tool_call_session_keeps_tools_in_one_claude_panel() {
+        let l = classify(&screen("tool-call")).unwrap();
+        assert_eq!(kinds(&l), [Ben, Claude, PromptBox]);
+        assert_eq!(l.zones[0].rows.len(), 2);
+    }
+
+    #[test]
+    fn tmux_matches_direct() {
+        let (a, b) = (
+            classify(&screen("one-line")).unwrap(),
+            classify(&screen("tmux")).unwrap(),
+        );
+        assert_eq!(kinds(&a), kinds(&b));
+        // Through tmux Ben's rows carry palette color 237; his turn must land
+        // on the same rows and columns, with the same shift, as when direct.
+        assert_eq!(a.zones[0], b.zones[0]);
+        let r = a.zones[0].rows.start;
+        assert_eq!(a.row(r), b.row(r));
+    }
+
+    #[test]
+    fn diff_and_paste_sessions() {
+        // The diff fixture is the detailed transcript view: no prompt box,
+        // and its footer after the full-width rule at row 38 is drawn plain.
+        let l = classify(&screen("diff")).unwrap();
+        assert_eq!(kinds(&l), [Ben, Claude]);
+        assert_eq!(l.zones[1].rows, 8..34);
+        assert!(l.text_rows().contains(&39));
+        // The paste was recorded unsent: its three lines sit in the prompt
+        // box between the rules at rows 33 and 37, and there is no Ben turn.
+        let l = classify(&screen("multiline-paste")).unwrap();
+        assert_eq!(kinds(&l), [PromptBox]);
+        assert_eq!(l.zones[0].rows, 33..38);
+    }
+
+    #[test]
+    fn cutoff_turn_is_open_at_the_top() {
+        let l = classify(&screen("cutoff")).unwrap();
+        assert_eq!(l.zones[0].kind, Claude);
+        assert!(l.zones[0].open_top && l.zones[0].rows.start == 0);
+        assert!(l.zones[1..].iter().all(|z| !z.open_top));
+    }
+
+    #[test]
+    fn header_rows_are_in_no_zone() {
+        let l = classify(&screen("one-line")).unwrap();
+        assert!(l.zones[0].rows.start > 0);
+        assert!(!l.text_rows().is_empty());
+        assert!(l.text_rows().contains(&1));
+    }
+
+    #[test]
+    fn prompt_rules_are_skipped() {
+        let l = classify(&screen("one-line")).unwrap();
+        let pb = l.zones.last().unwrap();
+        assert!(l.row(pb.rows.start).skip && l.row(pb.rows.end - 1).skip);
+    }
+
+    #[test]
+    fn dialog_and_picker_keep_turns_above() {
+        for name in ["dialog", "picker"] {
+            let l = classify(&screen(name)).unwrap();
+            assert_eq!(&kinds(&l)[..2], [Ben, Claude], "{}", name);
+            assert!(!kinds(&l).contains(&PromptBox), "{}", name);
+        }
+        // The permission dialog begins with a full-width rule at row 26: the
+        // last Claude turn ends above it and the dialog is in no zone.
+        let l = classify(&screen("dialog")).unwrap();
+        assert_eq!(kinds(&l), [Ben, Claude, Ben, Claude]);
+        assert_eq!(l.zones[3].rows, 14..16);
+        assert!(l.text_rows().contains(&33));
+    }
+
+    #[test]
+    fn shell_is_not_classified() {
+        assert!(classify(&screen("shell")).is_none());
+    }
+
+    #[test]
+    fn grey_row_without_prompt_marker_is_not_ben() {
+        let row = RowView {
+            text: "  hello".chars().chain(std::iter::repeat(' ')).take(40).collect(),
+            bg: vec![Some((55, 55, 55)); 40],
+        };
+        assert!(classify(&[row]).is_none());
+    }
+
+    #[test]
+    fn streaming_rows_stay_in_the_claude_panel() {
+        let l = classify(&streaming_screen()).unwrap();
+        assert_eq!(kinds(&l), [Ben, Claude, PromptBox]);
+        assert_eq!(l.zones[1].rows, 2..4);
+    }
+
+    #[test]
+    fn ben_line_at_full_width_is_not_shifted() {
+        let l = classify(&ben_screen_with_last_nonblank(39, 40)).unwrap();
+        assert_eq!(l.zones[0].cols, 0..40);
+        assert_eq!(l.row(0).shift, 0);
+    }
+
+    #[test]
+    fn clicks_left_of_shifted_text_land_in_the_row() {
+        let l = classify(&screen("one-line")).unwrap();
+        let r = l.zones[0].rows.start;
+        let s = l.row(r).shift;
+        assert_eq!(l.model_column(r, s + 2), 2);
+        assert_eq!(l.model_column(r, 0), 0);
+        assert_eq!(l.model_column(l.zones[1].rows.start, 7), 7);
+    }
+
+    #[test]
+    fn short_rows_count_missing_cells_as_blank() {
+        // A live row can be shorter than the pane; the width comes from the
+        // caller, and the missing cells are blank with no background.
+        let mut rows = streaming_screen();
+        rows[2].text.truncate(9);
+        rows[2].bg.truncate(9);
+        let l = classify_width(&rows, 40).unwrap();
+        assert_eq!(l.ncols, 40);
+        assert_eq!(l.zones[1].rows, 2..4);
+        // A Ben row painted on fewer than half the pane's cells is not his.
+        let short = vec![row_of("❯ hi", 15, Some(BEN_BG[0]))];
+        assert!(classify_width(&short, 40).is_none());
+    }
+}

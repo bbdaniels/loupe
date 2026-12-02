@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use wezterm_term::color::{ColorAttribute, ColorPalette};
 use wezterm_term::Line;
 
+pub mod classify;
 #[cfg(test)]
 mod fixtures;
 
@@ -26,9 +27,16 @@ pub const CLAUDE_FILL: Rgb = (0xff, 0xff, 0xff);
 pub const BEN_FILL: Rgb = (0xff, 0xe1, 0x35);
 /// The hard plate behind every panel and tab (#ff3d8b).
 pub const PLATE: Rgb = (0xff, 0x3d, 0x8b);
-/// The backgrounds Claude Code paints behind Ben's message: normal (#373737)
-/// and under the pointer (#464646).
-pub const BEN_BG: [Rgb; 2] = [(0x37, 0x37, 0x37), (0x46, 0x46, 0x46)];
+/// The backgrounds Claude Code paints behind Ben's message. In true color:
+/// normal (#373737) and under the pointer (#464646). Inside tmux Claude Code
+/// drops to 256 colors and paints palette color 237 (#3a3a3a), with its
+/// neighbor 238 (#444444) as the hover shade.
+pub const BEN_BG: [Rgb; 4] = [
+    (0x37, 0x37, 0x37),
+    (0x46, 0x46, 0x46),
+    (0x3a, 0x3a, 0x3a),
+    (0x44, 0x44, 0x44),
+];
 
 /// Outline width in points.
 pub const OUTLINE_PT: f32 = 2.5;
