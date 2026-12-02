@@ -92,14 +92,16 @@ pub fn panel_rects(layout: &PanelLayout, grid: &Grid, pane_top: f32) -> Vec<Pane
             let right = grid.col_left(zone.cols.end) + pad_x;
             let shared_top = i > 0 && touches(i - 1);
             let shared_bottom = touches(i);
-            // The prompt box's outline sits on its two rule rows, through
-            // their vertical centers; every other panel pads its rows, or
-            // meets its neighbor on a shared edge.
+            // The prompt box's top outline runs through the middle of its
+            // top rule row (where a session label sits on a tag); its
+            // bottom pads the input rows like any panel, so the bottom rule
+            // row is a gutter that keeps the plate off the status lines.
+            // Every other panel pads its rows, or meets its neighbor on a
+            // shared edge.
             let (top, bottom) = if zone.kind == PanelKind::PromptBox {
-                let half = grid.cell_h / 2.;
                 (
-                    grid.row_top(zone.rows.start) + half,
-                    grid.row_top(zone.rows.end.saturating_sub(1)) + half,
+                    grid.row_top(zone.rows.start) + grid.cell_h / 2.,
+                    grid.row_top(zone.rows.end.saturating_sub(1)) + pad_y,
                 )
             } else {
                 let top = if shared_top {
@@ -248,6 +250,21 @@ mod tests {
                 w[1].kind
             );
         }
+    }
+
+    #[test]
+    fn the_prompt_box_plate_stays_off_the_row_under_it() {
+        let grid = GRID;
+        let l = classify(&screen("one-line")).unwrap();
+        let r = panel_rects(&l, &grid, 46.);
+        let (pb, rects) = l
+            .zones
+            .iter()
+            .zip(&r)
+            .find(|(z, _)| z.kind == PanelKind::PromptBox)
+            .unwrap();
+        let under = 46. + pb.rows.end as f32 * 18.5;
+        assert!(rects.plate.y + rects.plate.h < under - 3.);
     }
 
     #[test]
