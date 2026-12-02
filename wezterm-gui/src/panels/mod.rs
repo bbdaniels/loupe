@@ -1,0 +1,183 @@
+//! Pop panels: outlined panels for the turns of a Claude Code session.
+//!
+//! This module holds the look constants, the plain row view the classifier
+//! reads, and the switch that decides which panes get panels. The classifier
+//! and the painting are built on these in later tasks, so some items are not
+//! yet used.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use wezterm_term::color::{ColorAttribute, ColorPalette};
+use wezterm_term::Line;
+
+#[cfg(test)]
+mod fixtures;
+
+/// An opaque color as red, green and blue bytes.
+pub type Rgb = (u8, u8, u8);
+
+/// Dark ink: text and outlines (#151515).
+pub const INK: Rgb = (0x15, 0x15, 0x15);
+/// Muted ink for the greys Claude Code draws (#6b6b6b).
+pub const INK_MUTED: Rgb = (0x6b, 0x6b, 0x6b);
+/// Fill of Claude's panels (#ffffff).
+pub const CLAUDE_FILL: Rgb = (0xff, 0xff, 0xff);
+/// Fill of Ben's panels (#ffe135).
+pub const BEN_FILL: Rgb = (0xff, 0xe1, 0x35);
+/// The hard plate behind every panel and tab (#ff3d8b).
+pub const PLATE: Rgb = (0xff, 0x3d, 0x8b);
+/// The backgrounds Claude Code paints behind Ben's message: normal (#373737)
+/// and under the pointer (#464646).
+pub const BEN_BG: [Rgb; 2] = [(0x37, 0x37, 0x37), (0x46, 0x46, 0x46)];
+
+/// Outline width in points.
+pub const OUTLINE_PT: f32 = 2.5;
+/// The plate sits this far right of the outline, in points.
+pub const PLATE_DX_PT: f32 = 5.0;
+/// The plate sits this far below the outline, in points.
+pub const PLATE_DY_PT: f32 = 4.0;
+/// Fill padding left and right of the text, in points.
+pub const PAD_X_PT: f32 = 4.0;
+/// Fill padding above and below the text, in points.
+pub const PAD_Y_PT: f32 = 3.0;
+/// Dot radius in points.
+pub const DOT_RADIUS_PT: f32 = 1.5;
+/// Dot grid spacing in points.
+pub const DOT_GRID_PT: f32 = 8.0;
+/// A dot is the pane background mixed this fraction toward white.
+pub const DOT_TINT: f32 = 0.62;
+/// A dot is drawn at this opacity.
+pub const DOT_ALPHA: f32 = 0.35;
+/// A tab's plate sits this far right of the tab, in points.
+pub const TAB_PLATE_DX_PT: f32 = 3.0;
+/// A tab's plate sits this far above the tab, in points (a distance, upward).
+pub const TAB_PLATE_DY_PT: f32 = 2.0;
+
+/// What a drawn panel holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PanelKind {
+    Ben,
+    Claude,
+    PromptBox,
+}
+
+/// One screen row as the classifier reads it: one entry per cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowView {
+    /// The character of each cell; the second cell of a wide glyph is `' '`.
+    pub text: Vec<char>,
+    /// The resolved background of each cell, `None` for the default background.
+    pub bg: Vec<Option<Rgb>>,
+}
+
+impl RowView {
+    pub fn from_line(line: &Line, palette: &ColorPalette) -> RowView {
+        let mut text = vec![' '; line.len()];
+        let mut bg = vec![None; line.len()];
+        for cell in line.visible_cells() {
+            let attr = cell.attrs().background();
+            let color = match attr {
+                ColorAttribute::Default => None,
+                other => {
+                    let (r, g, b, _) = palette.resolve_bg(other).to_srgb_u8();
+                    Some((r, g, b))
+                }
+            };
+            let mut column = cell.cell_index();
+            for ch in cell.str().chars() {
+                if column >= text.len() {
+                    break;
+                }
+                text[column] = ch;
+                let width = termwiz::cell::unicode_column_width(ch.encode_utf8(&mut [0; 4]), None);
+                for offset in 0..width.max(1) {
+                    if let Some(slot) = bg.get_mut(column + offset) {
+                        *slot = color;
+                    }
+                }
+                column += width.max(1);
+            }
+            // A cell with no text (blank) still carries its background.
+            if cell.str().is_empty() {
+                for offset in 0..cell.width().max(1) {
+                    if let Some(slot) = bg.get_mut(cell.cell_index() + offset) {
+                        *slot = color;
+                    }
+                }
+            }
+        }
+        RowView { text, bg }
+    }
+
+    /// True when every cell is a space.
+    pub fn is_blank(&self) -> bool {
+        self.text.iter().all(|c| *c == ' ')
+    }
+
+    /// The column of the last cell that is not a space.
+    pub fn last_nonblank(&self) -> Option<usize> {
+        self.text.iter().rposition(|c| *c != ' ')
+    }
+}
+
+/// Converts points to pixels at the given dots per inch.
+pub fn pt_to_px(pt: f32, dpi: usize) -> f32 {
+    pt * dpi as f32 / 72.0
+}
+
+/// Panels are drawn when the configuration switch is on and Lua has marked
+/// the pane with the user variable `LOUPE_PANELS=1`.
+pub fn panels_enabled(switch: bool, user_vars: &HashMap<String, String>) -> bool {
+    switch && user_vars.get("LOUPE_PANELS").map(String::as_str) == Some("1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_fixture_loads_at_its_size() {
+        for name in [
+            "one-line",
+            "tool-call",
+            "diff",
+            "multiline-paste",
+            "tmux",
+            "dialog",
+            "picker",
+            "shell",
+        ] {
+            let rows = fixtures::screen(name);
+            assert_eq!(rows.len(), 40, "{}", name);
+            assert!(
+                rows.iter().all(|r| r.text.len() == 120 && r.bg.len() == 120),
+                "{}", name
+            );
+        }
+        assert_eq!(fixtures::screen("cutoff").len(), 20);
+    }
+
+    #[test]
+    fn bens_row_reads_as_373737() {
+        let rows = fixtures::screen("one-line");
+        let ben = rows
+            .iter()
+            .find(|r| r.text.starts_with(&['❯', ' ']) && r.bg[0] == Some((55, 55, 55)))
+            .expect("a Ben row");
+        assert!(ben.bg.iter().filter(|b| **b == Some((55, 55, 55))).count() >= 60);
+    }
+
+    #[test]
+    fn panels_need_switch_and_mark() {
+        let mut v = HashMap::new();
+        assert!(!panels_enabled(true, &v));
+        v.insert("LOUPE_PANELS".into(), "1".into());
+        assert!(panels_enabled(true, &v));
+        assert!(!panels_enabled(false, &v));
+    }
+
+    #[test]
+    fn points_to_pixels() {
+        assert_eq!(pt_to_px(2.5, 144), 5.0);
+    }
+}

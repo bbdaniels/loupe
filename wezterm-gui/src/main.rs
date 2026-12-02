@@ -45,6 +45,7 @@ mod glyphcache;
 mod helpers;
 mod inputmap;
 mod overlay;
+mod panels;
 mod quad;
 mod renderstate;
 mod resize_increment_calculator;
