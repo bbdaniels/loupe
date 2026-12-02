@@ -22,7 +22,7 @@ pub struct RowPlan {
     pub panel: Option<PanelKind>,
     /// Columns the row's text is moved right on screen (display only).
     pub shift: usize,
-    /// Model columns not drawn (the `❯ ` marker of Ben's first row).
+    /// Model columns not drawn (the `❯ ` or `! ` marker of Ben's first row).
     pub hidden: Range<usize>,
     /// The row is not drawn at all (the rules of the prompt box).
     pub skip: bool,
@@ -83,13 +83,23 @@ fn is_ben_row(row: &RowView, ncols: usize) -> bool {
     is_ben_bg(cell_bg(row, 0)) && painted * 2 >= ncols
 }
 
-fn starts_with_marker(row: &RowView) -> bool {
-    row.text.get(0) == Some(&'❯') && row.text.get(1) == Some(&' ')
+/// The markers Claude Code puts before a message: `❯` for a prompt, `!` for
+/// a shell command in bash mode.
+fn is_marker(c: char) -> bool {
+    c == '❯' || c == '!'
 }
 
-/// The prompt box's input row: its first nonblank character is `❯`.
+/// The first row of Ben's message: it starts with a marker and a space.
+fn starts_with_marker(row: &RowView) -> bool {
+    row.text.get(0).map_or(false, |c| is_marker(*c)) && row.text.get(1) == Some(&' ')
+}
+
+/// The prompt box's input row: its first nonblank character is a marker.
 fn starts_with_input_marker(row: &RowView) -> bool {
-    row.text.iter().find(|c| **c != ' ') == Some(&'❯')
+    row.text
+        .iter()
+        .find(|c| **c != ' ')
+        .map_or(false, |c| is_marker(*c))
 }
 
 /// The row's text, trimmed, is all `edge` and spans at least `ncols - 2`
@@ -142,14 +152,16 @@ pub fn classify(rows: &[RowView]) -> Option<PanelLayout> {
 
 /// Classifies the visible rows of a pane `ncols` cells wide. A row shorter
 /// than the pane counts its missing cells as blank with no background.
-/// Returns `None` unless the screen holds a Ben turn or a prompt box.
+/// Returns `None` unless the screen holds a Ben turn, a prompt box or the
+/// logo header (spec rule 5).
 pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
     let n = rows.len();
     let blank: Vec<bool> = rows.iter().map(RowView::is_blank).collect();
 
-    // Ben turns: runs of Ben rows whose first row starts with `❯ `. A run
-    // also splits at every row starting with `❯ `, so two messages with no
-    // blank row between them are two turns.
+    // Ben turns: runs of Ben rows whose first row starts with a marker, or
+    // that start at row 0 (his message cut off at the top of the screen). A
+    // run also splits at every row starting with a marker, so two messages
+    // with no blank row between them are two turns.
     let mut ben_turns: Vec<Range<usize>> = Vec::new();
     let mut i = 0;
     while i < n {
@@ -159,7 +171,7 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
             while i < n && is_ben_row(&rows[i], ncols) && !starts_with_marker(&rows[i]) {
                 i += 1;
             }
-            if starts_with_marker(&rows[start]) {
+            if start == 0 || starts_with_marker(&rows[start]) {
                 ben_turns.push(start..i);
             }
         } else {
@@ -177,7 +189,8 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
         .find(|pair| pair[0] + 1 < pair[1] && starts_with_input_marker(&rows[pair[0] + 1]))
         .map(|pair| pair[0]..pair[1] + 1);
 
-    if ben_turns.is_empty() && prompt_box.is_none() {
+    let header = has_header(rows);
+    if ben_turns.is_empty() && prompt_box.is_none() && !header {
         return None;
     }
 
@@ -195,7 +208,6 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
 
     // Claude turns: the gaps between Ben turns, trimmed of blank rows. With
     // the header on screen, nothing above the first Ben turn is a turn.
-    let header = has_header(rows);
     let mut gaps: Vec<(Range<usize>, bool)> = Vec::new();
     if !header {
         let end = ben_turns.first().map_or(transcript_end, |t| t.start);
@@ -228,12 +240,16 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
                 kind: PanelKind::Claude,
                 rows: first..last + 1,
                 cols: 0..ncols,
-                open_top: at_top && first == 0,
+                // With no Ben turn above it and no header, the turn began
+                // above the screen, even when row 0 is blank.
+                open_top: at_top,
             });
         }
     }
 
     for turn in &ben_turns {
+        // A turn whose first row has no marker is cut off at the top.
+        let open_top = !starts_with_marker(&rows[turn.start]);
         let last_nonblank = |r: usize| rows[r].last_nonblank().filter(|&c| c < ncols);
         let width = turn
             .clone()
@@ -246,7 +262,11 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
                 panel: Some(PanelKind::Ben),
                 shift: last_nonblank(r)
                     .map_or(0, |c| (ncols.saturating_sub(1)).saturating_sub(c + 1)),
-                hidden: if r == turn.start { 0..1 } else { 0..0 },
+                hidden: if r == turn.start && !open_top {
+                    0..1
+                } else {
+                    0..0
+                },
                 skip: false,
             };
         }
@@ -254,7 +274,7 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
             kind: PanelKind::Ben,
             rows: turn.clone(),
             cols: ncols - (width + 2).min(ncols)..ncols,
-            open_top: false,
+            open_top,
         });
     }
 
@@ -507,12 +527,77 @@ mod tests {
     }
 
     #[test]
-    fn grey_row_without_prompt_marker_is_not_ben() {
+    fn grey_row_without_prompt_marker_below_the_top_is_not_ben() {
         let row = RowView {
             text: "  hello".chars().chain(std::iter::repeat(' ')).take(40).collect(),
             bg: vec![Some((55, 55, 55)); 40],
         };
-        assert!(classify(&[row]).is_none());
+        assert!(classify(&[plain_row("", 40), row]).is_none());
+    }
+
+    #[test]
+    fn bens_message_cut_off_at_the_top_is_an_open_ben_turn() {
+        // The tool call fixture's two-line message is at rows 6 and 7; with
+        // rows 0 to 6 gone, its second row is row 0 and has no marker.
+        let rows = screen("tool-call");
+        assert!(starts_with_marker(&rows[6]) && !starts_with_marker(&rows[7]));
+        let l = classify(&rows[7..]).unwrap();
+        assert_eq!(kinds(&l), [Ben, Claude, PromptBox]);
+        let ben = &l.zones[0];
+        assert_eq!(ben.rows, 0..1);
+        assert!(ben.open_top);
+        // Right-aligned like any Ben turn, with nothing hidden: its first
+        // row carries no marker.
+        assert!(ben.cols.start > 0 && ben.cols.end == 120);
+        assert!(l.row(0).shift > 0);
+        assert_eq!(l.row(0).panel, Some(Ben));
+        assert_eq!(l.row(0).hidden, 0..0);
+        assert!(!l.zones[1].open_top);
+    }
+
+    #[test]
+    fn bash_mode_marks_a_prompt_box_and_a_ben_turn() {
+        let n = 40;
+        let rows = vec![
+            ben_row("! ls", n),
+            plain_row("", n),
+            plain_row("  notes.txt", n),
+            plain_row("", n),
+            rule_row(n),
+            plain_row("! git status", n),
+            rule_row(n),
+        ];
+        let l = classify(&rows).unwrap();
+        assert_eq!(kinds(&l), [Ben, Claude, PromptBox]);
+        assert_eq!(l.zones[0].rows, 0..1);
+        assert!(!l.zones[0].open_top);
+        // The `!` is hidden as the `❯` is; the cell keeps it, so copy does.
+        assert_eq!(l.row(0).hidden, 0..1);
+        assert_eq!(l.zones[2].rows, 4..7);
+    }
+
+    #[test]
+    fn header_with_a_picker_and_no_turn_is_classified() {
+        // A fresh session with the /model picker open: the header and the
+        // picker, no Ben turn and no prompt box. The look stays on, with no
+        // panels, and the header and picker are text the dots leave clear.
+        let mut rows = screen("picker");
+        for row in &mut rows[6..=10] {
+            *row = plain_row("", 120);
+        }
+        let l = classify(&rows).unwrap();
+        assert!(l.zones.is_empty());
+        assert!(l.text_rows().contains(&1) && l.text_rows().contains(&27));
+    }
+
+    #[test]
+    fn claude_turn_at_the_top_is_open_when_row_0_is_blank() {
+        let mut rows = screen("cutoff");
+        rows[0] = plain_row("", 120);
+        let l = classify(&rows).unwrap();
+        assert_eq!(l.zones[0].kind, Claude);
+        assert_eq!(l.zones[0].rows.start, 1);
+        assert!(l.zones[0].open_top);
     }
 
     #[test]
