@@ -6,6 +6,8 @@ use crate::termwindow::render::corners::*;
 use crate::termwindow::render::window_buttons::window_button_element;
 use crate::termwindow::{UIItem, UIItemType};
 use crate::utilsprites::RenderMetrics;
+use crate::panels::{pt_to_px, to_linear, PLATE, TAB_PLATE_DX_PT, TAB_PLATE_DY_PT};
+use ::window::RectF;
 use config::{Dimension, DimensionContext, TabBarColors};
 use std::rc::Rc;
 use wezterm_font::LoadedFont;
@@ -94,6 +96,11 @@ impl crate::TermWindow {
             VerticalAlign::Bottom
         };
 
+        // With pop panels on, each tab draws one layer above the bar's
+        // content, so its pink plate (painted after the bar, in the bar's
+        // content layer) sits behind the tab and above the bar background.
+        let tab_zindex: i8 = if self.config.loupe_panels { 1 } else { 0 };
+
         let item_to_elem = |item: &TabEntry| -> Element {
             let element = Element::with_line(&font, &item.title, palette);
 
@@ -172,7 +179,7 @@ impl crate::TermWindow {
                     text: new_tab_hover.fg_color.to_linear().into(),
                 })),
                 TabBarItem::Tab { active, .. } if active => element
-                    .vertical_align(tab_vertical_alignment)
+                    .zindex(tab_zindex)                    .vertical_align(tab_vertical_alignment)
                     .item_type(UIItemType::TabBar(item.item.clone()))
                     .margin(if is_bottom {
                         BoxDimension {
@@ -243,7 +250,7 @@ impl crate::TermWindow {
                             .into(),
                     }),
                 TabBarItem::Tab { .. } => element
-                    .vertical_align(tab_vertical_alignment)
+                    .zindex(tab_zindex)                    .vertical_align(tab_vertical_alignment)
                     .item_type(UIItemType::TabBar(item.item.clone()))
                     .margin(if is_bottom {
                         BoxDimension {
@@ -545,8 +552,56 @@ impl crate::TermWindow {
 
         let gl_state = self.render_state.as_ref().unwrap();
         self.render_element(&computed, gl_state, None)?;
+        if self.config.loupe_panels {
+            self.paint_tab_plates(computed, gl_state)?;
+        }
 
         Ok(ui_items)
+    }
+
+    /// Paints a pink plate behind each tab: the tab's box moved right and up
+    /// by the tab plate offsets, clipped to the bar so the upward offset
+    /// never leaves it. The bar's content layer is the bar's own zindex plus
+    /// that of its content row, one below the tabs, and the plates are
+    /// allocated after the bar's own quads, so they draw above its background.
+    fn paint_tab_plates(
+        &self,
+        bar: &ComputedElement,
+        gl_state: &crate::renderstate::RenderState,
+    ) -> anyhow::Result<()> {
+        let dpi = self.dimensions.dpi;
+        let dx = pt_to_px(TAB_PLATE_DX_PT, dpi);
+        let dy = pt_to_px(TAB_PLATE_DY_PT, dpi);
+
+        let mut tabs = vec![];
+        collect_tab_rects(bar, &mut tabs);
+        if tabs.is_empty() {
+            return Ok(());
+        }
+
+        // The tabs sit at the bar's zindex plus the content row's one,
+        // plus their own one: the plate layer is the one below.
+        let layer = gl_state.layer_for_zindex(bar.zindex + 1)?;
+        let mut layers = layer.quad_allocator();
+        for rect in tabs {
+            let plate = rect.translate(euclid::vec2(dx, -dy));
+            if let Some(plate) = plate.intersection(&bar.bounds) {
+                self.filled_rectangle(&mut layers, 0, plate, to_linear(PLATE))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The visible box (inside the margin) of every tab under `element`.
+fn collect_tab_rects(element: &ComputedElement, out: &mut Vec<RectF>) {
+    if let Some(UIItemType::TabBar(TabBarItem::Tab { .. })) = &element.item_type {
+        out.push(element.border_rect);
+    }
+    if let ComputedElementContent::Children(kids) = &element.content {
+        for kid in kids {
+            collect_tab_rects(kid, out);
+        }
     }
 }
 
