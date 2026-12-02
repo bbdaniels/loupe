@@ -1,4 +1,5 @@
 use crate::panels::classify::classify_width;
+use crate::panels::geometry::Grid;
 use crate::panels::{panel_line_for, panels_enabled, RowView};
 use crate::quad::{HeapQuadAllocator, QuadTrait, TripleLayerQuadAllocator};
 use crate::selection::SelectionRange;
@@ -87,6 +88,43 @@ impl crate::TermWindow {
         let pane_id = pos.pane.pane_id();
         let current_viewport = self.get_viewport(pane_id);
         let dims = pos.pane.get_dimensions();
+
+        let stable_range = match current_viewport {
+            Some(top) => top..top + dims.viewport_rows as StableRowIndex,
+            None => dims.physical_top..dims.physical_top + dims.viewport_rows as StableRowIndex,
+        };
+
+        // Classify the visible rows of a pane marked as a Claude session.
+        // Rows are indexed from the top of the visible screen,
+        // `stable_range.start`, here and wherever the layout is read.
+        // `get_lines` here and `with_lines_mut` below each take the pane's
+        // lock on their own, so output arriving between them can pair a row
+        // with the previous classification for one frame; the panel in both
+        // line cache keys makes the next frame correct it.
+        let layout = if panels_enabled(config.loupe_panels, || pos.pane.copy_user_vars()) {
+            let (first, lines) = pos.pane.get_lines(stable_range.clone());
+            let rows: Vec<RowView> = lines
+                .iter()
+                .map(|line| RowView::from_line(line, &palette))
+                .collect();
+            // The visible range always starts where asked; if it did not,
+            // the row indices would not match, so draw no panels.
+            if first == stable_range.start {
+                classify_width(&rows, dims.cols)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match layout {
+            Some(layout) => {
+                self.panel_layouts.borrow_mut().insert(pane_id, layout);
+            }
+            None => {
+                self.panel_layouts.borrow_mut().remove(&pane_id);
+            }
+        }
 
         let gl_state = self.render_state.as_ref().unwrap();
 
@@ -223,6 +261,22 @@ impl crate::TermWindow {
             }
         }
 
+        let left_pixel_x = padding_left + border.left.get() as f32 + pos.left as f32 * cell_width;
+
+        // Pop panels and the dot screen, over the pane background and under
+        // the text; a pane with no layout this frame gets neither.
+        if let Some(layout) = self.panel_layouts.borrow().get(&pane_id) {
+            let grid = Grid {
+                left: left_pixel_x,
+                top: top_pixel_y + pos.top as f32 * cell_height,
+                cell_w: cell_width,
+                cell_h: cell_height,
+                dpi: self.fonts.get_dpi(),
+            };
+            self.paint_panels(pos, layout, layers, background_rect, &grid)
+                .context("paint_panels")?;
+        }
+
         // TODO: we only have a single scrollbar in a single position.
         // We only update it for the active pane, but we should probably
         // do a per-pane scrollbar.  That will require more extensive
@@ -305,41 +359,8 @@ impl crate::TermWindow {
             palette.cursor_fg == global_cursor_fg && palette.cursor_bg == global_cursor_bg;
 
         {
-            let stable_range = match current_viewport {
-                Some(top) => top..top + dims.viewport_rows as StableRowIndex,
-                None => dims.physical_top..dims.physical_top + dims.viewport_rows as StableRowIndex,
-            };
-
             pos.pane
                 .apply_hyperlinks(stable_range.clone(), &self.config.hyperlink_rules);
-
-            // Classify the visible rows of a pane marked as a Claude session.
-            // Rows are indexed from the top of the visible screen,
-            // `stable_range.start`, here and wherever the layout is read.
-            let layout = if panels_enabled(config.loupe_panels, &pos.pane.copy_user_vars()) {
-                let (first, lines) = pos.pane.get_lines(stable_range.clone());
-                let rows: Vec<RowView> = lines
-                    .iter()
-                    .map(|line| RowView::from_line(line, &palette))
-                    .collect();
-                // The visible range always starts where asked; if it did not,
-                // the row indices would not match, so draw no panels.
-                if first == stable_range.start {
-                    classify_width(&rows, dims.cols)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            match layout {
-                Some(layout) => {
-                    self.panel_layouts.borrow_mut().insert(pane_id, layout);
-                }
-                None => {
-                    self.panel_layouts.borrow_mut().remove(&pane_id);
-                }
-            }
 
             struct LineRender<'a, 'b> {
                 term_window: &'a mut crate::TermWindow,
@@ -368,10 +389,6 @@ impl crate::TermWindow {
                 layers: &'a mut TripleLayerQuadAllocator<'b>,
                 error: Option<anyhow::Error>,
             }
-
-            let left_pixel_x = padding_left
-                + border.left.get() as f32
-                + (pos.left as f32 * self.render_metrics.cell_size.width as f32);
 
             let mut render = LineRender {
                 term_window: self,

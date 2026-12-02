@@ -15,6 +15,7 @@ use wezterm_term::Line;
 
 pub mod classify;
 pub mod colors;
+pub mod geometry;
 #[cfg(test)]
 mod fixtures;
 
@@ -114,7 +115,8 @@ pub fn panel_line_for(plan: &RowPlan) -> Option<PanelLine> {
     })
 }
 
-fn to_linear((r, g, b): Rgb) -> LinearRgba {
+/// An sRGB color as the renderer's linear color, opaque.
+pub fn to_linear((r, g, b): Rgb) -> LinearRgba {
     LinearRgba::with_srgba(r, g, b, 255)
 }
 
@@ -187,9 +189,13 @@ pub fn pt_to_px(pt: f32, dpi: usize) -> f32 {
 }
 
 /// Panels are drawn when the configuration switch is on and Lua has marked
-/// the pane with the user variable `LOUPE_PANELS=1`.
-pub fn panels_enabled(switch: bool, user_vars: &HashMap<String, String>) -> bool {
-    switch && user_vars.get("LOUPE_PANELS").map(String::as_str) == Some("1")
+/// the pane with the user variable `LOUPE_PANELS=1`. The pane's user
+/// variables are read only when the switch is on.
+pub fn panels_enabled(
+    switch: bool,
+    user_vars: impl FnOnce() -> HashMap<String, String>,
+) -> bool {
+    switch && user_vars().get("LOUPE_PANELS").map(String::as_str) == Some("1")
 }
 
 #[cfg(test)]
@@ -259,10 +265,12 @@ mod tests {
     #[test]
     fn panels_need_switch_and_mark() {
         let mut v = HashMap::new();
-        assert!(!panels_enabled(true, &v));
+        assert!(!panels_enabled(true, || v.clone()));
         v.insert("LOUPE_PANELS".into(), "1".into());
-        assert!(panels_enabled(true, &v));
-        assert!(!panels_enabled(false, &v));
+        assert!(panels_enabled(true, || v.clone()));
+        assert!(!panels_enabled(false, || v.clone()));
+        // With the switch off, the user variables are never read.
+        assert!(!panels_enabled(false, || unreachable!()));
     }
 
     #[test]

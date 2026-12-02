@@ -138,12 +138,17 @@ impl RenderMetrics {
 pub struct UtilSprites {
     pub white_space: Sprite,
     pub filled_box: Sprite,
+    /// A white antialiased disc, a dot of the pop panels' dot screen. Its
+    /// image is `dot_size` pixels square and is drawn at that size.
+    pub dot: Sprite,
+    pub dot_size: usize,
 }
 
 impl UtilSprites {
     pub fn new(
         glyph_cache: &mut GlyphCache,
         metrics: &RenderMetrics,
+        dpi: usize,
     ) -> Result<Self, OutOfTextureSpace> {
         let mut buffer = Image::new(
             metrics.cell_size.width as usize,
@@ -161,9 +166,57 @@ impl UtilSprites {
         buffer.clear_rect(cell_rect, black);
         let white_space = glyph_cache.atlas.allocate(&buffer)?;
 
+        let dot_image = dot_image(crate::panels::pt_to_px(crate::panels::DOT_RADIUS_PT, dpi));
+        let dot_size = dot_image.image_dimensions().0;
+        let dot = glyph_cache.atlas.allocate(&dot_image)?;
+
         Ok(Self {
             white_space,
             filled_box,
+            dot,
+            dot_size,
         })
+    }
+}
+
+/// A white disc of `radius` pixels, antialiased, centered in a square image
+/// one pixel wider than the disc on each side. Each pixel's alpha is the
+/// share of it the disc covers, estimated from its center's distance to the
+/// disc's edge; color is premultiplied, as the atlas holds it.
+fn dot_image(radius: f32) -> Image {
+    let size = (2. * radius).ceil() as usize + 2;
+    let center = size as f32 / 2.;
+    let mut image = Image::new(size, size);
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let coverage = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0., 1.);
+            let a = (coverage * 255.).round() as u8;
+            *image.pixel_mut(x, y) = SrgbaPixel::rgba(a, a, a, a).as_srgba32();
+        }
+    }
+    image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_is_a_disc_of_its_radius() {
+        // 1.5 points at 144 dots per inch is 3 pixels.
+        let image = dot_image(crate::panels::pt_to_px(crate::panels::DOT_RADIUS_PT, 144));
+        assert_eq!(image.image_dimensions(), (8, 8));
+        let alpha = |x: usize, y: usize| SrgbaPixel::with_srgba_u32(*image.pixel(x, y)).as_rgba().3;
+        assert_eq!(alpha(3, 3), 255);
+        assert_eq!(alpha(0, 0), 0);
+        assert_eq!(alpha(0, 3), 0);
+        // The covered area is close to the disc's area.
+        let total: f32 = (0..8)
+            .flat_map(|y| (0..8).map(move |x| (x, y)))
+            .map(|(x, y)| alpha(x, y) as f32 / 255.)
+            .sum();
+        assert!((total - std::f32::consts::PI * 9.).abs() < 1.0, "{}", total);
     }
 }
