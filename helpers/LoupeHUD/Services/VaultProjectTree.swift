@@ -586,6 +586,9 @@ struct LiveSessionLine: Identifiable, Equatable {
     let isIMac: Bool
     let light: SessionLight
     let hasWindow: Bool
+    /// The session's directory, which names its pane's color
+    /// (`PaneColor.folder(of:)`); nil when it has none.
+    var cwd: String? = nil
 }
 
 // MARK: - The menu bar's Open Sessions
@@ -762,10 +765,9 @@ private extension DateFormatter {
 
 // MARK: - Pane colors
 
-/// The color a project's terminal pane gets, and the pastel its Claude
-/// panels are filled with, so the Projects list draws each project in the
-/// color of its pane (Ben, 2026-12-02: design 2, "project as pane, sessions
-/// as panels").
+/// The color a session's terminal pane gets, and the pastel its Claude
+/// panels are filled with, so the Projects list draws each session's line
+/// as a panel in the colors of its tab (Ben, 2026-12-02).
 ///
 /// `color(folder:)` is a port of `project_color` in bbdaniels/personal,
 /// `deploy/mac/wezterm/sessions.py`, which paints a session's pane from the
@@ -800,6 +802,14 @@ enum PaneColor {
         let light = 0.20 + Double(b[5]) / 255 * 0.06
         let (r, g, bl) = hsvToRGB(hue, sat, light * 2)
         return RGB(r: UInt8(r * 255), g: UInt8(g * 255), b: UInt8(bl * 255))
+    }
+
+    /// The color of a session's own pane, which its Projects line is
+    /// drawn in: from its directory, as `sessions.py` paints its tab, or
+    /// its project's when it has none (nil when neither is known).
+    static func session(cwd: String?, project: RGB?) -> RGB? {
+        if let cwd, !cwd.isEmpty { return color(folder: folder(of: cwd)) }
+        return project
     }
 
     /// Python's `colorsys.hsv_to_rgb`.

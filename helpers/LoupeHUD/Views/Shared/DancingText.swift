@@ -23,9 +23,6 @@ struct DancingText: View {
     let text: String
     let size: CGFloat
     let weight: NSFont.Weight
-    /// The glyphs' color; nil is the appearance's label color. A project
-    /// band in the Projects list draws its name in white (`PaneColor`).
-    var ink: NSColor? = nil
 
     @AppStorage(DancingText.defaultsKey) private var enabled = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -35,12 +32,12 @@ struct DancingText: View {
 
     var body: some View {
         if enabled, !reduceMotion {
-            GlyphDance(text: text, font: Self.font(size: size, weight: weight), ink: ink)
+            GlyphDance(text: text, font: Self.font(size: size, weight: weight))
                 .allowsHitTesting(false)
         } else {
             Text(text)
                 .font(Font(Self.font(size: size, weight: weight)))
-                .foregroundColor(ink.map { Color(nsColor: $0) } ?? .primary)
+                .foregroundColor(.primary)
                 .lineLimit(1)
         }
     }
@@ -70,16 +67,15 @@ struct DancingTextToggle: View {
 private struct GlyphDance: NSViewRepresentable {
     let text: String
     let font: NSFont
-    let ink: NSColor?
 
     func makeNSView(context: Context) -> GlyphDanceView { GlyphDanceView() }
 
     func updateNSView(_ view: GlyphDanceView, context: Context) {
-        view.set(text: text, font: font, ink: ink)
+        view.set(text: text, font: font)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: GlyphDanceView, context: Context) -> CGSize? {
-        nsView.set(text: text, font: font, ink: ink)
+        nsView.set(text: text, font: font)
         let ideal = nsView.idealSize
         return CGSize(width: min(ideal.width, proposal.width ?? ideal.width), height: ideal.height)
     }
@@ -97,8 +93,7 @@ private final class GlyphDanceView: NSView {
 
     private var text = ""
     private var font = NSFont.systemFont(ofSize: 12)
-    private var ink: NSColor?
-    private var builtFor: (text: String, font: NSFont, ink: NSColor?, width: CGFloat)?
+    private var builtFor: (text: String, font: NSFont, width: CGFloat)?
     /// The focus observers of the current window, removed when it changes.
     private var focusObservers: [NSObjectProtocol] = []
 
@@ -113,11 +108,10 @@ private final class GlyphDanceView: NSView {
 
     deinit { focusObservers.forEach(NotificationCenter.default.removeObserver) }
 
-    func set(text: String, font: NSFont, ink: NSColor?) {
-        guard text != self.text || font != self.font || ink != self.ink else { return }
+    func set(text: String, font: NSFont) {
+        guard text != self.text || font != self.font else { return }
         self.text = text
         self.font = font
-        self.ink = ink
         setAccessibilityLabel(text)
         needsLayout = true
     }
@@ -133,7 +127,7 @@ private final class GlyphDanceView: NSView {
 
     override func layout() {
         super.layout()
-        if let built = builtFor, built.text == text, built.font == font, built.ink == ink, built.width == bounds.width { return }
+        if let built = builtFor, built.text == text, built.font == font, built.width == bounds.width { return }
         rebuild()
     }
 
@@ -185,7 +179,7 @@ private final class GlyphDanceView: NSView {
     private func rebuild() {
         guard let layer else { return }
         layer.sublayers?.forEach { $0.removeFromSuperlayer() }
-        builtFor = (text, font, ink, bounds.width)
+        builtFor = (text, font, bounds.width)
         guard bounds.width > 0, !text.isEmpty else { return }
 
         var line = line(for: text)
@@ -194,8 +188,8 @@ private final class GlyphDanceView: NSView {
             line = truncated
         }
 
-        var color = (ink ?? NSColor.labelColor).cgColor
-        effectiveAppearance.performAsCurrentDrawingAppearance { color = (ink ?? NSColor.labelColor).cgColor }
+        var color = NSColor.labelColor.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance { color = NSColor.labelColor.cgColor }
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
         let baseline = (bounds.height - (font.ascender - font.descender)) / 2 - font.descender
 
