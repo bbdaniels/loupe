@@ -119,6 +119,19 @@ fn is_full_width_of(row: &RowView, ncols: usize, edge: char) -> bool {
     }
 }
 
+/// A row whose first nonblank text is a dialog option's number, as in
+/// `  4. Chat about this`: the first row below the rule that parts a question
+/// dialog's options from "Chat about this".
+fn starts_with_option_number(row: &RowView) -> bool {
+    let mut cs = row.text.iter().skip_while(|c| **c == ' ').peekable();
+    let mut digits = 0;
+    while cs.peek().map_or(false, |c| c.is_ascii_digit()) {
+        cs.next();
+        digits += 1;
+    }
+    digits > 0 && cs.next() == Some(&'.') && cs.next() == Some(&' ')
+}
+
 /// A full-width rule of `─`: the prompt box's edges, or a dialog's top edge.
 /// A rule may carry a label set into it, as in `──── my session ─`.
 fn is_rule_row(row: &RowView, ncols: usize) -> bool {
@@ -214,12 +227,19 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
 
     // The prompt box: the last pair of rule rows with no rule row between
     // them whose first row between starts with `❯` (after leading spaces),
-    // and the rows between.
+    // and the rows between. A question dialog's last option ("Chat about
+    // this") and the dialog's foot are a prompt box too, whether or not the
+    // option is chosen: its first row starts with the option's number. Ben,
+    // 2026-12-03, of that look when the option was chosen: "i like that!".
     let rules: Vec<usize> = (0..n).filter(|&i| is_rule_row(&rows[i], ncols)).collect();
     let prompt_box = rules
         .windows(2)
         .rev()
-        .find(|pair| pair[0] + 1 < pair[1] && starts_with_input_marker(&rows[pair[0] + 1]))
+        .find(|pair| {
+            let first = &rows[pair[0] + 1];
+            pair[0] + 1 < pair[1]
+                && (starts_with_input_marker(first) || starts_with_option_number(first))
+        })
         .map(|pair| pair[0]..pair[1] + 1);
 
     let header = has_header(rows);
@@ -600,7 +620,8 @@ mod tests {
     #[test]
     fn a_rule_in_claudes_reply_is_no_prompt_box() {
         // Controller ruling: a pair of `─` rules is a prompt box only when
-        // the first row between them starts with `❯`. Here a full-width
+        // the first row between them starts with `❯` (or a dialog option's
+        // number). Here a full-width
         // rule in Claude's reply and a dialog's top rule do not pair.
         let n = 40;
         let rows = vec![
@@ -624,6 +645,47 @@ mod tests {
         let l = classify(&rows).unwrap();
         assert_eq!(l.zones.last().unwrap().kind, PromptBox);
         assert_eq!(l.zones.last().unwrap().rows, 6..9);
+    }
+
+    #[test]
+    fn a_question_dialog_is_drawn_as_with_chat_about_this_chosen() {
+        // Ben, 2026-12-03, of a question dialog with "Chat about this"
+        // chosen, where the turn's panel ran down through the questions and
+        // the last option sat in a box of its own: "i like that!". The same
+        // look holds whichever option is chosen: the rule above
+        // "Chat about this" and the dialog's bottom rule bound the box.
+        let n = 40;
+        let dialog = |chosen: usize| {
+            let opt = |k: usize, text: &str| {
+                let mark = if k == chosen { "❯" } else { " " };
+                plain_row(&format!("{mark} {k}. {text}"), n)
+            };
+            vec![
+                ben_row("❯ quiz me", n),
+                plain_row("", n),
+                plain_row("⏺ Reading 1 file…", n),
+                rule_row(n),
+                plain_row("←  ☐ Weights  ✔ Submit  →", n),
+                plain_row("", n),
+                plain_row("│ How should they reach students?", n),
+                plain_row("", n),
+                opt(1, "Private release"),
+                opt(2, "Baked in"),
+                opt(3, "Type something."),
+                rule_row(n),
+                opt(4, "Chat about this"),
+                plain_row("", n),
+                plain_row("Enter to select · Esc to cancel", n),
+                rule_row(n),
+                plain_row("", n),
+            ]
+        };
+        for chosen in 1..=4 {
+            let l = classify(&dialog(chosen)).unwrap();
+            assert_eq!(kinds(&l), [Ben, Claude, PromptBox], "option {}", chosen);
+            assert_eq!(l.zones[1].rows, 2..11, "option {}", chosen);
+            assert_eq!(l.zones[2].rows, 11..16, "option {}", chosen);
+        }
     }
 
     #[test]
