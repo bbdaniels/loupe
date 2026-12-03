@@ -59,8 +59,9 @@ final class AgentsService: ObservableObject {
         return a.gateTmux.map { gateAttachKey(host, $0) }
     }
 
-    /// The last scan, when it was made, and whether Loupe answered it.
-    private var attachCache: (map: [String: AttachInfo], at: Date, answered: Bool)?
+    /// The last scan, when it was made, and whether Loupe answered it with
+    /// a window: at least one pane.
+    private var attachCache: (map: [String: AttachInfo], at: Date, windowed: Bool)?
 
     private func attachScan() -> [String: AttachInfo] {
         if let c = attachCache, Date().timeIntervalSince(c.at) < 5 {
@@ -68,7 +69,7 @@ final class AgentsService: ObservableObject {
         }
         let panes = WezTerm.panes()
         let map = Self.scanAttaches(panes: panes ?? [])
-        attachCache = (map, Date(), panes != nil)
+        attachCache = (map, Date(), !(panes ?? []).isEmpty)
         return map
     }
 
@@ -80,9 +81,11 @@ final class AgentsService: ObservableObject {
     /// itself (`WezTerm.reopensOnMac`), once a run, as the config does for
     /// the iMac's sessions (Ben, 2026-12-02). Acts only on a scan Loupe
     /// answered after this run was launched, so the tabs it sees are this
-    /// run's.
+    /// run's, and only once Loupe has a window: a scan taken while the
+    /// config's `gui-startup` was still making its window found no pane, so
+    /// the tab was spawned into a window of its own (2026-12-03).
     private func reopenMacTabs(_ sessions: [AgentSession]) {
-        guard let scan = attachCache, scan.answered,
+        guard let scan = attachCache, scan.windowed,
               let app = NSRunningApplication.runningApplications(withBundleIdentifier: WezTerm.bundleIdentifier).first,
               let launched = app.launchDate, scan.at > launched else { return }
         let run = WezTerm.runId(pid: app.processIdentifier, launched: launched)
