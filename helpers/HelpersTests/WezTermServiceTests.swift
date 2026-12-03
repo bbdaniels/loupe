@@ -78,6 +78,16 @@ final class WezTermServiceTests: XCTestCase {
         XCTAssertEqual(WezTerm.macTabTitle(project: "ClaudeHUD"), "ClaudeHUD (Mac)")
     }
 
+    /// A running session's tab is named for its folder, or, run from the
+    /// home folder, for the session.
+    func testASessionRunFromHomeIsTitledWithItsName() {
+        XCTAssertEqual(WezTerm.macTabTitle(cwd: "/Users/b", name: "ppol 6818 research setup", home: "/Users/b"),
+                       "ppol 6818 research setup (Mac)")
+        XCTAssertEqual(WezTerm.macTabTitle(cwd: "/Users/b/", name: "x", home: "/Users/b"), "x (Mac)")
+        XCTAssertEqual(WezTerm.macTabTitle(cwd: "/Users/b/Projects/loupe", name: "x", home: "/Users/b"), "loupe (Mac)")
+        XCTAssertEqual(WezTerm.macTabTitle(cwd: "/Users/b", name: "", home: "/Users/b"), "Claude (Mac)")
+    }
+
     /// Loupe's config is the one opener of an iMac session's tab: ClaudeHUD
     /// asks it by this line (the gate's tmux session, a tab, the time in
     /// milliseconds), and only a gate session's name is ever asked, since the

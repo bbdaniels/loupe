@@ -87,6 +87,17 @@ enum WezTerm {
         "\(project.isEmpty ? "Claude" : project) (Mac)"
     }
 
+    /// The title of a running session's tab on this Mac: its folder's name,
+    /// or for a session run from the home folder, whose name says nothing,
+    /// the session's own name (Ben, 2026-12-03: a PPOL 6818 session's tab
+    /// read "bbdaniels").
+    static func macTabTitle(cwd: String, name: String, home: String = NSHomeDirectory()) -> String {
+        let path = URL(fileURLWithPath: cwd).standardizedFileURL.path
+        let atHome = cwd.isEmpty || path == URL(fileURLWithPath: home).standardizedFileURL.path
+        if atHome { return macTabTitle(project: name) }
+        return macTabTitle(project: URL(fileURLWithPath: cwd).lastPathComponent)
+    }
+
     /// The tab each attached session is in, by its attach key
     /// (`AgentsService.attachKey`): an iMac session by its tab's title, its
     /// tmux session name; a Mac session by the terminal of its attach

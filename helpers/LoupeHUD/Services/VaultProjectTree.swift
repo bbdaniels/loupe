@@ -34,9 +34,22 @@ struct VaultProject: Identifiable, Hashable {
     /// scan can tell when the filing of any session may have changed.
     var claims = ProjectResolver.Claims()
 
-    /// First absolute non-glob `cwds:` entry (for "New session here").
-    var primaryCwd: String? {
-        cwds.first { $0.hasPrefix("/") && !$0.contains("*") }
+    /// Where the project's sessions start (`launchCwd`).
+    var primaryCwd: String? { Self.launchCwd(cwds) }
+
+    /// The first absolute non-glob `cwds:` entry that exists on this Mac, an
+    /// iMac path under `~/Projects` read as this Mac's (`SessionHost.macPath`),
+    /// or with none existing the first such entry. Before this, an iMac path
+    /// listed first (PPOL 6818's `/home/bbdaniels/Projects/kobo-site`) started
+    /// a MacBook session in the home folder and kept an iMac launch on the
+    /// Mac (Ben, 2026-12-03).
+    static func launchCwd(_ cwds: [String],
+                          exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
+                          home: String = NSHomeDirectory()) -> String? {
+        let plain = cwds
+            .filter { $0.hasPrefix("/") && !$0.contains("*") }
+            .map { SessionHost.iMac.macPath($0, home: home) }
+        return plain.first(where: exists) ?? plain.first
     }
 
     /// Declared `manuscript:` directory when absolute — what the

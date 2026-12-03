@@ -463,3 +463,20 @@ final class PaneColorTests: XCTestCase {
         XCTAssertEqual(PaneColor.pastel(rgb("#ffffff")).hex, "#ffffff")
     }
 }
+
+final class LaunchCwdTests: XCTestCase {
+    /// A project's sessions start in its first folder that exists here, an
+    /// iMac path read as this Mac's.
+    func testTheLaunchFolderIsOneThatExistsOnThisMac() {
+        let home = "/Users/b"
+        let here: Set<String> = ["/Users/b/Projects/kobo-site", "/Users/b/Projects/course"]
+        let exists = { (p: String) in here.contains(p) }
+        XCTAssertEqual(VaultProject.launchCwd(["/home/bbdaniels/Projects/kobo-site", "/Users/b/Projects/course"],
+                                              exists: exists, home: home), "/Users/b/Projects/kobo-site")
+        XCTAssertEqual(VaultProject.launchCwd(["/home/bbdaniels/data", "/Users/b/Projects/course/**",
+                                               "/Users/b/Projects/course"], exists: exists, home: home),
+                       "/Users/b/Projects/course")
+        XCTAssertEqual(VaultProject.launchCwd(["/Users/b/gone"], exists: exists, home: home), "/Users/b/gone")
+        XCTAssertNil(VaultProject.launchCwd(["relative", "/a/*"], exists: exists, home: home))
+    }
+}

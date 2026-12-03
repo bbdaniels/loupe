@@ -688,8 +688,7 @@ final class AgentsService: ObservableObject {
             // LoupeHUD opens itself (the config opens tabs only for the iMac's
             // sessions), found again by the terminal that attach runs on.
             guard let tmux = a.gateTmux, let argv = WezTerm.macGateAttachArgv(session: tmux) else { return false }
-            let project = URL(fileURLWithPath: a.cwd).lastPathComponent
-            return WezTerm.open(title: WezTerm.macTabTitle(project: project), argv: argv, cwd: dir, find: find)
+            return WezTerm.open(title: WezTerm.macTabTitle(cwd: a.cwd, name: a.name), argv: argv, cwd: dir, find: find)
         }
         if let url = a.remoteControlURL {
             NSWorkspace.shared.open(url)
@@ -697,8 +696,7 @@ final class AgentsService: ObservableObject {
         }
         if a.hasDaemonJob {
             if let dir { TerminalService.preTrustFolder(dir) }
-            let project = URL(fileURLWithPath: a.cwd).lastPathComponent
-            return WezTerm.open(title: WezTerm.macTabTitle(project: project),
+            return WezTerm.open(title: WezTerm.macTabTitle(cwd: a.cwd, name: a.name),
                                 argv: WezTerm.shellArgv("claude attach \(a.id)"), cwd: dir, find: find)
         }
         return WezTerm.activateApp()
