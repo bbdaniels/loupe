@@ -31,8 +31,9 @@ pub const INK_MUTED: Rgb = (0x50, 0x50, 0x50);
 pub const CLAUDE_FILL: Rgb = (0xff, 0xff, 0xff);
 /// Claude's panels are white mixed this fraction toward the pane background,
 /// so they sit in the pane's color rather than glare (Ben, 2026-12-02: "The
-/// white behind the model turns a little too bright").
-pub const CLAUDE_TINT: f32 = 0.08;
+/// white behind the model turns a little too bright"). At 0.08 the fill was
+/// #eff3f4 on #376473, which Ben could not see.
+pub const CLAUDE_TINT: f32 = 0.16;
 /// Fill of Ben's panels (#ffe135).
 pub const BEN_FILL: Rgb = (0xff, 0xe1, 0x35);
 /// The hard plate behind every panel and tab (#ff3d8b).
@@ -223,10 +224,10 @@ mod tests {
 
     #[test]
     fn claude_fill_takes_a_slight_tint_of_the_background() {
-        // A project blue (#1e3a5f): white moves 8% of the way toward it.
+        // A project blue (#1e3a5f): white moves 16% of the way toward it.
         let blue = SrgbaTuple(0x1e as f32 / 255.0, 0x3a as f32 / 255.0, 0x5f as f32 / 255.0, 1.0);
-        assert_eq!(fill_for(PanelKind::Claude, blue), (0xed, 0xef, 0xf2));
-        assert_eq!(fill_for(PanelKind::PromptBox, blue), (0xed, 0xef, 0xf2));
+        assert_eq!(fill_for(PanelKind::Claude, blue), (0xdb, 0xdf, 0xe5));
+        assert_eq!(fill_for(PanelKind::PromptBox, blue), (0xdb, 0xdf, 0xe5));
         assert_eq!(fill_for(PanelKind::Ben, blue), BEN_FILL);
         assert_eq!(fill_for(PanelKind::Claude, WHITE), CLAUDE_FILL);
     }
