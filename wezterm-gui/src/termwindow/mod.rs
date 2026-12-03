@@ -1237,6 +1237,12 @@ impl TermWindow {
                     pane_id,
                 } => {
                     self.emit_user_var_event(pane_id, name, value);
+                    // A user variable can change how the pane draws (Loupe's
+                    // pop panels are on while LOUPE_PANELS=1), and the config
+                    // sets it with inject_output, which draws nothing itself:
+                    // a Mac tab idle at Claude's prompt stayed unformatted
+                    // until a focus change redrew it (Ben, 2026-12-02).
+                    self.mux_pane_output_event(pane_id);
                 }
                 MuxNotification::WindowTitleChanged { .. }
                 | MuxNotification::Alert {
