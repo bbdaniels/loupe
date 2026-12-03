@@ -2,7 +2,7 @@
 //! a light fill, so every glyph color is remapped to dark ink, muted ink or a
 //! darkened accent, and cell backgrounds to a pale tint or nothing.
 
-use super::{Rgb, BEN_BG, INK, INK_MUTED};
+use super::{Rgb, BEN_BG, INK, INK_MUTED, PASTEL_LIGHTNESS, PASTEL_SATURATION};
 
 /// Saturation below this counts as a grey.
 const GREY_SATURATION: f32 = 0.15;
@@ -107,6 +107,18 @@ pub fn ink_fg(fg: Rgb, fill: Rgb) -> Rgb {
         out = from_hsl(h, s, l);
     }
     out
+}
+
+/// A pale pastel of `bg`'s hue, for Claude's panels: the hue of the pane's
+/// color at `PASTEL_SATURATION` and `PASTEL_LIGHTNESS`, whatever the pane's own
+/// saturation and lightness, so the panel reads as that color even with no
+/// white beside it. A grey pane, which has no hue to give, gets white.
+pub fn pastel(bg: Rgb) -> Rgb {
+    let (h, s, _) = to_hsl(bg);
+    if s < GREY_SATURATION / 2.0 {
+        return (0xff, 0xff, 0xff);
+    }
+    from_hsl(h, PASTEL_SATURATION, PASTEL_LIGHTNESS)
 }
 
 /// A cell background remapped for a panel; `None` means draw no cell

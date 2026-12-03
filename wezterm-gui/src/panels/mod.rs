@@ -27,13 +27,15 @@ pub type Rgb = (u8, u8, u8);
 pub const INK: Rgb = (0x00, 0x00, 0x00);
 /// Muted ink for the greys Claude Code draws (#505050; was #6b6b6b).
 pub const INK_MUTED: Rgb = (0x50, 0x50, 0x50);
-/// The white Claude's panels start from (#ffffff), before `CLAUDE_TINT`.
+/// White, the fill of Claude's panels in a pane with no color of its own
+/// (#ffffff); in a colored pane the fill is `colors::pastel` of its color.
 pub const CLAUDE_FILL: Rgb = (0xff, 0xff, 0xff);
-/// Claude's panels are white mixed this fraction toward the pane background,
-/// so they sit in the pane's color rather than glare (Ben, 2026-12-02: "The
-/// white behind the model turns a little too bright"). At 0.08 the fill was
-/// #eff3f4 on #376473, which Ben could not see.
-pub const CLAUDE_TINT: f32 = 0.16;
+/// Claude's panels are a pale pastel of the pane's hue at this lightness and
+/// saturation (Ben, 2026-12-02: "The white behind the model turns a little too
+/// bright"). A first try mixed white 8%, then 16%, toward the pane color: on a
+/// #3f6b63 pane that gave #e0e7e6, a grey Ben saw as "still pure white".
+pub const PASTEL_LIGHTNESS: f32 = 0.92;
+pub const PASTEL_SATURATION: f32 = 0.55;
 /// Fill of Ben's panels (#ffe135).
 pub const BEN_FILL: Rgb = (0xff, 0xe1, 0x35);
 /// The hard plate behind every panel and tab (#ff3d8b).
@@ -108,18 +110,14 @@ impl PanelLine {
 }
 
 /// The fill of a panel of `kind` in a pane whose background is
-/// `background`: Ben's yellow, or Claude's white tinted toward the background.
+/// `background`: Ben's yellow, or a pastel of the background's hue for Claude.
 pub fn fill_for(kind: PanelKind, background: SrgbaTuple) -> Rgb {
     match kind {
         PanelKind::Ben => BEN_FILL,
         PanelKind::Claude | PanelKind::PromptBox => {
             let SrgbaTuple(r, g, b, _) = background;
-            let mix = |white: u8, c: f32| {
-                let white = white as f32 / 255.0;
-                ((white + (c.clamp(0.0, 1.0) - white) * CLAUDE_TINT) * 255.0).round() as u8
-            };
-            let (wr, wg, wb) = CLAUDE_FILL;
-            (mix(wr, r), mix(wg, g), mix(wb, b))
+            let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+            colors::pastel((byte(r), byte(g), byte(b)))
         }
     }
 }
@@ -223,13 +221,17 @@ mod tests {
     const WHITE: SrgbaTuple = SrgbaTuple(1.0, 1.0, 1.0, 1.0);
 
     #[test]
-    fn claude_fill_takes_a_slight_tint_of_the_background() {
-        // A project blue (#1e3a5f): white moves 16% of the way toward it.
-        let blue = SrgbaTuple(0x1e as f32 / 255.0, 0x3a as f32 / 255.0, 0x5f as f32 / 255.0, 1.0);
-        assert_eq!(fill_for(PanelKind::Claude, blue), (0xdb, 0xdf, 0xe5));
-        assert_eq!(fill_for(PanelKind::PromptBox, blue), (0xdb, 0xdf, 0xe5));
-        assert_eq!(fill_for(PanelKind::Ben, blue), BEN_FILL);
+    fn claude_fill_is_a_pastel_of_the_background_hue() {
+        let srgb = |(r, g, b): Rgb| {
+            SrgbaTuple(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
+        };
+        // A project blue and the teal of Ben's screenshot (2026-12-02).
+        assert_eq!(fill_for(PanelKind::Claude, srgb((0x1e, 0x3a, 0x5f))), (0xdf, 0xe9, 0xf6));
+        assert_eq!(fill_for(PanelKind::PromptBox, srgb((0x3f, 0x6b, 0x63))), (0xdf, 0xf6, 0xf2));
+        assert_eq!(fill_for(PanelKind::Ben, srgb((0x3f, 0x6b, 0x63))), BEN_FILL);
+        // A grey pane has no hue to give: white.
         assert_eq!(fill_for(PanelKind::Claude, WHITE), CLAUDE_FILL);
+        assert_eq!(fill_for(PanelKind::Claude, srgb((0x30, 0x30, 0x30))), CLAUDE_FILL);
     }
 
     #[test]

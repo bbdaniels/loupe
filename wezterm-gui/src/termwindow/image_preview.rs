@@ -600,6 +600,54 @@ fn is_size_start(tail: &[char]) -> bool {
     i == tail.len()
 }
 
+/// The index of the space before a size that ends `chars[..end]`, looking no
+/// further left than `start + 2`.
+fn size_split(chars: &[char], start: usize, end: usize) -> Option<usize> {
+    let mut i = end;
+    while i > start + 2 {
+        i -= 1;
+        if chars[i] == '(' && chars[i - 1] == ' ' && is_size_start(&chars[i + 1..end]) {
+            return Some(i - 1);
+        }
+    }
+    None
+}
+
+/// The column where the size starts when Claude Code prints it beside the
+/// last row of a wrapped path rather than the first (Claude Code 2.1.334,
+/// 2026-12-02, in a 112 column pane):
+///
+/// ```text
+///   › [image]/tmp/claude-1000/…/scratch
+///            pad/compare.png               (338.9KB)
+/// ```
+///
+/// Read across the rows under `rows[r]` that go on in the path's column with
+/// a blank margin, up to the first that ends in a size.
+fn size_col_below(rows: &[RowCells], r: usize, path_col: usize, marker_row: usize) -> Option<usize> {
+    for k in r + 1..rows.len().min(r + MAX_SENT_ROWS) {
+        let next = &rows[k];
+        if k != marker_row && marker_in(next).is_some() {
+            return None;
+        }
+        // The path goes on in the first cell of its column, under a blank
+        // margin (or the wrapped marker).
+        let start = next.cols.iter().position(|&col| col >= path_col)?;
+        let margin_blank = k == marker_row || next.chars[..start].iter().all(|c| c.is_whitespace());
+        if !margin_blank || next.cols[start] != path_col || next.chars[start].is_whitespace() {
+            return None;
+        }
+        let mut end = next.chars.len();
+        while end > start && next.chars[end - 1].is_whitespace() {
+            end -= 1;
+        }
+        if let Some(space) = size_split(&next.chars, start, end) {
+            return Some(next.cols[space]);
+        }
+    }
+    None
+}
+
 /// Finds the files a session sent, each printed by Claude Code as
 /// `[file]<path> (<size>)`. The path and the size are two columns: in a
 /// pane too narrow for the line the path wraps inside its own column, cut
@@ -632,19 +680,15 @@ pub fn find_sent_files(rows: &[RowCells]) -> Vec<Vec<SentPath>> {
         }
         let path_col = row.cols[start];
 
-        // The space before the size, if the row has one.
-        let mut split = None;
-        let mut i = end;
-        while i > start + 2 {
-            i -= 1;
-            if row.chars[i] == '(' && row.chars[i - 1] == ' ' && is_size_start(&row.chars[i + 1..end]) {
-                split = Some(i - 1);
-                break;
-            }
-        }
+        // The space before the size, if the row has one; else the column of
+        // a size printed on a row below, beside the path's last row.
+        let split = size_split(&row.chars, start, end);
         let (mut path_end, size_col, mut size_closed) = match split {
             Some(space) => (space, Some(row.cols[space]), row.chars[end - 1] == ')'),
-            None => (end, None, true),
+            None => match size_col_below(rows, r, path_col, marker_row) {
+                Some(col) => (end, Some(col), false),
+                None => (end, None, true),
+            },
         };
         while path_end > start && row.chars[path_end - 1].is_whitespace() {
             path_end -= 1;
@@ -2659,6 +2703,31 @@ mod test {
         // Text above a marker that is not a pointer is not a path's first row.
         assert!(sent(&["see       /tmp/x.png (9", "[image]   KB)"]).is_empty());
         assert!(sent(&["          /tmp/x.png (9", "[image]   KB)"]).is_empty());
+    }
+
+    #[test]
+    fn a_sent_file_whose_size_is_beside_its_last_row_is_read() {
+        // As Claude Code 2.1.334 drew a sent image in a 112 column pane on
+        // 2026-12-02 (read from the pane with `wezterm cli get-text`): the
+        // path fills its column, and the size sits beside its last row.
+        let rows = [
+            "",
+            "  \u{203a} [image]/tmp/claude-1000/-home-b/scratch ",
+            "           pad/compare.png               (338.9KB)",
+            "",
+        ];
+        assert_eq!(
+            sent(&rows),
+            vec![vec![
+                "/tmp/claude-1000/-home-b/scratchpad/compare.png".to_string(),
+                "/tmp/claude-1000/-home-b/scratch".to_string(),
+            ]]
+        );
+        // A size on a later line that is not this one's is not read.
+        assert_eq!(
+            sent(&["  \u{203a} [image]/tmp/a.png", "", "  x (9 KB)"]),
+            vec![vec!["/tmp/a.png".to_string()]]
+        );
     }
 
     #[test]
