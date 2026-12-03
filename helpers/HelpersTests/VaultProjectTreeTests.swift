@@ -409,3 +409,46 @@ final class VaultWatchTests: XCTestCase {
                        "# Saturday, November 8, 2025\n\n- [ ] \n## Notes\n\n")
     }
 }
+
+/// `PaneColor` against its sources: `project_color` in bbdaniels/personal
+/// `deploy/mac/wezterm/sessions.py` (expected values printed by that Python,
+/// 2026-12-02) and Loupe's `pastel` (`wezterm-gui/src/panels/colors.rs`,
+/// whose own test fixtures are repeated here).
+final class PaneColorTests: XCTestCase {
+
+    func testColorMatchesSessionsPy() {
+        let expected: [(String, String)] = [
+            ("loupe", "#2f6c63"), ("personal", "#5d7331"), ("obsidian", "#1e5878"),
+            ("dissertation", "#462c6e"), ("qutub-india", "#0d6e48"), (".claude", "#6a8038"),
+            ("cv", "#3f7610"), ("career", "#497812"), ("Projects", "#22835e"),
+            ("bbdaniels", "#256575"), ("estonia-qbs", "#2e6c3c"),
+            ("sportspredict-nfl", "#247f67"), ("ppol-6818", "#1a117f"),
+        ]
+        for (name, hex) in expected {
+            XCTAssertEqual(PaneColor.color(folder: name).hex, hex, name)
+        }
+    }
+
+    func testFolderIsTheLastComponentAsSessionsPyTakesIt() {
+        XCTAssertEqual(PaneColor.folder(of: "/Users/bbdaniels/Projects/loupe"), "loupe")
+        XCTAssertEqual(PaneColor.folder(of: "/home/bbdaniels/Projects/loupe/"), "loupe")
+        XCTAssertEqual(PaneColor.folder(of: "/Users/bbdaniels/.claude"), ".claude")
+        XCTAssertEqual(PaneColor.folder(of: "/"), "Projects")
+    }
+
+    func testPastelMatchesLoupesPanelFill() {
+        func rgb(_ hex: String) -> PaneColor.RGB {
+            let v = UInt32(hex.dropFirst(), radix: 16)!
+            return .init(r: UInt8(v >> 16 & 0xff), g: UInt8(v >> 8 & 0xff), b: UInt8(v & 0xff))
+        }
+        // colors.rs's fixtures, then a project color.
+        XCTAssertEqual(PaneColor.pastel(rgb("#1e3a5f")).hex, "#dfe9f6")
+        XCTAssertEqual(PaneColor.pastel(rgb("#3f6b63")).hex, "#dff6f2")
+        XCTAssertEqual(PaneColor.pastel(rgb("#376473")).hex, "#dff0f6")
+        XCTAssertEqual(PaneColor.pastel(PaneColor.color(folder: "loupe")).hex, "#dff6f3")
+        XCTAssertEqual(PaneColor.pastel(PaneColor.color(folder: "ppol-6818")).hex, "#e1dff6")
+        // A grey has no hue to give: white.
+        XCTAssertEqual(PaneColor.pastel(rgb("#303030")).hex, "#ffffff")
+        XCTAssertEqual(PaneColor.pastel(rgb("#ffffff")).hex, "#ffffff")
+    }
+}

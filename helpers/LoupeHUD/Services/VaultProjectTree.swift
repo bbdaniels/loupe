@@ -1,8 +1,9 @@
 import Foundation
+import CryptoKit
 
 // The Projects tab's model: one `VaultProject` per vault folder with a
 // `Tasks.md`, the one frontmatter reader, the cwd → project resolver, and the
-// parent → children tree. Foundation-only
+// parent → children tree, and the panes' project colors. Foundation and CryptoKit only
 // and free of app state so the unit-test bundle compiles this file directly
 // (see project.yml → HelpersTests).
 
@@ -757,4 +758,111 @@ private extension DateFormatter {
         f.timeZone = TimeZone(secondsFromGMT: 0)
         return f
     }()
+}
+
+// MARK: - Pane colors
+
+/// The color a project's terminal pane gets, and the pastel its Claude
+/// panels are filled with, so the Projects list draws each project in the
+/// color of its pane (Ben, 2026-12-02: design 2, "project as pane, sessions
+/// as panels").
+///
+/// `color(folder:)` is a port of `project_color` in bbdaniels/personal,
+/// `deploy/mac/wezterm/sessions.py`, which paints a session's pane from the
+/// last component of its directory (`folder_of`); that Python is the one
+/// rule, and the tests pin this copy to its output. `pastel` is Loupe's own
+/// rule for a Claude panel's fill (`wezterm-gui/src/panels/colors.rs`,
+/// `pastel`), in the same `Float` arithmetic.
+enum PaneColor {
+    struct RGB: Equatable {
+        let r: UInt8, g: UInt8, b: UInt8
+        var hex: String { String(format: "#%02x%02x%02x", r, g, b) }
+    }
+
+    /// The key `sessions.py` colors a pane by: the last component of the
+    /// session's directory. A project's row uses its launch directory
+    /// (`primaryCwd`), where its sessions start.
+    static func folder(of path: String) -> String {
+        let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+        let last = trimmed.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? ""
+        return last.isEmpty ? "Projects" : last
+    }
+
+    /// `project_color(name)`: hue from the first four bytes of the name's
+    /// SHA-256 times the golden ratio, saturation 0.55 to 0.90 and value
+    /// 0.40 to 0.52 from the next two, each channel truncated as Python's
+    /// `int()` does.
+    static func color(folder name: String) -> RGB {
+        let b = Array(SHA256.hash(data: Data(name.utf8)))
+        let seed = UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3])
+        let hue = (Double(seed) * 0.618033988749895).truncatingRemainder(dividingBy: 1.0)
+        let sat = 0.55 + Double(b[4]) / 255 * 0.35
+        let light = 0.20 + Double(b[5]) / 255 * 0.06
+        let (r, g, bl) = hsvToRGB(hue, sat, light * 2)
+        return RGB(r: UInt8(r * 255), g: UInt8(g * 255), b: UInt8(bl * 255))
+    }
+
+    /// Python's `colorsys.hsv_to_rgb`.
+    private static func hsvToRGB(_ h: Double, _ s: Double, _ v: Double) -> (Double, Double, Double) {
+        if s == 0 { return (v, v, v) }
+        let i = Int(h * 6.0)
+        let f = h * 6.0 - Double(i)
+        let p = v * (1 - s), q = v * (1 - s * f), t = v * (1 - s * (1 - f))
+        switch i % 6 {
+        case 0: return (v, t, p)
+        case 1: return (q, v, p)
+        case 2: return (p, v, t)
+        case 3: return (p, q, v)
+        case 4: return (t, p, v)
+        default: return (v, p, q)
+        }
+    }
+
+    /// Loupe's Claude panel fill on a pane of this color: its hue at
+    /// saturation 0.55 and lightness 0.92, or white for a grey, which has
+    /// no hue to give.
+    static func pastel(_ c: RGB) -> RGB {
+        let (h, s, _) = toHSL(c)
+        if s < greySaturation / 2 { return RGB(r: 255, g: 255, b: 255) }
+        return fromHSL(h, pastelSaturation, pastelLightness)
+    }
+
+    private static let greySaturation: Float = 0.15
+    private static let pastelSaturation: Float = 0.55
+    private static let pastelLightness: Float = 0.92
+
+    private static func toHSL(_ c: RGB) -> (Float, Float, Float) {
+        let r = Float(c.r) / 255, g = Float(c.g) / 255, b = Float(c.b) / 255
+        let mx = max(r, g, b), mn = min(r, g, b)
+        let l = (mx + mn) / 2, d = mx - mn
+        if d == 0 { return (0, 0, l) }
+        let s = d / (1 - abs(2 * l - 1))
+        let h: Float
+        if mx == r { h = euclidMod((g - b) / d, 6) }
+        else if mx == g { h = (b - r) / d + 2 }
+        else { h = (r - g) / d + 4 }
+        return (h * 60, s, l)
+    }
+
+    private static func fromHSL(_ h: Float, _ s: Float, _ l: Float) -> RGB {
+        let c = (1 - abs(2 * l - 1)) * s
+        let x = c * (1 - abs(euclidMod(h / 60, 2) - 1))
+        let m = l - c / 2
+        let (r, g, b): (Float, Float, Float)
+        switch Int((h / 60).rounded(.down)) {
+        case 0: (r, g, b) = (c, x, 0)
+        case 1: (r, g, b) = (x, c, 0)
+        case 2: (r, g, b) = (0, c, x)
+        case 3: (r, g, b) = (0, x, c)
+        case 4: (r, g, b) = (x, 0, c)
+        default: (r, g, b) = (c, 0, x)
+        }
+        func byte(_ v: Float) -> UInt8 { UInt8(min(max(((v + m) * 255).rounded(), 0), 255)) }
+        return RGB(r: byte(r), g: byte(g), b: byte(b))
+    }
+
+    private static func euclidMod(_ a: Float, _ n: Float) -> Float {
+        let r = a.truncatingRemainder(dividingBy: n)
+        return r < 0 ? r + n : r
+    }
 }

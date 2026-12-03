@@ -425,11 +425,15 @@ private struct GeneralRowView: View {
 /// that most needs him.
 struct HeaderLight: View {
     let light: SessionLight
+    /// On a project band (`PaneStyle`): a thin white ring keeps the dot
+    /// apart from the band's color.
+    var onBand = false
     var onTap: () -> Void
 
     var body: some View {
         Button(action: onTap) {
             Circle().fill(light.color)
+                .overlay(Circle().stroke(Color.white.opacity(onBand ? 0.85 : 0), lineWidth: 1))
                 .frame(width: 7, height: 7).padding(3).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -448,17 +452,22 @@ private struct DueChip: View {
     let due: ActiveTasks.NextDue
     /// Passed in, never read from the clock here: see `VaultTabView.today`.
     let today: Date
+    /// On a project band (`PaneStyle`): light tints of red and orange, and
+    /// white, on a white wash, since the band is dark.
+    var onBand = false
     @Environment(\.fontScale) private var scale
 
     var body: some View {
         let days = ActiveTasks.daysUntil(due.date, today: today)
         let tint: Color = days < 0 ? .red : days <= 2 ? .orange : .secondary
+        let ink: Color = !onBand ? (tint == .secondary ? .secondary.opacity(0.6) : tint.opacity(0.95))
+            : days < 0 ? PaneStyle.lateOnBand : days <= 2 ? PaneStyle.soonOnBand : .white.opacity(0.85)
         Text(ActiveTasks.dueLabel(due.date, today: today))
             .font(.custom("Fira Code", size: 10 * scale))
-            .foregroundColor(tint == .secondary ? .secondary.opacity(0.6) : tint.opacity(0.95))
+            .foregroundColor(ink)
             .padding(.horizontal, 4)
             .padding(.vertical, 1)
-            .background(RoundedRectangle(cornerRadius: 3).fill(tint.opacity(0.12)))
+            .background(RoundedRectangle(cornerRadius: 3).fill(onBand ? Color.white.opacity(0.16) : tint.opacity(0.12)))
             .help("\(due.title) — due \(Self.full.string(from: due.date))")
     }
 
@@ -502,41 +511,67 @@ private struct ProjectRowView: View {
     /// Leading inset that marks a row as a child of the row above it.
     private static let childInset: CGFloat = 18
 
+    /// The color of this project's panes, keyed as `sessions.py` keys them:
+    /// the last component of the launch directory, where its sessions start.
+    /// nil for a project with no `cwds:`, which keeps the plain look, since
+    /// its sessions run in folders no row can name.
+    private var pane: PaneColor.RGB? {
+        project.primaryCwd.map { PaneColor.color(folder: PaneColor.folder(of: $0)) }
+    }
+
     var body: some View {
+        let color = self.pane
+        let panel = color.map { PaneColor.pastel($0).swiftUI }
+        // On a band the row starts at its level; plain rows keep their insets.
+        let level: CGFloat = isChild ? Self.childInset : (color == nil ? 4 : 0)
         VStack(alignment: .leading, spacing: 0) {
-            header
+            header(band: color?.swiftUI, level: level)
             ForEach(sessionLines) { line in
-                SessionLineView(line: line, inset: (isChild ? Self.childInset : 4) + 12) {
+                SessionLineView(line: line, inset: level + 12, panel: panel) {
                     if let s = badgeSessionsProvider().first(where: { $0.id == line.id }) { open(s) } else { NSSound.beep() }
                 }
             }
-            ForEach(lostTrees) { LostTreeLineView(tree: $0, inset: (isChild ? Self.childInset : 4) + 12) }
+            ForEach(lostTrees) { LostTreeLineView(tree: $0, inset: level + 12, panel: panel) }
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 6) {
-            DancingText(text: project.name, size: 14 * scale, weight: isChild ? .regular : .semibold)
+    @ViewBuilder private func header(band: Color?, level: CGFloat) -> some View {
+        let onBand = band != nil
+        let row = HStack(spacing: 6) {
+            DancingText(text: project.name, size: 14 * scale, weight: isChild ? .regular : .semibold,
+                        ink: onBand ? .white : nil)
             if let light = liveSessions.light {
-                HeaderLight(light: light, onTap: focusNextLiveSession)
+                HeaderLight(light: light, onBand: onBand, onTap: focusNextLiveSession)
             }
             if let due = project.nextDue {
-                DueChip(due: due, today: today)
+                DueChip(due: due, today: today, onBand: onBand)
             }
             Spacer()
-            manuscriptorButton
+            manuscriptorButton(onBand: onBand)
             if effectiveDate > .distantPast {
                 Text(relativeAge(effectiveDate))
                     .font(.custom("Fira Code", size: 10 * scale))
-                    .foregroundColor(.secondary.opacity(0.5))
+                    .foregroundColor(onBand ? .white.opacity(0.7) : .secondary.opacity(0.5))
             }
-            magicLaunchButton
+            magicLaunchButton(onBand: onBand)
         }
-        // Match Session History's project-row rhythm: 8pt vertical padding on
-        // a top-level line, flush rows (VStack spacing 0). Children sit a
-        // little tighter so a family reads as one group.
-        .padding(.leading, isChild ? Self.childInset : 4)
-        .padding(.vertical, isChild ? 5 : 8)
+        if let band {
+            // Design 2 (Ben, 2026-12-02): the project is its pane, a flat
+            // band of the pane's color from the row's level to the edge.
+            row
+                .padding(.leading, 8).padding(.trailing, 6)
+                .padding(.vertical, isChild ? 3 : 5)
+                .background(RoundedRectangle(cornerRadius: PaneStyle.radius).fill(band))
+                .padding(.leading, level).padding(.trailing, PaneStyle.trailing)
+                .padding(.top, isChild ? 4 : 8).padding(.bottom, 4)
+        } else {
+            // Match Session History's project-row rhythm: 8pt vertical padding on
+            // a top-level line, flush rows (VStack spacing 0). Children sit a
+            // little tighter so a family reads as one group.
+            row
+                .padding(.leading, level)
+                .padding(.vertical, isChild ? 5 : 8)
+        }
     }
 
     /// The directory a launch targets: the project's first glob-free `cwds:`
@@ -550,11 +585,12 @@ private struct ProjectRowView: View {
     /// The row's launcher controls. Row order: Manuscriptor (only when
     /// `manuscript:` is declared) · age · magic launch. Always shown; a
     /// project with no `cwds:` launches into `~` (see `launchCwd`).
-    @ViewBuilder private var magicLaunchButton: some View {
+    @ViewBuilder private func magicLaunchButton(onBand: Bool) -> some View {
         Button { launch(cwd: launchCwd) } label: {
             Image(systemName: launched ? "checkmark.circle.fill" : "pencil.and.outline")
                 .font(.system(size: 11 * scale, weight: .semibold))
-                .foregroundColor(launched ? .green
+                .foregroundColor(launched ? (onBand ? .white : .green)
+                                 : onBand ? .white.opacity(launchHovering ? 1 : 0.6)
                                  : .secondary.opacity(launchHovering ? 0.95 : 0.45))
         }
         .buttonStyle(.plain)
@@ -567,7 +603,7 @@ private struct ProjectRowView: View {
         }
     }
 
-    @ViewBuilder private var manuscriptorButton: some View {
+    @ViewBuilder private func manuscriptorButton(onBand: Bool) -> some View {
         if let dir = project.manuscriptDir {
             Button {
                 terminalService.openInManuscriptor(URL(fileURLWithPath: dir))
@@ -575,7 +611,7 @@ private struct ProjectRowView: View {
                 // TODO: swap for the Manuscriptor quill mark
                 Image(systemName: "signature")
                     .font(.system(size: 11 * scale))
-                    .foregroundColor(.secondary.opacity(0.45))
+                    .foregroundColor(onBand ? .white.opacity(0.6) : .secondary.opacity(0.45))
             }
             .buttonStyle(.plain)
             .help("Open in Manuscriptor")
@@ -739,6 +775,9 @@ extension LiveSessionLine {
 struct SessionLineView: View {
     let line: LiveSessionLine
     let inset: CGFloat
+    /// The pastel of its project's pane color: the line is drawn as one of
+    /// Loupe's Claude panels (`PaneStyle`). nil keeps the plain line.
+    var panel: Color? = nil
     let onOpen: () -> Void
     @Environment(\.fontScale) private var scale
     @EnvironmentObject private var agentsService: AgentsService
@@ -762,9 +801,9 @@ struct SessionLineView: View {
                     if showsClose {
                         Image(systemName: "xmark")
                             .font(.system(size: 9 * scale, weight: .semibold))
-                            .foregroundColor(.primary.opacity(0.8))
+                            .foregroundColor(panel != nil ? PaneStyle.ink : .primary.opacity(0.8))
                     } else {
-                        Circle().fill(line.light.color)
+                        Circle().fill(panel != nil ? line.light.colorOnPastel : line.light.color)
                             .frame(width: 6, height: 6)
                     }
                 }
@@ -783,18 +822,20 @@ struct SessionLineView: View {
                     Text(line.name)
                         .font(.system(size: 11.5 * scale))
                         .strikethrough(stopping)
-                        .foregroundColor(.primary.opacity(stopping ? 0.45 : line.hasWindow ? 0.85 : 0.6))
+                        .foregroundColor(panel != nil
+                                         ? (stopping || !line.hasWindow ? PaneStyle.muted : PaneStyle.ink)
+                                         : .primary.opacity(stopping ? 0.45 : line.hasWindow ? 0.85 : 0.6))
                         .lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 8)
                     if waitingToOpen {
                         Image(systemName: "clock")
                             .font(.system(size: 9.5 * scale))
-                            .foregroundColor(.secondary)
+                            .foregroundColor(panel != nil ? PaneStyle.muted : .secondary)
                             .accessibilityLabel("Opens when its turn ends")
                     }
                     Text(line.machine)
                         .font(.custom("Fira Code", size: 9.5 * scale))
-                        .foregroundColor(.secondary.opacity(0.7))
+                        .foregroundColor(panel != nil ? PaneStyle.muted : .secondary.opacity(0.7))
                 }
                 .contentShape(Rectangle())
             }
@@ -803,10 +844,7 @@ struct SessionLineView: View {
                   : line.hasWindow ? "Click to bring its tab forward."
                   : "Not open in a terminal here: click to open it in a new tab.")
         }
-        .padding(.leading, inset)
-        .padding(.trailing, 4)
-        .padding(.vertical, 2)
-        .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(hovering ? 0.08 : 0)))
+        .paneLine(inset: inset, panel: panel, hovering: hovering)
         .onHover { hovering = $0 }
     }
 
@@ -844,36 +882,36 @@ struct SessionLineView: View {
 struct LostTreeLineView: View {
     let tree: StrayTree
     let inset: CGFloat
+    /// As `SessionLineView.panel`.
+    var panel: Color? = nil
     @Environment(\.fontScale) private var scale
     @State private var hovering = false
     @State private var stopping = false
 
     var body: some View {
         HStack(spacing: 6) {
-            Circle().fill(Color.red)
+            Circle().fill(panel != nil ? SessionLight.attention.colorOnPastel : Color.red)
                 .frame(width: 6, height: 6).frame(width: 10)
             Text(tree.command)
                 .font(.custom("Fira Code", size: 10.5 * scale))
-                .foregroundColor(.primary.opacity(0.6))
+                .foregroundColor(panel != nil ? PaneStyle.muted : .primary.opacity(0.6))
                 .lineLimit(1).truncationMode(.tail)
             Spacer(minLength: 8)
             Text("\(tree.host == .iMac ? "iMac" : "MacBook") · \(Self.age(tree.seconds))")
                 .font(.custom("Fira Code", size: 9.5 * scale))
-                .foregroundColor(.secondary.opacity(0.7))
+                .foregroundColor(panel != nil ? PaneStyle.muted : .secondary.opacity(0.7))
             Button(action: stop) {
                 Image(systemName: "xmark")
                     .font(.system(size: 9 * scale, weight: .semibold))
-                    .foregroundColor(.secondary.opacity(hovering ? 1 : 0.6))
+                    .foregroundColor(panel != nil ? PaneStyle.ink.opacity(hovering ? 1 : 0.6)
+                                     : .secondary.opacity(hovering ? 1 : 0.6))
                     .frame(width: 12)
             }
             .buttonStyle(.plain)
             .disabled(stopping)
             .help("Stop this process and everything it started")
         }
-        .padding(.leading, inset)
-        .padding(.trailing, 4)
-        .padding(.vertical, 2)
-        .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(hovering ? 0.08 : 0)))
+        .paneLine(inset: inset, panel: panel, hovering: hovering)
         .opacity(stopping ? 0.35 : 1)
         .onHover { hovering = $0 }
         .help("Left running by a session that has ended: \(tree.command)\n\(tree.processes) process\(tree.processes == 1 ? "" : "es") in \(tree.cwd.isEmpty ? "?" : tree.cwd)")
@@ -914,6 +952,74 @@ extension SessionLight {
         case .holding: return .orange
         case .attention: return .red
         case .noTab: return .gray
+        }
+    }
+
+    /// The dot on a session panel's pastel: the same hues darkened until
+    /// they read on it (Tailwind's 700s and the 600 red, as in the design).
+    var colorOnPastel: Color {
+        switch self {
+        case .running: return PaneStyle.rgb(0x15803d)
+        case .holding: return PaneStyle.rgb(0xc2410c)
+        case .attention: return PaneStyle.rgb(0xdc2626)
+        case .noTab: return PaneStyle.rgb(0x6b7280)
+        }
+    }
+}
+
+// MARK: - Pane style
+
+/// Design 2 of the Projects list (Ben, 2026-12-02: "project as pane,
+/// sessions as panels"): a project row is a flat band of its pane's color
+/// (`PaneColor`), and each session under it is drawn as Loupe draws a Claude
+/// panel in that pane (`wezterm-gui/src/panels/mod.rs`): the pane color's
+/// pastel, a black outline and the pink plate offset below and to the
+/// right, with black ink. The same in light and dark appearance, as the
+/// terminal's panels are.
+enum PaneStyle {
+    static let radius: CGFloat = 2
+    static let outline: CGFloat = 2
+    /// The plate's offset, right and down.
+    static let plateOffset: CGFloat = 3
+    static let plate = rgb(0xff3d8b)
+    static let ink = Color.black
+    static let muted = rgb(0x505050)
+    /// Room on the right for the plate and the scroll edge.
+    static let trailing: CGFloat = 4 + plateOffset
+    static let lateOnBand = rgb(0xffb3b3)
+    static let soonOnBand = rgb(0xffd29a)
+
+    static func rgb(_ v: UInt32) -> Color {
+        Color(.sRGB, red: Double(v >> 16 & 0xff) / 255, green: Double(v >> 8 & 0xff) / 255,
+              blue: Double(v & 0xff) / 255, opacity: 1)
+    }
+}
+
+extension PaneColor.RGB {
+    var swiftUI: Color { PaneStyle.rgb(UInt32(r) << 16 | UInt32(g) << 8 | UInt32(b)) }
+}
+
+private extension View {
+    /// A session or lost-tree line: a panel (`PaneStyle`) starting at its
+    /// inset when its project has a pane color, else the plain line with
+    /// a hover wash.
+    @ViewBuilder func paneLine(inset: CGFloat, panel: Color?, hovering: Bool) -> some View {
+        if let panel {
+            let shape = RoundedRectangle(cornerRadius: PaneStyle.radius)
+            self
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(shape.fill(panel).overlay(shape.fill(Color.black.opacity(hovering ? 0.06 : 0))))
+                .overlay(shape.strokeBorder(PaneStyle.ink, lineWidth: PaneStyle.outline))
+                .background(shape.fill(PaneStyle.plate)
+                    .offset(x: PaneStyle.plateOffset, y: PaneStyle.plateOffset))
+                .padding(.leading, inset).padding(.trailing, PaneStyle.trailing)
+                .padding(.top, 2).padding(.bottom, 2 + PaneStyle.plateOffset)
+        } else {
+            self
+                .padding(.leading, inset)
+                .padding(.trailing, 4)
+                .padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(hovering ? 0.08 : 0)))
         }
     }
 }
