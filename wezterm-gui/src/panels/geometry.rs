@@ -95,13 +95,18 @@ pub fn panel_rects(layout: &PanelLayout, grid: &Grid, pane_top: f32) -> Vec<Pane
             // The prompt box's top outline runs through the middle of its
             // top rule row (where a session label sits on a tag); its
             // bottom pads the input rows like any panel, so the bottom rule
-            // row is a gutter that keeps the plate off the status lines.
+            // row is a gutter that keeps the plate off the status lines. A
+            // dialog drawn with no bottom rule pads its footer instead.
             // Every other panel pads its rows, or meets its neighbor on a
             // shared edge.
             let (top, bottom) = if zone.kind == PanelKind::PromptBox {
                 (
                     grid.row_top(zone.rows.start) + grid.cell_h / 2.,
-                    grid.row_top(zone.rows.end.saturating_sub(1)) + pad_y,
+                    if zone.bottom_rule {
+                        grid.row_top(zone.rows.end.saturating_sub(1)) + pad_y
+                    } else {
+                        grid.row_top(zone.rows.end) + pad_y
+                    },
                 )
             } else {
                 let top = if shared_top {
@@ -300,6 +305,7 @@ mod tests {
                 rows: 5..7,
                 cols: 60..120,
                 open_top: false,
+                bottom_rule: false,
                 label: None,
             },
             Zone {
@@ -307,6 +313,7 @@ mod tests {
                 rows: 7..8,
                 cols: 0..120,
                 open_top: false,
+                bottom_rule: false,
                 label: None,
             },
         ];

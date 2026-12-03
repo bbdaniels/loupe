@@ -13,6 +13,10 @@ pub struct Zone {
     /// The turn continues above the top of the screen, so its panel has no
     /// top edge.
     pub open_top: bool,
+    /// The prompt box's last row is a rule (Claude Code's bottom rule, which
+    /// the box's outline sits over). A question dialog drawn with no bottom
+    /// rule ends at its footer instead, padded like any panel.
+    pub bottom_rule: bool,
     /// A label set into one of the prompt box's rules, as Claude Code draws
     /// a named session's name: its row and its columns.
     pub label: Option<(usize, Range<usize>)>,
@@ -240,7 +244,7 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
             pair[0] + 1 < pair[1]
                 && (starts_with_input_marker(first) || starts_with_option_number(first))
         })
-        .map(|pair| pair[0]..pair[1] + 1)
+        .map(|pair| (pair[0]..pair[1] + 1, true))
         // A question dialog drawn with no bottom rule (an iMac session's,
         // 2026-12-03): the box runs from the rule above "Chat about this" to
         // the dialog's last row.
@@ -251,7 +255,34 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
                 return None;
             }
             let end = (last + 1..n).rev().find(|&r| !blank[r])?;
-            Some(last..end + 1)
+            Some((last..end + 1, false))
+        })
+        // A dialog page with no rule above its last options (the "Review
+        // your answers" page, Ben, 2026-12-03): its last block of options
+        // and the footer under them are the box, from the blank row above
+        // the options (where the outline runs) to the bottom rule, or with
+        // none to the footer.
+        .or_else(|| {
+            let &last = rules.last()?;
+            let (top, bottom, ruled) = match rules.len() {
+                k if k >= 2 && rules[k - 2] + 1 < last
+                    && (rules[k - 2] + 1..last).all(|r| !is_rule_row(&rows[r], ncols)) =>
+                {
+                    (rules[k - 2], last, true)
+                }
+                _ => (last, n, false),
+            };
+            let footer = (top + 1..bottom).rev().find(|&r| !blank[r])?;
+            let options_end = (top + 1..footer).rev().find(|&r| !blank[r])?;
+            let options_start = (top + 1..=options_end).rev().find(|&r| blank[r])? + 1;
+            let first = &rows[options_start];
+            if options_start <= top + 1
+                || !(starts_with_input_marker(first) || starts_with_option_number(first))
+            {
+                return None;
+            }
+            let end = if ruled { bottom + 1 } else { footer + 1 };
+            Some((options_start - 1..end, ruled))
         });
 
     let header = has_header(rows);
@@ -262,7 +293,7 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
     // Where the transcript ends: the prompt box, or with none, the first
     // dialog edge after the last Ben turn (where a dialog begins).
     let transcript_end = match &prompt_box {
-        Some(pb) => pb.start,
+        Some((pb, _)) => pb.start,
         None => {
             let after = ben_turns.last().map_or(0, |t| t.end);
             (after..n)
@@ -316,6 +347,7 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
                 // With no Ben turn above it and no header, the turn began
                 // above the screen, even when row 0 is blank.
                 open_top: at_top,
+                bottom_rule: false,
                 label: None,
             });
         }
@@ -349,16 +381,17 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
             rows: turn.clone(),
             cols: ncols - (width + 2).min(ncols)..ncols,
             open_top,
+            bottom_rule: false,
             label: None,
         });
     }
 
-    if let Some(pb) = &prompt_box {
+    if let Some((pb, bottom_rule)) = &prompt_box {
         // A rule is not drawn: the outline sits on it. A label set into a
         // rule keeps its text, on a tag of its own over the outline.
         let mut label = None;
         for r in pb.clone() {
-            let rule = r == pb.start || r + 1 == pb.end;
+            let rule = is_rule_row(&rows[r], ncols);
             let found = if rule {
                 rule_label(&rows[r], ncols).flatten()
             } else {
@@ -386,6 +419,7 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
             rows: pb.clone(),
             cols: 0..ncols,
             open_top: false,
+            bottom_rule: *bottom_rule,
             label,
         });
     }
@@ -707,7 +741,50 @@ mod tests {
             assert_eq!(kinds(&l), [Ben, Claude, PromptBox], "no bottom rule, option {}", chosen);
             assert_eq!(l.zones[1].rows, 2..11, "no bottom rule, option {}", chosen);
             assert_eq!(l.zones[2].rows, 11..15, "no bottom rule, option {}", chosen);
+            assert!(!l.zones[2].bottom_rule);
+            assert!(!l.row(14).skip, "the footer is drawn");
         }
+    }
+
+    #[test]
+    fn a_review_page_boxes_its_last_options() {
+        // Ben, 2026-12-03: the "Review your answers" page has no rule above
+        // its options, so it was drawn plain. Its last options and footer
+        // are the box, from the blank row above them.
+        let n = 40;
+        let page = |bottom_rule: bool| {
+            let mut rows = vec![
+                ben_row("❯ quiz me", n),
+                plain_row("", n),
+                plain_row("⏺ Calling 1 tool…", n),
+                rule_row(n),
+                plain_row("←  ☒ Weights  ✔ Submit  →", n),
+                plain_row("", n),
+                plain_row("Review your answers", n),
+                plain_row("", n),
+                plain_row(" ● Weights?", n),
+                plain_row("   → Private release", n),
+                plain_row("", n),
+                plain_row("❯ 1. Submit answers", n),
+                plain_row("  2. Cancel", n),
+                plain_row("", n),
+                plain_row("Enter to select · Esc to cancel", n),
+            ];
+            if bottom_rule {
+                rows.push(rule_row(n));
+            }
+            rows.push(plain_row("", n));
+            rows
+        };
+        let l = classify(&page(true)).unwrap();
+        assert_eq!(kinds(&l), [Ben, Claude, PromptBox]);
+        assert_eq!(l.zones[1].rows, 2..10);
+        assert_eq!(l.zones[2].rows, 10..16);
+        assert!(l.zones[2].bottom_rule);
+        let l = classify(&page(false)).unwrap();
+        assert_eq!(kinds(&l), [Ben, Claude, PromptBox]);
+        assert_eq!(l.zones[2].rows, 10..15);
+        assert!(!l.zones[2].bottom_rule);
     }
 
     #[test]
