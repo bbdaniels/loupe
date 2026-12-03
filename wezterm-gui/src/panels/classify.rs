@@ -240,7 +240,19 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
             pair[0] + 1 < pair[1]
                 && (starts_with_input_marker(first) || starts_with_option_number(first))
         })
-        .map(|pair| pair[0]..pair[1] + 1);
+        .map(|pair| pair[0]..pair[1] + 1)
+        // A question dialog drawn with no bottom rule (an iMac session's,
+        // 2026-12-03): the box runs from the rule above "Chat about this" to
+        // the dialog's last row.
+        .or_else(|| {
+            let &last = rules.last()?;
+            let first = rows.get(last + 1)?;
+            if !(starts_with_input_marker(first) || starts_with_option_number(first)) {
+                return None;
+            }
+            let end = (last + 1..n).rev().find(|&r| !blank[r])?;
+            Some(last..end + 1)
+        });
 
     let header = has_header(rows);
     if ben_turns.is_empty() && prompt_box.is_none() && !header {
@@ -685,6 +697,16 @@ mod tests {
             assert_eq!(kinds(&l), [Ben, Claude, PromptBox], "option {}", chosen);
             assert_eq!(l.zones[1].rows, 2..11, "option {}", chosen);
             assert_eq!(l.zones[2].rows, 11..16, "option {}", chosen);
+        }
+        // Some sessions draw the dialog with no bottom rule: the box then
+        // ends at the footer.
+        for chosen in 1..=4 {
+            let mut rows = dialog(chosen);
+            rows.remove(15);
+            let l = classify(&rows).unwrap();
+            assert_eq!(kinds(&l), [Ben, Claude, PromptBox], "no bottom rule, option {}", chosen);
+            assert_eq!(l.zones[1].rows, 2..11, "no bottom rule, option {}", chosen);
+            assert_eq!(l.zones[2].rows, 11..15, "no bottom rule, option {}", chosen);
         }
     }
 
