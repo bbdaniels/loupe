@@ -126,12 +126,16 @@ fn is_rule_row(row: &RowView, ncols: usize) -> bool {
 }
 
 /// For a rule row, the columns of the label set into it (`None` for a plain
-/// rule); `None` for any other row. A label is one run of other characters
-/// between `─`s, at most half the width.
+/// rule); `None` for any other row. A rule starts with `─` at the left edge
+/// and spans at least three quarters of the pane: `claude attach` draws the
+/// prompt box seven columns short of a MacBook tab's width, cutting off the
+/// end of a labeled rule (2026-12-03). A label is one run of other
+/// characters after the first `─`s, at most half the width, and may run to
+/// the rule's end.
 fn rule_label(row: &RowView, ncols: usize) -> Option<Option<Range<usize>>> {
     let s = row.text.iter().position(|c| *c != ' ')?;
     let e = row.text.iter().rposition(|c| *c != ' ')?;
-    if row.text[s] != '─' || row.text[e] != '─' || e + 1 - s < ncols.saturating_sub(2) {
+    if s > 1 || row.text[s] != '─' || (e + 1 - s) * 4 < ncols * 3 {
         return None;
     }
     let other = |c: &char| *c != '─';
@@ -501,6 +505,39 @@ mod tests {
         assert!(!l.row(4).skip);
         assert_eq!(l.row(4).hidden, vec![0..26, 38..n]);
         assert!(l.row(6).skip);
+    }
+
+    #[test]
+    fn a_prompt_box_drawn_short_of_the_pane_is_found() {
+        // `claude attach` in a MacBook tab, scrolled to the bottom: Claude's
+        // reply and no Ben turn on screen, the prompt box's rules 7 columns
+        // short of the pane, the top rule's label cut off with its last `─`
+        // (2026-12-03). The box is found, so the reply is a panel and the
+        // input and status lines are not in it.
+        let n = 40;
+        let short = n - 7;
+        let rows = vec![
+            plain_row("  the end of a reply", n),
+            plain_row("", n),
+            plain_row(&format!("{} my session", "─".repeat(short - 11)), n),
+            plain_row("❯ draft", n),
+            plain_row(&"─".repeat(short), n),
+            plain_row("  status line", n),
+        ];
+        let l = classify(&rows).unwrap();
+        assert_eq!(kinds(&l), [Claude, PromptBox]);
+        assert_eq!(l.zones[0].rows, 0..1);
+        assert_eq!(l.zones[1].rows, 2..5);
+        assert_eq!(l.zones[1].label, Some((2, short - 11..short)));
+        assert_eq!(l.row(5).panel, None);
+    }
+
+    #[test]
+    fn a_short_rule_in_a_reply_is_no_rule() {
+        // An indented or half-width line of `─` in Claude's reply is text.
+        let n = 40;
+        assert!(!is_rule_row(&plain_row(&format!("  {}", "─".repeat(36)), n), n));
+        assert!(!is_rule_row(&plain_row(&"─".repeat(20), n), n));
     }
 
     #[test]
