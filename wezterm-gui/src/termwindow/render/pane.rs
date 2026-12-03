@@ -461,7 +461,9 @@ impl crate::TermWindow {
                         return Ok(());
                     }
                     let shift = plan.as_ref().map_or(0, |plan| plan.shift);
-                    let panel = plan.as_ref().and_then(panel_line_for);
+                    let panel = plan
+                        .as_ref()
+                        .and_then(|plan| panel_line_for(plan, self.palette.background));
                     let cell_width = self.term_window.render_metrics.cell_size.width as f32;
                     let left_pixel_x = self.left_pixel_x + shift as f32 * cell_width;
                     let selrange = self

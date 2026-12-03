@@ -3,7 +3,7 @@
 
 use crate::panels::classify::PanelLayout;
 use crate::panels::geometry::{self, dot_positions, panel_rects, Grid};
-use crate::panels::{to_linear, PanelKind, BEN_FILL, CLAUDE_FILL, DOT_ALPHA, DOT_TINT, INK, PLATE};
+use crate::panels::{fill_for, to_linear, DOT_ALPHA, DOT_TINT, INK, PLATE};
 use crate::quad::{QuadTrait, TripleLayerQuadAllocator, TripleLayerQuadAllocatorTrait};
 use ::window::RectF;
 use anyhow::Context;
@@ -39,10 +39,7 @@ impl crate::TermWindow {
         let panels = panel_rects(layout, grid, pane_area.y);
 
         for (panel, zone) in panels.iter().zip(&layout.zones) {
-            let fill = match panel.kind {
-                PanelKind::Ben => BEN_FILL,
-                PanelKind::Claude | PanelKind::PromptBox => CLAUDE_FILL,
-            };
+            let fill = fill_for(panel.kind, palette.background);
             // A label set into a rule sits on a tag of the fill over the
             // outline, so its text reads.
             let tag = geometry::label_rect(zone, grid).map(|tag| (tag, fill));

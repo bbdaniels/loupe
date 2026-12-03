@@ -10,7 +10,7 @@ use classify::RowPlan;
 use std::collections::HashMap;
 use std::ops::Range;
 use termwiz::color::LinearRgba;
-use wezterm_term::color::{ColorAttribute, ColorPalette};
+use wezterm_term::color::{ColorAttribute, ColorPalette, SrgbaTuple};
 use wezterm_term::Line;
 
 pub mod classify;
@@ -27,8 +27,12 @@ pub type Rgb = (u8, u8, u8);
 pub const INK: Rgb = (0x00, 0x00, 0x00);
 /// Muted ink for the greys Claude Code draws (#505050; was #6b6b6b).
 pub const INK_MUTED: Rgb = (0x50, 0x50, 0x50);
-/// Fill of Claude's panels (#ffffff).
+/// The white Claude's panels start from (#ffffff), before `CLAUDE_TINT`.
 pub const CLAUDE_FILL: Rgb = (0xff, 0xff, 0xff);
+/// Claude's panels are white mixed this fraction toward the pane background,
+/// so they sit in the pane's color rather than glare (Ben, 2026-12-02: "The
+/// white behind the model turns a little too bright").
+pub const CLAUDE_TINT: f32 = 0.08;
 /// Fill of Ben's panels (#ffe135).
 pub const BEN_FILL: Rgb = (0xff, 0xe1, 0x35);
 /// The hard plate behind every panel and tab (#ff3d8b).
@@ -102,16 +106,30 @@ impl PanelLine {
     }
 }
 
-/// The panel line of a row plan, `None` for a row in no panel.
-pub fn panel_line_for(plan: &RowPlan) -> Option<PanelLine> {
-    let kind = plan.panel?;
-    let fill = match kind {
+/// The fill of a panel of `kind` in a pane whose background is
+/// `background`: Ben's yellow, or Claude's white tinted toward the background.
+pub fn fill_for(kind: PanelKind, background: SrgbaTuple) -> Rgb {
+    match kind {
         PanelKind::Ben => BEN_FILL,
-        PanelKind::Claude | PanelKind::PromptBox => CLAUDE_FILL,
-    };
+        PanelKind::Claude | PanelKind::PromptBox => {
+            let SrgbaTuple(r, g, b, _) = background;
+            let mix = |white: u8, c: f32| {
+                let white = white as f32 / 255.0;
+                ((white + (c.clamp(0.0, 1.0) - white) * CLAUDE_TINT) * 255.0).round() as u8
+            };
+            let (wr, wg, wb) = CLAUDE_FILL;
+            (mix(wr, r), mix(wg, g), mix(wb, b))
+        }
+    }
+}
+
+/// The panel line of a row plan in a pane whose background is `background`,
+/// `None` for a row in no panel.
+pub fn panel_line_for(plan: &RowPlan, background: SrgbaTuple) -> Option<PanelLine> {
+    let kind = plan.panel?;
     Some(PanelLine {
         kind,
-        fill,
+        fill: fill_for(kind, background),
         hidden: plan.hidden.clone(),
     })
 }
@@ -200,6 +218,19 @@ pub fn panels_enabled(switch: bool, user_vars: impl FnOnce() -> HashMap<String, 
 mod tests {
     use super::*;
 
+    /// A white pane background, under which Claude's fill stays white.
+    const WHITE: SrgbaTuple = SrgbaTuple(1.0, 1.0, 1.0, 1.0);
+
+    #[test]
+    fn claude_fill_takes_a_slight_tint_of_the_background() {
+        // A project blue (#1e3a5f): white moves 8% of the way toward it.
+        let blue = SrgbaTuple(0x1e as f32 / 255.0, 0x3a as f32 / 255.0, 0x5f as f32 / 255.0, 1.0);
+        assert_eq!(fill_for(PanelKind::Claude, blue), (0xed, 0xef, 0xf2));
+        assert_eq!(fill_for(PanelKind::PromptBox, blue), (0xed, 0xef, 0xf2));
+        assert_eq!(fill_for(PanelKind::Ben, blue), BEN_FILL);
+        assert_eq!(fill_for(PanelKind::Claude, WHITE), CLAUDE_FILL);
+    }
+
     #[test]
     fn every_fixture_loads_at_its_size() {
         for name in [
@@ -277,7 +308,7 @@ mod tests {
 
     #[test]
     fn a_row_outside_a_panel_has_no_panel_line() {
-        assert_eq!(panel_line_for(&RowPlan::default()), None);
+        assert_eq!(panel_line_for(&RowPlan::default(), WHITE), None);
     }
 
     #[test]
@@ -288,26 +319,29 @@ mod tests {
             hidden: vec![0..2],
             skip: false,
         };
-        let ben = panel_line_for(&plan(PanelKind::Ben)).unwrap();
+        let ben = panel_line_for(&plan(PanelKind::Ben), WHITE).unwrap();
         assert_eq!(ben.kind, PanelKind::Ben);
         assert_eq!(ben.fill, BEN_FILL);
         assert_eq!(ben.hidden, vec![0..2]);
         assert_eq!(
-            panel_line_for(&plan(PanelKind::Claude)).unwrap().fill,
+            panel_line_for(&plan(PanelKind::Claude), WHITE).unwrap().fill,
             CLAUDE_FILL
         );
         assert_eq!(
-            panel_line_for(&plan(PanelKind::PromptBox)).unwrap().fill,
+            panel_line_for(&plan(PanelKind::PromptBox), WHITE).unwrap().fill,
             CLAUDE_FILL
         );
     }
 
     #[test]
     fn ink_turns_light_text_dark_and_lets_the_fill_show() {
-        let claude = panel_line_for(&RowPlan {
-            panel: Some(PanelKind::Claude),
-            ..RowPlan::default()
-        })
+        let claude = panel_line_for(
+            &RowPlan {
+                panel: Some(PanelKind::Claude),
+                ..RowPlan::default()
+            },
+            WHITE,
+        )
         .unwrap();
         let white = to_linear((0xff, 0xff, 0xff));
         let (fg, bg, bg_is_default) = claude.ink(white, None);
