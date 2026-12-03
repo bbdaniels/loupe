@@ -224,6 +224,10 @@ struct AgentSession: Identifiable, Equatable {
     /// filing rule keys its claim and record tallies on. Nil when the job's
     /// `state.json` names none.
     var sessionId: String? = nil
+    /// A daemon job's command-line flags as the daemon keeps them
+    /// (`state.json.respawnFlags`); nil for any other row. LoupeHUD's own
+    /// launch carries `--remote-control` (`WezTerm.reopensOnMac`).
+    var daemonFlags: [String]? = nil
     /// Set only on a session started from the Claude app through Remote
     /// Control (`ClaudeSessionRecord.isRemoteControlChild`): it has no
     /// terminal window and no daemon job, so focusing it opens its claude.ai

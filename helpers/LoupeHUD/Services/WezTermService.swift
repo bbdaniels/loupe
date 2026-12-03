@@ -380,6 +380,84 @@ enum WezTerm {
         return true
     }
 
+    // MARK: - MacBook tabs reopened when Loupe starts
+
+    /// True for a session whose tab LoupeHUD opens itself on this Mac
+    /// (`AgentsService.open`), so a new Loupe run opens it again: a live
+    /// session of the MacBook's gate, held in a tmux session; and a live
+    /// daemon job LoupeHUD started for a tab (`launchMacSession`, whose
+    /// `claude --bg` always carries `--remote-control`; the daemon keeps a
+    /// job's flags as `respawnFlags`). A headless `claude --bg` (the Agents
+    /// tab's dispatch, a background agent) has no `--remote-control` and
+    /// never had a tab to come back to. An iMac session's tab is the config's
+    /// (`gui-startup`); a session from the phone or claude.ai has none.
+    static func reopensOnMac(isAlive: Bool, gateHost: SessionHost?, gateTmux: String?,
+                             isRemoteControl: Bool, daemonFlags: [String]?) -> Bool {
+        guard isAlive, !isRemoteControl else { return false }
+        switch gateHost {
+        case .mac: return gateTmux != nil
+        case .iMac: return false
+        case nil: return daemonFlags?.contains("--remote-control") ?? false
+        }
+    }
+
+    /// One session `reopensOnMac` admits, as `reopen` weighs it: the key its
+    /// tab is found under (`AgentsService.attachKey`), when it started, and
+    /// whether it has a tab now.
+    struct MacTab: Equatable {
+        let key: String
+        let startedAt: Date?
+        let hasTab: Bool
+    }
+
+    /// Which sessions get a tab now, and every session given one in this
+    /// Loupe run, as the config's `wezterm.GLOBAL.opened` keeps them for the
+    /// iMac's: each session is opened once a run. One seen in a tab is
+    /// recorded, so a tab Ben closes stays closed until he clicks the
+    /// session. One without a tab is opened only when it started before this
+    /// run did: a session started during the run got its tab when it
+    /// started, and opening it here could race its own `claude attach` into
+    /// a second tab.
+    static func reopen(_ tabs: [MacTab], runStart: Date, opened: Set<String>)
+        -> (open: [String], opened: Set<String>) {
+        var opened = opened
+        var open: [String] = []
+        for t in tabs {
+            if t.hasTab { opened.insert(t.key); continue }
+            guard !opened.contains(t.key), let s = t.startedAt, s < runStart else { continue }
+            opened.insert(t.key)
+            open.append(t.key)
+        }
+        return (open, opened)
+    }
+
+    /// A Loupe run: its process and when it was launched.
+    static func runId(pid: Int32, launched: Date) -> String {
+        "\(pid)@\(Int(launched.timeIntervalSince1970))"
+    }
+
+    /// Where `reopen`'s record of a run is kept, so LoupeHUD restarting
+    /// within a run does not reopen a tab Ben closed.
+    static var reopenedFile: URL {
+        URL(fileURLWithPath: NSHomeDirectory() + "/Library/Caches/Loupe/wezterm-mac-opened.json")
+    }
+
+    private struct Reopened: Codable {
+        let run: String
+        let opened: [String]
+    }
+
+    /// The sessions recorded for `run`; none when the record is of another
+    /// run, unreadable or missing.
+    static func reopened(from data: Data?, run: String) -> Set<String> {
+        guard let data, let r = try? JSONDecoder().decode(Reopened.self, from: data), r.run == run else { return [] }
+        return Set(r.opened)
+    }
+
+    static func reopenedData(run: String, opened: Set<String>) -> Data {
+        (try? JSONEncoder().encode(Reopened(run: run, opened: opened.sorted()))) ?? Data()
+    }
+
     /// Poll a WezTerm just launched (every 0.25 s, up to 8 s) until its panes
     /// satisfy `ready`; the last panes it gave, nil when it never answered.
     private static func waitForPanes(until ready: ([Pane]) -> Bool) -> [Pane]? {

@@ -149,4 +149,72 @@ final class WezTermServiceTests: XCTestCase {
                                      iMacKey: { "imac-tmux:" + $0 })
         XCTAssertEqual(found["mac-tmux:rc-land-1118"]?.tabId, 3)
     }
+
+    /// A MacBook gate session and a daemon job LoupeHUD started for a tab
+    /// come back with Loupe; a headless dispatch, an iMac session, a phone
+    /// session and anything not alive do not.
+    func testOnlySessionsLoupeHUDOpensOnTheMacAreReopened() {
+        let tabbed = ["--remote-control", "loupe", "--permission-mode", "bypassPermissions"]
+        XCTAssertTrue(WezTerm.reopensOnMac(isAlive: true, gateHost: .mac, gateTmux: "rc-land",
+                                           isRemoteControl: false, daemonFlags: nil))
+        XCTAssertTrue(WezTerm.reopensOnMac(isAlive: true, gateHost: nil, gateTmux: nil,
+                                           isRemoteControl: false, daemonFlags: tabbed))
+        XCTAssertFalse(WezTerm.reopensOnMac(isAlive: true, gateHost: nil, gateTmux: nil,
+                                            isRemoteControl: false, daemonFlags: ["--model", "haiku"]))
+        XCTAssertFalse(WezTerm.reopensOnMac(isAlive: true, gateHost: nil, gateTmux: nil,
+                                            isRemoteControl: false, daemonFlags: nil))
+        XCTAssertFalse(WezTerm.reopensOnMac(isAlive: false, gateHost: nil, gateTmux: nil,
+                                            isRemoteControl: false, daemonFlags: tabbed))
+        XCTAssertFalse(WezTerm.reopensOnMac(isAlive: true, gateHost: .mac, gateTmux: nil,
+                                            isRemoteControl: false, daemonFlags: nil))
+        XCTAssertFalse(WezTerm.reopensOnMac(isAlive: true, gateHost: .iMac, gateTmux: "rc-land",
+                                            isRemoteControl: false, daemonFlags: nil))
+        XCTAssertFalse(WezTerm.reopensOnMac(isAlive: true, gateHost: nil, gateTmux: nil,
+                                            isRemoteControl: true, daemonFlags: nil))
+    }
+
+    /// Each session opens once a run: one without a tab that predates the
+    /// run opens; one in a tab is recorded, so closing it does not reopen
+    /// it; one started during the run is left to its own tab.
+    func testEachMacSessionOpensOncePerRun() {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let before = start.addingTimeInterval(-3600)
+        let after = start.addingTimeInterval(60)
+        let first = WezTerm.reopen([
+            .init(key: "8ac0f7fd", startedAt: before, hasTab: false),
+            .init(key: "mac-tmux:rc-land", startedAt: before, hasTab: false),
+            .init(key: "mac-tmux:rc-open", startedAt: before, hasTab: true),
+            .init(key: "1234abcd", startedAt: after, hasTab: false),
+            .init(key: "unknown", startedAt: nil, hasTab: false),
+        ], runStart: start, opened: [])
+        XCTAssertEqual(first.open, ["8ac0f7fd", "mac-tmux:rc-land"])
+        XCTAssertEqual(first.opened, ["8ac0f7fd", "mac-tmux:rc-land", "mac-tmux:rc-open"])
+
+        // Ben closed every tab: none comes back in this run.
+        let second = WezTerm.reopen([
+            .init(key: "8ac0f7fd", startedAt: before, hasTab: false),
+            .init(key: "mac-tmux:rc-land", startedAt: before, hasTab: false),
+            .init(key: "mac-tmux:rc-open", startedAt: before, hasTab: false),
+        ], runStart: start, opened: first.opened)
+        XCTAssertEqual(second.open, [])
+        XCTAssertEqual(second.opened, first.opened)
+
+        // A session started during the run is recorded once seen in its tab.
+        let third = WezTerm.reopen([.init(key: "1234abcd", startedAt: after, hasTab: true)],
+                                   runStart: start, opened: second.opened)
+        XCTAssertEqual(third.open, [])
+        XCTAssertTrue(third.opened.contains("1234abcd"))
+    }
+
+    /// The record survives LoupeHUD restarting within a run and is dropped
+    /// by a new run.
+    func testTheReopenRecordIsKeptPerRun() {
+        let run = WezTerm.runId(pid: 4242, launched: Date(timeIntervalSince1970: 1_796_000_000))
+        XCTAssertEqual(run, "4242@1796000000")
+        let data = WezTerm.reopenedData(run: run, opened: ["b", "a"])
+        XCTAssertEqual(WezTerm.reopened(from: data, run: run), ["a", "b"])
+        XCTAssertEqual(WezTerm.reopened(from: data, run: "4243@1796000100"), [])
+        XCTAssertEqual(WezTerm.reopened(from: nil, run: run), [])
+        XCTAssertEqual(WezTerm.reopened(from: Data("not json".utf8), run: run), [])
+    }
 }

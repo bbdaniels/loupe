@@ -59,15 +59,56 @@ final class AgentsService: ObservableObject {
         return a.gateTmux.map { gateAttachKey(host, $0) }
     }
 
-    private var attachCache: (map: [String: AttachInfo], at: Date)?
+    /// The last scan, when it was made, and whether Loupe answered it.
+    private var attachCache: (map: [String: AttachInfo], at: Date, answered: Bool)?
 
     private func attachScan() -> [String: AttachInfo] {
         if let c = attachCache, Date().timeIntervalSince(c.at) < 5 {
             return c.map
         }
-        let map = Self.scanAttaches(panes: WezTerm.panes() ?? [])
-        attachCache = (map, Date())
+        let panes = WezTerm.panes()
+        let map = Self.scanAttaches(panes: panes ?? [])
+        attachCache = (map, Date(), panes != nil)
         return map
+    }
+
+    /// The Loupe run `reopenMacTabs` last served and the MacBook sessions
+    /// given a tab in it (`WezTerm.reopen`).
+    private var macTabs: (run: String, opened: Set<String>)?
+
+    /// When Loupe starts, a tab for each live MacBook session LoupeHUD opens
+    /// itself (`WezTerm.reopensOnMac`), once a run, as the config does for
+    /// the iMac's sessions (Ben, 2026-12-02). Acts only on a scan Loupe
+    /// answered after this run was launched, so the tabs it sees are this
+    /// run's.
+    private func reopenMacTabs(_ sessions: [AgentSession]) {
+        guard let scan = attachCache, scan.answered,
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: WezTerm.bundleIdentifier).first,
+              let launched = app.launchDate, scan.at > launched else { return }
+        let run = WezTerm.runId(pid: app.processIdentifier, launched: launched)
+        if macTabs?.run != run {
+            macTabs = (run, WezTerm.reopened(from: try? Data(contentsOf: WezTerm.reopenedFile), run: run))
+        }
+        guard let before = macTabs?.opened else { return }
+        var byKey: [String: AgentSession] = [:]
+        var tabs: [WezTerm.MacTab] = []
+        for a in sessions where WezTerm.reopensOnMac(isAlive: a.isAlive, gateHost: a.gateHost, gateTmux: a.gateTmux,
+                                                     isRemoteControl: a.isRemoteControl, daemonFlags: a.daemonFlags) {
+            guard let key = Self.attachKey(a), byKey[key] == nil else { continue }
+            byKey[key] = a
+            tabs.append(.init(key: key, startedAt: a.createdAt, hasTab: a.hasWindow))
+        }
+        let plan = WezTerm.reopen(tabs, runStart: launched, opened: before)
+        guard plan.opened != before else { return }
+        macTabs = (run, plan.opened)
+        try? WezTerm.reopenedData(run: run, opened: plan.opened)
+            .write(to: WezTerm.reopenedFile, options: .atomic)
+        for key in plan.open {
+            if let a = byKey[key] {
+                logger.info("Reopening the tab of \(a.name, privacy: .public) for this Loupe run")
+                Self.open(a)
+            }
+        }
     }
 
     /// The tab of every session open in `panes`. The `claude attach <short>`
@@ -230,6 +271,7 @@ final class AgentsService: ObservableObject {
                 worktreePath: worktreePath,
                 sessionId: (s["sessionId"] as? String)
                     ?? transcriptPath.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent },
+                daemonFlags: s["respawnFlags"] as? [String],
                 inShell: cli?.status == "shell"
             ))
         }
@@ -357,6 +399,7 @@ final class AgentsService: ObservableObject {
 
         self.agents = result
         self.lastRefresh = Date()
+        reopenMacTabs(result)
         self.lastError = result.isEmpty && jobDirs.isEmpty ? "No daemon jobs found in ~/.claude/jobs." : nil
     }
 
