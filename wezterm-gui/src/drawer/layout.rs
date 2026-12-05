@@ -28,6 +28,44 @@ pub fn window_width_for_content(content: usize, min: usize, open: bool) -> usize
     (content + (content + 1) / 2).max(content + min)
 }
 
+/// Where the drawer sits in a window: the width the panes give up to it,
+/// the width it is drawn at, and whether it is drawn over the panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Placement {
+    pub panes_give: usize,
+    pub drawn: usize,
+    pub overlay: bool,
+}
+
+/// The drawer's placement. Pinned, the panes give up its width (the
+/// toggle). Peeking and not pinned, it is drawn at the same width over the
+/// panes, which give up nothing: no cell reflows, no pty is resized.
+pub fn placement(
+    window: usize,
+    min: usize,
+    chrome: usize,
+    cell: usize,
+    pinned: bool,
+    peeking: bool,
+) -> Placement {
+    let width = drawer_width(window, min, chrome, cell, pinned || peeking);
+    if pinned {
+        Placement {
+            panes_give: width,
+            drawn: width,
+            overlay: false,
+        }
+    } else if peeking {
+        Placement {
+            panes_give: 0,
+            drawn: width,
+            overlay: true,
+        }
+    } else {
+        Placement::default()
+    }
+}
+
 /// The pixels left for cells across a window `window` wide.
 pub fn terminal_avail(window: usize, chrome: usize, drawer: usize) -> usize {
     window.saturating_sub(chrome + drawer)
@@ -67,6 +105,28 @@ mod tests {
             } else {
                 assert_eq!(d, 0, "window {window}");
             }
+        }
+    }
+
+    #[test]
+    fn a_peek_leaves_the_panes_as_they_were() {
+        for window in [700, 1200, 3000] {
+            let closed = placement(window, MIN, CHROME, CELL, false, false);
+            let peek = placement(window, MIN, CHROME, CELL, false, true);
+            let pinned = placement(window, MIN, CHROME, CELL, true, false);
+            assert_eq!(closed, Placement::default());
+            assert_eq!(peek.panes_give, 0, "window {window}");
+            assert_eq!(
+                terminal_avail(window, CHROME, peek.panes_give),
+                terminal_avail(window, CHROME, closed.panes_give),
+                "window {window}"
+            );
+            assert!(peek.overlay && !pinned.overlay);
+            // The same drawer, drawn at the pinned width.
+            assert_eq!(peek.drawn, pinned.drawn, "window {window}");
+            assert_eq!(pinned.panes_give, drawer_width(window, MIN, CHROME, CELL, true));
+            // Pinned wins over a peek.
+            assert_eq!(placement(window, MIN, CHROME, CELL, true, true), pinned);
         }
     }
 

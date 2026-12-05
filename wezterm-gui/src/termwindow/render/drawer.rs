@@ -6,9 +6,15 @@
 //! rebuilt only when it is invalidated, which happens with the fancy tab bar
 //! (resize, config reload, a change of tabs or titles) and when the lister's
 //! rows change. So a session that streams never rebuilds it.
+//!
+//! The drawer is shown in one of two ways. Pinned (the toggle), the panes
+//! give up its strip. Peeking (`crate::drawer::peek`), it is drawn at the
+//! same place and width over the panes, with a black rule down its left
+//! edge, and the panes keep their size. Both are this one renderer.
 
 use crate::customglyph::{BlockAlpha, BlockCoord, Poly, PolyCommand, PolyStyle};
 use crate::drawer::rows::{self, SessionRow, TabFacts};
+use crate::drawer::peek::{self, Area, Pointer, Step, Zone};
 use crate::drawer::{layout, poller};
 use crate::panels::colors::{contrast, pastel};
 use crate::panels::{pt_to_px, to_linear, Rgb, CLAUDE_FILL, INK};
@@ -18,7 +24,8 @@ use std::sync::Arc;
 use crate::termwindow::box_model::*;
 use crate::termwindow::{UIItem, UIItemType};
 use crate::utilsprites::RenderMetrics;
-use ::window::{PointF, RectF, WindowOps};
+use ::window::{MouseButtons, MouseEvent, MouseEventKind, PointF, RectF, WindowOps};
+use std::time::Instant;
 use config::{Dimension, DimensionContext};
 use wezterm_term::color::SrgbaTuple;
 use window::color::LinearRgba;
@@ -45,6 +52,8 @@ const PAD_Y_PT: f32 = 3.0;
 /// The light's dot: its width, and the black ring around its color.
 const DOT_PT: f32 = 8.0;
 const DOT_RING_PX: f32 = 1.0;
+/// The width of the rule down the left edge of a peeking drawer, in points.
+const RULE_PT: f32 = 1.0;
 /// The least contrast with the drawer at which a project's label is drawn
 /// in its own color; below it the label is plain ink.
 const LABEL_CONTRAST: f32 = 3.0;
@@ -57,6 +66,10 @@ pub enum DrawerItem {
     Background,
     /// The session row at this index of the drawer's rows.
     SessionRow(usize),
+    /// The peek's edge strip at the window's right edge: it takes the
+    /// mouse there, so that a pane (tmux with its mouse mode) never sees a
+    /// move, click or wheel meant to bring up the drawer.
+    EdgeStrip,
 }
 
 /// A disc of `color`, drawn with the antialiased poly sprite.
@@ -82,6 +95,11 @@ pub struct DrawerScene {
     /// What the scene was built from that can change without the drawer
     /// being invalidated: the rows' labels and which rows have a tab here.
     pub facts: DrawerFacts,
+    /// The box it was built for, and whether it was built to peek (drawn
+    /// over the panes, with the rule): a pinned and a peeking drawer may
+    /// share a box.
+    pub rect: RectF,
+    pub overlay: bool,
 }
 
 /// The parts of the window's state a built drawer depends on that are read
@@ -138,13 +156,53 @@ impl crate::TermWindow {
     /// The width of the drawer in a window `window` pixels wide whose
     /// padding and border across come to `chrome`; zero while it is closed.
     pub fn drawer_width_for(&self, window: usize, dpi: usize, chrome: usize) -> usize {
-        layout::drawer_width(
+        // A peek never takes width from the panes (`layout::placement`).
+        layout::placement(
             window,
             self.drawer_min_px(dpi),
             chrome,
             self.render_metrics.cell_size.width as usize,
             self.drawer_open,
+            self.drawer_peek.is_shown(),
         )
+        .panes_give
+    }
+
+    /// The window's padding and border across, as `apply_dimensions`
+    /// counts them.
+    fn drawer_chrome(&self) -> usize {
+        let border = self.get_os_border();
+        let (padding_left, _) = self.padding_left_top();
+        padding_left as usize
+            + self.effective_right_padding(&self.config)
+            + (border.left + border.right).get() as usize
+    }
+
+    /// Whether the peek can show the drawer: it is configured and the
+    /// drawer is not pinned open.
+    fn drawer_peek_enabled(&self) -> bool {
+        self.config.loupe_drawer_peek && !self.drawer_open
+    }
+
+    /// The width the drawer is drawn at and whether it is drawn over the
+    /// panes. Pinned: the width the panes gave up. Peeking: the same width
+    /// over the panes. Else zero.
+    fn drawer_drawn(&self) -> (usize, bool) {
+        if self.drawer_px > 0 {
+            return (self.drawer_px, false);
+        }
+        if self.drawer_peek_enabled() && self.drawer_peek.is_shown() {
+            let place = layout::placement(
+                self.dimensions.pixel_width,
+                self.drawer_min_px(self.dimensions.dpi),
+                self.drawer_chrome(),
+                self.render_metrics.cell_size.width as usize,
+                false,
+                true,
+            );
+            return (place.drawn, place.overlay);
+        }
+        (0, false)
     }
 
     /// The width of the drawer as last laid out; zero while it is closed.
@@ -154,27 +212,41 @@ impl crate::TermWindow {
 
     /// The x where the panes end: the drawer's left edge while it is open,
     /// else the window's right edge, as before the drawer.
+    /// A peeking drawer is drawn over the panes and leaves this alone.
     pub fn content_right_edge(&self) -> f32 {
         if self.drawer_px == 0 {
             self.dimensions.pixel_width as f32
         } else {
-            self.drawer_left() as f32
+            self.drawer_left(self.drawer_px) as f32
         }
     }
 
-    fn drawer_left(&self) -> usize {
+    fn drawer_left(&self, width: usize) -> usize {
         let border = self.get_os_border();
         self.dimensions
             .pixel_width
-            .saturating_sub(border.right.get() as usize + self.drawer_px)
+            .saturating_sub(border.right.get() as usize + width)
     }
 
     /// The drawer's box in window pixels: below the tab bar (above it when
     /// the bar is at the bottom), inside the window border, full height.
     pub fn drawer_rect(&self) -> Option<RectF> {
-        if self.drawer_px == 0 {
+        let (width, _) = self.drawer_drawn();
+        if width == 0 {
             return None;
         }
+        let (top, bottom) = self.drawer_span();
+        Some(euclid::rect(
+            self.drawer_left(width) as f32,
+            top,
+            width as f32,
+            (bottom - top).max(0.),
+        ))
+    }
+
+    /// The drawer's rows, top and bottom, in window pixels: below the tab
+    /// bar (above it when the bar is at the bottom), inside the border.
+    fn drawer_span(&self) -> (f32, f32) {
         let border = self.get_os_border();
         let tab_bar = if self.show_tab_bar {
             self.tab_bar_pixel_height().unwrap_or(0.)
@@ -188,12 +260,7 @@ impl crate::TermWindow {
         };
         let top = border.top.get() as f32 + top_bar;
         let bottom = self.dimensions.pixel_height as f32 - border.bottom.get() as f32 - bottom_bar;
-        Some(euclid::rect(
-            self.drawer_left() as f32,
-            top,
-            self.drawer_px as f32,
-            (bottom - top).max(0.),
-        ))
+        (top, bottom)
     }
 
     /// Forgets the built drawer, so that the next paint builds it afresh.
@@ -203,7 +270,9 @@ impl crate::TermWindow {
 
     /// Opens or closes the drawer. The window keeps its size: the panes
     /// give up the strip, or take it back.
+    /// A peeking drawer that is toggled is pinned.
     pub fn toggle_drawer(&mut self) {
+        self.drawer_peek.reset();
         self.drawer_open = !self.drawer_open;
         self.invalidate_drawer();
         if let Some(window) = self.window.clone() {
@@ -301,14 +370,19 @@ impl crate::TermWindow {
         }
         self.drawer_rows = rows;
         self.invalidate_drawer();
-        if self.drawer_px > 0 {
+        if self.drawer_rect().is_some() {
             if let Some(window) = self.window.as_ref() {
                 window.invalidate();
             }
         }
     }
 
-    fn build_drawer(&self, rect: RectF, facts: DrawerFacts) -> anyhow::Result<DrawerScene> {
+    fn build_drawer(
+        &self,
+        rect: RectF,
+        overlay: bool,
+        facts: DrawerFacts,
+    ) -> anyhow::Result<DrawerScene> {
         let focused = self.focused.is_some();
         let dpi = self.dimensions.dpi;
         let px = |pt: f32| pt_to_px(pt, dpi);
@@ -332,7 +406,16 @@ impl crate::TermWindow {
             }],
             focused,
             facts: DrawerFacts::default(),
+            rect,
+            overlay,
         };
+        if overlay {
+            // Over the panes, a rule down the left edge reads it as a layer.
+            scene.rects.push((
+                euclid::rect(rect.min_x(), rect.min_y(), px(RULE_PT).round().max(1.), rect.height()),
+                to_linear(INK),
+            ));
+        }
 
         let left = rect.min_x() + px(INSET_X_PT);
         // The panels leave room on the right for their plates.
@@ -473,13 +556,19 @@ impl crate::TermWindow {
             _ => return Ok(()),
         };
         poller::ensure_started();
+        let (_, overlay) = self.drawer_drawn();
         let facts = self.drawer_facts();
         let stale = match &self.drawer_scene {
-            Some(scene) => scene.focused != self.focused.is_some() || scene.facts != facts,
+            Some(scene) => {
+                scene.focused != self.focused.is_some()
+                    || scene.facts != facts
+                    || scene.rect != rect
+                    || scene.overlay != overlay
+            }
             None => true,
         };
         if stale {
-            let scene = self.build_drawer(rect, facts)?;
+            let scene = self.build_drawer(rect, overlay, facts)?;
             self.drawer_scene.replace(scene);
         }
         let scene = self.drawer_scene.as_ref().unwrap();
@@ -510,6 +599,136 @@ impl crate::TermWindow {
         let mut items = scene.items.clone();
         self.ui_items.append(&mut items);
         Ok(())
+    }
+
+    /// The peek's edge strip, while the peek can show the drawer.
+    fn drawer_peek_strip(&self) -> Option<Area> {
+        if !self.drawer_peek_enabled() {
+            return None;
+        }
+        let (top, bottom) = self.drawer_span();
+        let strip = pt_to_px(peek::STRIP_PT, self.dimensions.dpi).round().max(1.) as usize;
+        Some(peek::strip_area(
+            self.dimensions.pixel_width,
+            strip,
+            top as isize,
+            bottom as isize,
+        ))
+    }
+
+    /// Registers the edge strip as a hit area. Called first in a paint, so
+    /// that everything painted after it (the scroll bar, the drawer) wins
+    /// over it, while it wins over the panes, which are not hit areas.
+    pub fn register_drawer_peek_strip(&mut self) {
+        if let Some(strip) = self.drawer_peek_strip() {
+            self.ui_items.push(UIItem {
+                x: strip.x.max(0) as usize,
+                y: strip.y.max(0) as usize,
+                width: strip.width as usize,
+                height: strip.height as usize,
+                item_type: UIItemType::LoupeDrawer(DrawerItem::EdgeStrip),
+            });
+        }
+    }
+
+    /// Feeds a mouse event to the peek. Only a move with no button held
+    /// counts toward the rest in the strip; a drag (a selection) that
+    /// reaches the edge never shows the drawer.
+    pub fn drawer_peek_mouse(&mut self, event: &MouseEvent) {
+        if !self.config.loupe_drawer_peek {
+            let step = self.drawer_peek.reset();
+            return self.drive_drawer_peek(step);
+        }
+        let held = event.mouse_buttons != MouseButtons::NONE
+            || !self.current_mouse_buttons.is_empty()
+            || matches!(
+                self.current_mouse_capture,
+                Some(crate::termwindow::MouseCapture::TerminalPane(_))
+            );
+        let pointer = if matches!(event.kind, MouseEventKind::Move) && !held {
+            Pointer::PlainMove
+        } else {
+            Pointer::Other
+        };
+        let drawer = match self.drawer_drawn() {
+            (_, true) => self.drawer_rect().map(|r| Area {
+                x: r.min_x() as isize,
+                y: r.min_y() as isize,
+                width: r.width() as isize,
+                height: r.height() as isize,
+            }),
+            _ => None,
+        };
+        let thumbs: Vec<Area> = self
+            .ui_items
+            .iter()
+            .filter(|item| matches!(item.item_type, UIItemType::ScrollThumb))
+            .map(|item| Area {
+                x: item.x as isize,
+                y: item.y as isize,
+                width: item.width as isize,
+                height: item.height as isize,
+            })
+            .collect();
+        let zone: Zone = peek::zone(
+            event.coords.x,
+            event.coords.y,
+            self.drawer_peek_strip(),
+            drawer,
+            &thumbs,
+        );
+        let step = self
+            .drawer_peek
+            .on_pointer(Instant::now(), zone, pointer, self.drawer_open);
+        self.drive_drawer_peek(step);
+    }
+
+    /// The pointer left the window: a shown peek hides after the delay.
+    pub fn drawer_peek_left_window(&mut self) {
+        let step = self
+            .drawer_peek
+            .on_leave_window(Instant::now(), self.drawer_open);
+        self.drive_drawer_peek(step);
+    }
+
+    /// Repaints once when the peek showed or hid, and sets a timer for the
+    /// time it asks to be woken at. One timer is pending at a time: a later
+    /// wake waits for the pending one, which wakes the peek and sets the
+    /// next. Nothing repaints while it is idle.
+    fn drive_drawer_peek(&mut self, step: Step) {
+        if step.changed {
+            if let Some(window) = self.window.as_ref() {
+                window.invalidate();
+            }
+        }
+        let at = match step.wake {
+            Some(at) => at,
+            None => return,
+        };
+        if matches!(self.drawer_peek_wake, Some(pending) if pending <= at) {
+            return;
+        }
+        let window = match self.window.clone() {
+            Some(window) => window,
+            None => return,
+        };
+        self.drawer_peek_wake = Some(at);
+        promise::spawn::spawn(async move {
+            smol::Timer::at(at).await;
+            window.notify(crate::termwindow::TermWindowNotif::Apply(Box::new(
+                move |term_window| term_window.drawer_peek_timer(at),
+            )));
+            anyhow::Result::<()>::Ok(())
+        })
+        .detach();
+    }
+
+    fn drawer_peek_timer(&mut self, at: Instant) {
+        if self.drawer_peek_wake == Some(at) {
+            self.drawer_peek_wake = None;
+        }
+        let step = self.drawer_peek.tick(Instant::now(), self.drawer_open);
+        self.drive_drawer_peek(step);
     }
 }
 

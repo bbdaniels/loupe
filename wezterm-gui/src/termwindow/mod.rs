@@ -409,6 +409,10 @@ pub struct TermWindow {
     drawer_scene: Option<render::drawer::DrawerScene>,
     /// Loupe: the lister's rows as last handed to this window.
     drawer_rows: Arc<Vec<crate::drawer::rows::SessionRow>>,
+    /// Loupe: the drawer's peek (shown over the panes from the right edge).
+    drawer_peek: crate::drawer::peek::Peek,
+    /// Loupe: the time the peek's pending timer is set for, if one is.
+    drawer_peek_wake: Option<Instant>,
     pub right_status: String,
     pub left_status: String,
     last_ui_item: Option<UIItem>,
@@ -775,6 +779,8 @@ impl TermWindow {
             drawer_px,
             drawer_scene: None,
             drawer_rows: crate::drawer::poller::latest().unwrap_or_default(),
+            drawer_peek: Default::default(),
+            drawer_peek_wake: None,
             right_status: String::new(),
             left_status: String::new(),
             last_mouse_coords: (0, -1),

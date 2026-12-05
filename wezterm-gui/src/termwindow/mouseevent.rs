@@ -333,6 +333,11 @@ impl super::TermWindow {
             _ => {}
         }
 
+        // Loupe: the drawer's peek sees every event that reaches the panes
+        // or the hit areas; its strip and the peeking drawer are hit areas,
+        // so what lands on them is kept from the pane below.
+        self.drawer_peek_mouse(&event);
+
         let prior_ui_item = self.last_ui_item.clone();
 
         let ui_item = if matches!(self.current_mouse_capture, None | Some(MouseCapture::UI)) {
@@ -398,6 +403,7 @@ impl super::TermWindow {
 
     pub fn mouse_leave_impl(&mut self, context: &dyn WindowOps) {
         self.current_mouse_event = None;
+        self.drawer_peek_left_window();
         self.clear_image_preview_hover(context);
         self.update_title();
         context.set_cursor(Some(CursorIcon::Default));
@@ -541,8 +547,9 @@ impl super::TermWindow {
         }
     }
 
-    /// Loupe: the drawer takes the mouse; nothing under it sees it. A left
-    /// press on a session's panel brings up the tab that shows it.
+    /// Loupe: the drawer takes the mouse; nothing under it sees it, pinned
+    /// or peeking, nor in the peek's edge strip. A left press on a
+    /// session's panel brings up the tab that shows it.
     pub fn mouse_event_drawer(
         &mut self,
         item: crate::termwindow::render::drawer::DrawerItem,

@@ -175,6 +175,9 @@ impl crate::TermWindow {
 
         // Clear out UI item positions; we'll rebuild these as we render
         self.ui_items.clear();
+        // Loupe: the peek's edge strip, first, so that what is painted after
+        // it (the scroll bar, the drawer) wins over it.
+        self.register_drawer_peek_strip();
 
         let panes = self.get_panes_to_render();
         // Drop the layouts of panes no longer painted (closed, or in another
