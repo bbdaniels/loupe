@@ -14,7 +14,7 @@ use crate::panels::{pt_to_px, to_linear, Rgb, CLAUDE_FILL, INK};
 use crate::termwindow::box_model::*;
 use crate::termwindow::{UIItem, UIItemType};
 use crate::utilsprites::RenderMetrics;
-use ::window::{PointF, RectF};
+use ::window::{PointF, RectF, WindowOps};
 use config::{Dimension, DimensionContext};
 use wezterm_term::color::SrgbaTuple;
 use window::color::LinearRgba;
