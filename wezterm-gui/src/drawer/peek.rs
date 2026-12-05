@@ -32,13 +32,52 @@ impl Area {
     }
 }
 
+/// The scroll bar's column while the drawer is not pinned, as
+/// `render::pane` places it: the window's right padding (`padding` pixels,
+/// the scroll bar's width) just inside its right border, over the rows
+/// `top..bottom`. None when the scroll bar is off or has no width.
+pub fn scroll_bar_column(
+    shown: bool,
+    window_width: usize,
+    border_right: usize,
+    padding: usize,
+    top: isize,
+    bottom: isize,
+) -> Option<Area> {
+    if !shown || padding == 0 {
+        return None;
+    }
+    let right = window_width.saturating_sub(border_right);
+    let width = padding.min(right) as isize;
+    Some(Area {
+        x: right as isize - width,
+        y: top,
+        width,
+        height: (bottom - top).max(0),
+    })
+}
+
 /// The edge strip of a window `window_width` pixels wide: the `strip`
 /// pixels at its right edge, over the rows `top..bottom` (the drawer's
-/// rows: below the tab bar, full height).
-pub fn strip_area(window_width: usize, strip: usize, top: isize, bottom: isize) -> Area {
-    let width = strip.min(window_width) as isize;
+/// rows: below the tab bar, full height). With the scroll bar shown
+/// (`scroll_bar`, its column) the strip lies just to the left of that
+/// column instead, over the pane's last pixels, and never on it: the
+/// scroll bar keeps every click, drag and wheel, and resting on it, about
+/// to page or drag, must not bring the drawer over it.
+pub fn strip_area(
+    window_width: usize,
+    strip: usize,
+    top: isize,
+    bottom: isize,
+    scroll_bar: Option<Area>,
+) -> Area {
+    let right = match scroll_bar {
+        Some(bar) if bar.width > 0 => bar.x.clamp(0, window_width as isize) as usize,
+        _ => window_width,
+    };
+    let width = strip.min(right) as isize;
     Area {
-        x: window_width as isize - width,
+        x: right as isize - width,
         y: top,
         width,
         height: (bottom - top).max(0),
@@ -57,15 +96,22 @@ pub enum Zone {
 }
 
 /// The zone of the point `(x, y)`. `drawer` is the shown drawer's area, if
-/// it is shown. A point on a scroll bar thumb (`thumbs`) is not in the
-/// strip: the strip overlaps the scroll bar's outer part, and resting on
-/// the thumb, about to drag it, must not bring the drawer over it.
-pub fn zone(x: isize, y: isize, strip: Option<Area>, drawer: Option<Area>, thumbs: &[Area]) -> Zone {
+/// it is shown. A point in the scroll bar's column (`scroll_bar`: thumb
+/// and track alike) is never in the strip, whatever the strip's place.
+pub fn zone(
+    x: isize,
+    y: isize,
+    strip: Option<Area>,
+    drawer: Option<Area>,
+    scroll_bar: Option<Area>,
+) -> Zone {
     if drawer.map_or(false, |d| d.contains(x, y)) {
         return Zone::Drawer;
     }
     match strip {
-        Some(s) if s.contains(x, y) && !thumbs.iter().any(|t| t.contains(x, y)) => Zone::Strip,
+        Some(s) if s.contains(x, y) && !scroll_bar.map_or(false, |b| b.contains(x, y)) => {
+            Zone::Strip
+        }
         _ => Zone::Away,
     }
 }
@@ -404,22 +450,99 @@ mod tests {
     }
 
     #[test]
-    fn the_zone_leaves_the_scroll_thumb_alone() {
-        let strip = strip_area(1000, 12, 40, 800);
+    fn without_a_scroll_bar_the_strip_is_at_the_edge() {
+        let strip = strip_area(1000, 12, 40, 800, None);
         assert_eq!(strip, Area { x: 988, y: 40, width: 12, height: 760 });
-        let thumb = Area { x: 984, y: 100, width: 16, height: 50 };
-        assert_eq!(zone(995, 300, Some(strip), None, &[thumb]), Zone::Strip);
-        assert_eq!(zone(995, 120, Some(strip), None, &[thumb]), Zone::Away);
-        assert_eq!(zone(987, 300, Some(strip), None, &[thumb]), Zone::Away);
+        assert_eq!(scroll_bar_column(false, 1000, 0, 16, 40, 800), None);
+        assert_eq!(zone(995, 300, Some(strip), None, None), Zone::Strip);
+        assert_eq!(zone(999, 300, Some(strip), None, None), Zone::Strip);
+        assert_eq!(zone(987, 300, Some(strip), None, None), Zone::Away);
         // Not in the tab bar above it.
-        assert_eq!(zone(995, 20, Some(strip), None, &[]), Zone::Away);
-        // The shown drawer covers the thumb and wins over the strip.
+        assert_eq!(zone(995, 20, Some(strip), None, None), Zone::Away);
+        // The shown drawer wins over the strip.
         let drawer = Area { x: 600, y: 40, width: 394, height: 760 };
-        assert_eq!(zone(990, 120, Some(strip), Some(drawer), &[thumb]), Zone::Drawer);
-        assert_eq!(zone(700, 300, Some(strip), Some(drawer), &[]), Zone::Drawer);
-        assert_eq!(zone(997, 300, Some(strip), Some(drawer), &[]), Zone::Strip);
-        assert_eq!(zone(500, 300, Some(strip), Some(drawer), &[]), Zone::Away);
+        assert_eq!(zone(700, 300, Some(strip), Some(drawer), None), Zone::Drawer);
+        assert_eq!(zone(997, 300, Some(strip), Some(drawer), None), Zone::Strip);
+        assert_eq!(zone(500, 300, Some(strip), Some(drawer), None), Zone::Away);
         // No strip (peek off, or pinned): always away.
-        assert_eq!(zone(995, 300, None, None, &[]), Zone::Away);
+        assert_eq!(zone(995, 300, None, None, None), Zone::Away);
+    }
+
+    #[test]
+    fn with_a_scroll_bar_the_strip_lies_beside_its_column() {
+        // A 16 px scroll bar inside a 2 px border.
+        let bar = scroll_bar_column(true, 1000, 2, 16, 40, 800).unwrap();
+        assert_eq!(bar, Area { x: 982, y: 40, width: 16, height: 760 });
+        let strip = strip_area(1000, 12, 40, 800, Some(bar));
+        assert_eq!(strip, Area { x: 970, y: 40, width: 12, height: 760 });
+        // The strip and the column do not overlap: the strip ends where
+        // the column begins.
+        assert_eq!(strip.x + strip.width, bar.x);
+        for x in 970..982 {
+            assert_eq!(zone(x, 300, Some(strip), None, Some(bar)), Zone::Strip, "x {x}");
+        }
+        // Every point of the column, thumb or track, top to bottom, and
+        // the border right of it, is away.
+        for x in 982..1000 {
+            for y in [40, 41, 300, 799] {
+                assert_eq!(zone(x, y, Some(strip), None, Some(bar)), Zone::Away, "x {x} y {y}");
+            }
+        }
+        assert_eq!(zone(969, 300, Some(strip), None, Some(bar)), Zone::Away);
+        // A strip that would overlap the column still leaves it alone.
+        let wide = strip_area(1000, 40, 40, 800, None);
+        assert_eq!(zone(990, 300, Some(wide), None, Some(bar)), Zone::Away);
+        assert_eq!(zone(975, 300, Some(wide), None, Some(bar)), Zone::Strip);
+        // The shown drawer, drawn over the column, takes the mouse there.
+        let drawer = Area { x: 600, y: 40, width: 398, height: 760 };
+        assert_eq!(zone(990, 300, Some(strip), Some(drawer), Some(bar)), Zone::Drawer);
+    }
+
+    /// A rest that would open the drawer from the strip, `zone` the zone
+    /// the pointer rests in: whether the drawer opened.
+    fn rest_in(zone: Zone) -> bool {
+        let t0 = Instant::now();
+        let mut peek = Peek::default();
+        for n in [0, 50, 100, 160] {
+            peek.on_pointer(ms(t0, n), zone, Pointer::PlainMove, false);
+        }
+        peek.tick(ms(t0, 400), false);
+        peek.is_shown()
+    }
+
+    #[test]
+    fn a_full_height_thumb_still_lets_it_peek() {
+        // The alternate screen (tmux) or a pane with no scrollback: the
+        // thumb fills the whole track, so the column is all thumb.
+        let bar = scroll_bar_column(true, 1000, 0, 16, 40, 800).unwrap();
+        let thumb = bar;
+        let strip = strip_area(1000, 12, 40, 800, Some(bar));
+        // Resting on the thumb never opens it.
+        assert!(!rest_in(zone(992, 300, Some(strip), None, Some(bar))));
+        assert!(thumb.contains(992, 300));
+        // Resting just left of it, anywhere down the window, does.
+        for y in [40, 300, 799] {
+            let z = zone(strip.x + 2, y, Some(strip), None, Some(bar));
+            assert_eq!(z, Zone::Strip, "y {y}");
+            assert!(rest_in(z), "y {y}");
+        }
+    }
+
+    #[test]
+    fn a_rest_and_a_click_on_the_track_stay_with_the_scroll_bar() {
+        // Scrollback: a short thumb near the bottom, the track above it.
+        let bar = scroll_bar_column(true, 1000, 0, 16, 40, 800).unwrap();
+        let strip = strip_area(1000, 12, 40, 800, Some(bar));
+        let on_track = zone(990, 120, Some(strip), None, Some(bar));
+        assert_eq!(on_track, Zone::Away);
+        // A rest on the track does not open the drawer, so the paging
+        // click that follows lands on the track, not on a drawer.
+        assert!(!rest_in(on_track));
+        let t0 = Instant::now();
+        let mut peek = Peek::default();
+        peek.on_pointer(t0, on_track, Pointer::PlainMove, false);
+        let step = peek.on_pointer(ms(t0, 200), on_track, Pointer::Other, false);
+        assert_eq!(step, Step::default());
+        assert!(!peek.is_shown());
     }
 }

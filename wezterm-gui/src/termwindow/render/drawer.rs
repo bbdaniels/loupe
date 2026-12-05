@@ -601,7 +601,22 @@ impl crate::TermWindow {
         Ok(())
     }
 
-    /// The peek's edge strip, while the peek can show the drawer.
+    /// The scroll bar's column while the drawer is not pinned, if the
+    /// scroll bar is shown: where `render::pane` puts its thumb and track.
+    fn drawer_peek_scroll_bar(&self) -> Option<Area> {
+        let (top, bottom) = self.drawer_span();
+        peek::scroll_bar_column(
+            self.show_scroll_bar,
+            self.dimensions.pixel_width,
+            self.get_os_border().right.get() as usize,
+            self.effective_right_padding(&self.config),
+            top as isize,
+            bottom as isize,
+        )
+    }
+
+    /// The peek's edge strip, while the peek can show the drawer: at the
+    /// window's right edge, or just left of the scroll bar when it is shown.
     fn drawer_peek_strip(&self) -> Option<Area> {
         if !self.drawer_peek_enabled() {
             return None;
@@ -613,12 +628,14 @@ impl crate::TermWindow {
             strip,
             top as isize,
             bottom as isize,
+            self.drawer_peek_scroll_bar(),
         ))
     }
 
     /// Registers the edge strip as a hit area. Called first in a paint, so
-    /// that everything painted after it (the scroll bar, the drawer) wins
-    /// over it, while it wins over the panes, which are not hit areas.
+    /// that everything painted after it (the drawer) wins over it, while it
+    /// wins over the panes, which are not hit areas. It never overlaps the
+    /// scroll bar (`peek::strip_area`).
     pub fn register_drawer_peek_strip(&mut self) {
         if let Some(strip) = self.drawer_peek_strip() {
             self.ui_items.push(UIItem {
@@ -669,23 +686,12 @@ impl crate::TermWindow {
             }),
             _ => None,
         };
-        let thumbs: Vec<Area> = self
-            .ui_items
-            .iter()
-            .filter(|item| matches!(item.item_type, UIItemType::ScrollThumb))
-            .map(|item| Area {
-                x: item.x as isize,
-                y: item.y as isize,
-                width: item.width as isize,
-                height: item.height as isize,
-            })
-            .collect();
         let zone: Zone = peek::zone(
             event.coords.x,
             event.coords.y,
             self.drawer_peek_strip(),
             drawer,
-            &thumbs,
+            self.drawer_peek_scroll_bar(),
         );
         let step = self
             .drawer_peek
