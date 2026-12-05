@@ -6,3 +6,5 @@
 //! that runs the lister (`poller`). Painting is `termwindow::render::drawer`.
 
 pub mod layout;
+pub mod poller;
+pub mod rows;

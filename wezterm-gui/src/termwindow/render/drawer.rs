@@ -8,9 +8,13 @@
 //! rows change. So a session that streams never rebuilds it.
 
 use crate::customglyph::{BlockAlpha, BlockCoord, Poly, PolyCommand, PolyStyle};
-use crate::drawer::layout;
-use crate::panels::colors::contrast;
+use crate::drawer::rows::{self, SessionRow, TabFacts};
+use crate::drawer::{layout, poller};
+use crate::panels::colors::{contrast, pastel};
 use crate::panels::{pt_to_px, to_linear, Rgb, CLAUDE_FILL, INK};
+use mux::pane::PaneId;
+use mux::Mux;
+use std::sync::Arc;
 use crate::termwindow::box_model::*;
 use crate::termwindow::{UIItem, UIItemType};
 use crate::utilsprites::RenderMetrics;
@@ -26,6 +30,24 @@ pub const DRAWER_ZINDEX: i8 = 5;
 const INSET_X_PT: f32 = 12.0;
 /// The space above the drawer's first line, in points.
 const INSET_TOP_PT: f32 = 10.0;
+/// The space above a project's label, after the first, in points.
+const GROUP_GAP_PT: f32 = 10.0;
+/// The space between a project's label and its first panel, and between
+/// its panels, in points.
+const ROW_GAP_PT: f32 = 6.0;
+/// The outline of a session panel, in points.
+const OUTLINE_PT: f32 = 2.0;
+/// The plate's offset down and right of its panel, in points.
+const PLATE_PT: f32 = 3.0;
+/// The space inside a panel, across and down, in points.
+const PAD_X_PT: f32 = 6.0;
+const PAD_Y_PT: f32 = 3.0;
+/// The light's dot: its width, and the black ring around its color.
+const DOT_PT: f32 = 8.0;
+const DOT_RING_PX: f32 = 1.0;
+/// The least contrast with the drawer at which a project's label is drawn
+/// in its own color; below it the label is plain ink.
+const LABEL_CONTRAST: f32 = 3.0;
 
 /// What a hit in the drawer lands on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +79,27 @@ pub struct DrawerScene {
     /// Whether the window had focus when this was built: the background is
     /// the tab bar's, which differs with focus.
     pub focused: bool,
+    /// What the scene was built from that can change without the drawer
+    /// being invalidated: the rows' labels and which rows have a tab here.
+    pub facts: DrawerFacts,
+}
+
+/// The parts of the window's state a built drawer depends on that are read
+/// afresh at each paint; when they differ the drawer is built again.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DrawerFacts {
+    pub labels: Vec<String>,
+    pub shown: Vec<bool>,
+}
+
+/// A pane title without Claude's leading status glyph (its spinner turns
+/// while it works), so that a title that only spins is the same title and
+/// the drawer is not rebuilt for it.
+pub fn steady_title(title: &str) -> String {
+    title
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim_end()
+        .to_string()
 }
 
 /// A filled circle filling its cell.
@@ -180,9 +223,72 @@ impl crate::TermWindow {
         })
     }
 
-    fn build_drawer(&self, rect: RectF) -> anyhow::Result<DrawerScene> {
+    /// The window's tabs as the drawer reads them, in tab order.
+    pub fn drawer_tab_facts(&self) -> Vec<TabFacts> {
+        let mux = Mux::get();
+        let window = match mux.get_window(self.mux_window_id) {
+            Some(window) => window,
+            None => return vec![],
+        };
+        window
+            .iter_tabs()
+            .map(|tab| {
+                let active = tab.get_active_pane();
+                let title = tab.get_title();
+                let title = if title.is_empty() {
+                    active.as_ref().map(|p| p.get_title()).unwrap_or_default()
+                } else {
+                    title
+                };
+                TabFacts {
+                    title,
+                    active_pane: active.map(|p| p.pane_id()).unwrap_or(PaneId::MAX),
+                    panes: tab.iter_panes_ignoring_zoom().iter().map(|p| p.pane.pane_id()).collect(),
+                }
+            })
+            .collect()
+    }
+
+    /// The labels of the rows and which of them a tab in this window shows.
+    fn drawer_facts(&self) -> DrawerFacts {
+        let rows = &self.drawer_rows;
+        let mux = Mux::get();
+        let labels = rows
+            .iter()
+            .map(|row| {
+                rows::row_label(row, |pane| {
+                    mux.get_pane(pane).map(|p| steady_title(&p.get_title()))
+                })
+            })
+            .collect();
+        let mut shown = vec![false; rows.len()];
+        for tab in self.drawer_tab_facts() {
+            if let Some(idx) = rows::session_of_tab(rows, &tab.title, tab.active_pane) {
+                shown[idx] = true;
+            }
+        }
+        DrawerFacts { labels, shown }
+    }
+
+    /// Takes the lister's latest rows; the drawer is rebuilt only when they
+    /// differ from the ones it has.
+    pub fn set_drawer_rows(&mut self, rows: Arc<Vec<SessionRow>>) {
+        if *rows == *self.drawer_rows {
+            return;
+        }
+        self.drawer_rows = rows;
+        self.invalidate_drawer();
+        if self.drawer_px > 0 {
+            if let Some(window) = self.window.as_ref() {
+                window.invalidate();
+            }
+        }
+    }
+
+    fn build_drawer(&self, rect: RectF, facts: DrawerFacts) -> anyhow::Result<DrawerScene> {
         let focused = self.focused.is_some();
         let dpi = self.dimensions.dpi;
+        let px = |pt: f32| pt_to_px(pt, dpi);
         let bg = self.drawer_bg(focused);
         let ink = plain_ink(bg);
 
@@ -190,7 +296,6 @@ impl crate::TermWindow {
         let metrics = RenderMetrics::with_font_metrics(&font.metrics());
         let line_height = metrics.cell_size.height as f32;
 
-        let inset_x = pt_to_px(INSET_X_PT, dpi);
         let mut scene = DrawerScene {
             rects: vec![(rect, to_linear(bg))],
             discs: vec![],
@@ -203,23 +308,99 @@ impl crate::TermWindow {
                 item_type: UIItemType::LoupeDrawer(DrawerItem::Background),
             }],
             focused,
+            facts: DrawerFacts::default(),
         };
 
-        let y = rect.min_y() + pt_to_px(INSET_TOP_PT, dpi);
-        let heading = self.drawer_text(
-            &font,
-            &metrics,
-            "Sessions",
-            ink,
-            euclid::rect(
-                rect.min_x() + inset_x,
-                y,
-                (rect.width() - 2. * inset_x).max(0.),
-                line_height,
-            ),
-        )?;
-        scene.texts.push(heading);
+        let left = rect.min_x() + px(INSET_X_PT);
+        // The panels leave room on the right for their plates.
+        let width = (rect.width() - 2. * px(INSET_X_PT) - px(PLATE_PT)).max(0.);
+        let panel_height = line_height + 2. * px(PAD_Y_PT) + 2. * px(OUTLINE_PT);
+        let mut y = rect.min_y() + px(INSET_TOP_PT);
+        let rows = Arc::clone(&self.drawer_rows);
 
+        'groups: for (gidx, (project, members)) in rows::group_by_project(&rows).iter().enumerate() {
+            if gidx > 0 {
+                y += px(GROUP_GAP_PT);
+            }
+            if y + line_height > rect.max_y() {
+                break;
+            }
+            let color = rows[members[0]].color;
+            let label_ink = if contrast(color, bg) >= LABEL_CONTRAST {
+                color
+            } else {
+                ink
+            };
+            scene.texts.push(self.drawer_text(
+                &font,
+                &metrics,
+                project,
+                label_ink,
+                euclid::rect(left, y, width, line_height),
+            )?);
+            y += line_height;
+
+            for &idx in members {
+                y += px(ROW_GAP_PT);
+                if y + panel_height + px(PLATE_PT) > rect.max_y() {
+                    break 'groups;
+                }
+                let row = &rows[idx];
+                let panel = euclid::rect(left, y, width, panel_height);
+                if facts.shown.get(idx).copied().unwrap_or(false) {
+                    scene.rects.push((
+                        panel.translate(euclid::vec2(px(PLATE_PT), px(PLATE_PT))),
+                        to_linear(row.color),
+                    ));
+                }
+                scene.rects.push((panel, to_linear(INK)));
+                scene.rects.push((
+                    panel.inflate(-px(OUTLINE_PT), -px(OUTLINE_PT)),
+                    to_linear(pastel(row.color)),
+                ));
+
+                let inner_left = left + px(OUTLINE_PT) + px(PAD_X_PT);
+                let dot = px(DOT_PT).round();
+                let dot_top = (y + (panel_height - dot) / 2.).round();
+                scene.discs.push(Disc {
+                    origin: euclid::point2(inner_left, dot_top),
+                    size: dot,
+                    color: to_linear(INK),
+                });
+                scene.discs.push(Disc {
+                    origin: euclid::point2(inner_left + DOT_RING_PX, dot_top + DOT_RING_PX),
+                    size: dot - 2. * DOT_RING_PX,
+                    color: to_linear(rows::light_rgb(&row.light)),
+                });
+
+                let text_left = inner_left + dot + px(PAD_X_PT);
+                let text_right = left + width - px(OUTLINE_PT) - px(PAD_X_PT);
+                let label = facts.labels.get(idx).cloned().unwrap_or_default();
+                scene.texts.push(self.drawer_text(
+                    &font,
+                    &metrics,
+                    &label,
+                    INK,
+                    euclid::rect(
+                        text_left,
+                        y + px(OUTLINE_PT) + px(PAD_Y_PT),
+                        (text_right - text_left).max(0.),
+                        line_height,
+                    ),
+                )?);
+
+                scene.items.push(UIItem {
+                    x: panel.min_x() as usize,
+                    y: panel.min_y() as usize,
+                    width: (panel.width() + px(PLATE_PT)) as usize,
+                    height: (panel.height() + px(PLATE_PT)) as usize,
+                    item_type: UIItemType::LoupeDrawer(DrawerItem::SessionRow(idx)),
+                });
+                y += panel_height;
+            }
+        }
+
+        scene.facts = facts;
         Ok(scene)
     }
 
@@ -268,12 +449,14 @@ impl crate::TermWindow {
             Some(rect) if rect.width() > 0. && rect.height() > 0. => rect,
             _ => return Ok(()),
         };
+        poller::ensure_started();
+        let facts = self.drawer_facts();
         let stale = match &self.drawer_scene {
-            Some(scene) => scene.focused != self.focused.is_some(),
+            Some(scene) => scene.focused != self.focused.is_some() || scene.facts != facts,
             None => true,
         };
         if stale {
-            let scene = self.build_drawer(rect)?;
+            let scene = self.build_drawer(rect, facts)?;
             self.drawer_scene.replace(scene);
         }
         let scene = self.drawer_scene.as_ref().unwrap();
@@ -310,6 +493,13 @@ impl crate::TermWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spinning_title_is_one_title() {
+        assert_eq!(steady_title("✳ Fix the drawer"), "Fix the drawer");
+        assert_eq!(steady_title("⠐ Fix the drawer "), "Fix the drawer");
+        assert_eq!(steady_title("Fix the drawer"), "Fix the drawer");
+    }
 
     #[test]
     fn titlebar_colors_come_back_as_written() {

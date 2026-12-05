@@ -407,6 +407,8 @@ pub struct TermWindow {
     drawer_px: usize,
     /// Loupe: the drawer as built, painted every frame until invalidated.
     drawer_scene: Option<render::drawer::DrawerScene>,
+    /// Loupe: the lister's rows as last handed to this window.
+    drawer_rows: Arc<Vec<crate::drawer::rows::SessionRow>>,
     pub right_status: String,
     pub left_status: String,
     last_ui_item: Option<UIItem>,
@@ -772,6 +774,7 @@ impl TermWindow {
             drawer_open,
             drawer_px,
             drawer_scene: None,
+            drawer_rows: crate::drawer::poller::latest().unwrap_or_default(),
             right_status: String::new(),
             left_status: String::new(),
             last_mouse_coords: (0, -1),
