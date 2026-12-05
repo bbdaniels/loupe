@@ -541,13 +541,18 @@ impl super::TermWindow {
         }
     }
 
-    /// Loupe: the drawer takes the mouse; nothing under it sees it.
+    /// Loupe: the drawer takes the mouse; nothing under it sees it. A left
+    /// press on a session's panel brings up the tab that shows it.
     pub fn mouse_event_drawer(
         &mut self,
-        _item: crate::termwindow::render::drawer::DrawerItem,
-        _event: MouseEvent,
+        item: crate::termwindow::render::drawer::DrawerItem,
+        event: MouseEvent,
         context: &dyn WindowOps,
     ) {
+        use crate::termwindow::render::drawer::DrawerItem;
+        if let (DrawerItem::SessionRow(row), WMEK::Press(MousePress::Left)) = (item, &event.kind) {
+            self.activate_drawer_row(row);
+        }
         context.set_cursor(Some(CursorIcon::Default));
     }
 

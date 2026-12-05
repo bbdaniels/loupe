@@ -270,6 +270,29 @@ impl crate::TermWindow {
         DrawerFacts { labels, shown }
     }
 
+    /// Brings up the tab in this window that shows the session of `row`
+    /// (`rows::tab_for_row`), and in it the session's pane when that sits in
+    /// a split. A session no tab here shows does nothing.
+    pub fn activate_drawer_row(&mut self, row: usize) {
+        let rows = Arc::clone(&self.drawer_rows);
+        let (tab_idx, pane) = match rows::tab_for_row(&rows, row, &self.drawer_tab_facts()) {
+            Some(found) => found,
+            None => return,
+        };
+        if let Some(pane_id) = pane {
+            let mux = Mux::get();
+            let tab = mux
+                .get_window(self.mux_window_id)
+                .and_then(|w| w.get_tab_at_idx(tab_idx).cloned());
+            if let (Some(tab), Some(pane)) = (tab, mux.get_pane(pane_id)) {
+                tab.set_active_pane(&pane);
+            }
+        }
+        if let Err(err) = self.activate_tab(tab_idx as isize) {
+            log::error!("loupe drawer: cannot activate tab {tab_idx}: {err:#}");
+        }
+    }
+
     /// Takes the lister's latest rows; the drawer is rebuilt only when they
     /// differ from the ones it has.
     pub fn set_drawer_rows(&mut self, rows: Arc<Vec<SessionRow>>) {
