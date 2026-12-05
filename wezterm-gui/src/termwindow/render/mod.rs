@@ -38,6 +38,7 @@ use window::color::LinearRgba;
 pub mod borders;
 pub mod corners;
 pub mod draw;
+pub mod drawer;
 pub mod fancy_tab_bar;
 pub mod paint;
 pub mod pane;
@@ -374,6 +375,7 @@ impl crate::TermWindow {
             .evaluate_as_pixels(v_context);
 
         let horizontal_gap = self.dimensions.pixel_width as f32
+            - self.drawer_width_px() as f32
             - self.terminal_size.pixel_width as f32
             - padding_left
             - if self.show_scroll_bar && padding_right.is_zero() {

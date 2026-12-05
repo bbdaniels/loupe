@@ -540,6 +540,8 @@ pub enum KeyAssignment {
     ToggleFullScreen,
     ToggleAlwaysOnTop,
     ToggleAlwaysOnBottom,
+    /// Loupe: open or close the session drawer on the right of the window.
+    ToggleLoupeDrawer,
     SetWindowLevel(WindowLevel),
     CopyTo(ClipboardCopyDestination),
     CopyTextTo {

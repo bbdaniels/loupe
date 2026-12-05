@@ -182,7 +182,8 @@ impl super::TermWindow {
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::LoupeDrawer(_) => {}
         }
     }
 
@@ -193,7 +194,8 @@ impl super::TermWindow {
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_)
+            | UIItemType::LoupeDrawer(_) => {}
         }
     }
 
@@ -533,7 +535,20 @@ impl super::TermWindow {
             UIItemType::CloseTab(idx) => {
                 self.mouse_event_close_tab(idx, event, context);
             }
+            UIItemType::LoupeDrawer(item) => {
+                self.mouse_event_drawer(item, event, context);
+            }
         }
+    }
+
+    /// Loupe: the drawer takes the mouse; nothing under it sees it.
+    pub fn mouse_event_drawer(
+        &mut self,
+        _item: crate::termwindow::render::drawer::DrawerItem,
+        _event: MouseEvent,
+        context: &dyn WindowOps,
+    ) {
+        context.set_cursor(Some(CursorIcon::Default));
     }
 
     pub fn mouse_event_close_tab(

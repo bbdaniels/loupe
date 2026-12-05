@@ -55,6 +55,9 @@ const PLUS_BUTTON: &[Poly] = &[
 impl crate::TermWindow {
     pub fn invalidate_fancy_tab_bar(&mut self) {
         self.fancy_tab_bar.take();
+        // Loupe: the drawer shares the bar's background and reads the tabs
+        // (for its plates), so whatever stales the bar stales it too.
+        self.invalidate_drawer();
     }
 
     pub fn build_fancy_tab_bar(&self, palette: &ColorPalette) -> anyhow::Result<ComputedElement> {

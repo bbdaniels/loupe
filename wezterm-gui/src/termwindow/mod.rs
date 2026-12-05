@@ -164,6 +164,8 @@ pub enum UIItemType {
     ScrollThumb,
     BelowScrollThumb,
     Split(PositionedSplit),
+    /// Loupe: the session drawer on the right of the window.
+    LoupeDrawer(render::drawer::DrawerItem),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -399,6 +401,12 @@ pub struct TermWindow {
     show_scroll_bar: bool,
     tab_bar: TabBarState,
     fancy_tab_bar: Option<box_model::ComputedElement>,
+    /// Loupe: whether the session drawer is open in this window.
+    drawer_open: bool,
+    /// Loupe: the drawer's width as last laid out; zero while closed.
+    drawer_px: usize,
+    /// Loupe: the drawer as built, painted every frame until invalidated.
+    drawer_scene: Option<render::drawer::DrawerScene>,
     pub right_status: String,
     pub left_status: String,
     last_ui_item: Option<UIItem>,
@@ -692,6 +700,26 @@ impl TermWindow {
         dimensions.pixel_height += (border.top + border.bottom).get() as usize;
         dimensions.pixel_width += (border.left + border.right).get() as usize;
 
+        // Loupe: a window that opens with the drawer is widened by it, so
+        // that the panes keep the configured columns.
+        let drawer_open = config.loupe_drawer_open_at_start;
+        let drawer_min = crate::panels::pt_to_px(config.loupe_drawer_min_width_pt as f32, dpi)
+            .round() as usize;
+        let drawer_chrome =
+            padding_left + padding_right + (border.left + border.right).get() as usize;
+        dimensions.pixel_width = crate::drawer::layout::window_width_for_content(
+            dimensions.pixel_width,
+            drawer_min,
+            drawer_open,
+        );
+        let drawer_px = crate::drawer::layout::drawer_width(
+            dimensions.pixel_width,
+            drawer_min,
+            drawer_chrome,
+            render_metrics.cell_size.width as usize,
+            drawer_open,
+        );
+
         let window_background = load_background_image(&config, &dimensions, &render_metrics);
 
         log::trace!(
@@ -741,6 +769,9 @@ impl TermWindow {
             show_scroll_bar: config.enable_scroll_bar,
             tab_bar: TabBarState::default(),
             fancy_tab_bar: None,
+            drawer_open,
+            drawer_px,
+            drawer_scene: None,
             right_status: String::new(),
             left_status: String::new(),
             last_mouse_coords: (0, -1),
@@ -2727,6 +2758,9 @@ impl TermWindow {
                         window.set_window_level(WindowLevel::AlwaysOnTop);
                     }
                 }
+            }
+            ToggleLoupeDrawer => {
+                self.toggle_drawer();
             }
             ToggleAlwaysOnBottom => {
                 let window = self.window.clone().unwrap();

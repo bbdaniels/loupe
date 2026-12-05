@@ -171,7 +171,7 @@ impl super::TermWindow {
 
         let border = self.get_os_border();
 
-        let (size, dims, ri_calc) = if let Some(cell_dims) = scale_changed_cells {
+        let (size, dims, ri_calc, drawer) = if let Some(cell_dims) = scale_changed_cells {
             // Scaling preserves existing terminal dimensions, yielding a new
             // overall set of window dimensions
             let size = TerminalSize {
@@ -206,9 +206,15 @@ impl super::TermWindow {
                 + (border.top + border.bottom).get() as usize
                 + tab_bar_height as usize;
 
-            let pixel_width = (cols * self.render_metrics.cell_size.width as usize)
-                + (padding_left + padding_right)
-                + (border.left + border.right).get() as usize;
+            let chrome = (padding_left + padding_right) + (border.left + border.right).get() as usize;
+            // Loupe: an open drawer widens the window by its own width, so
+            // that the columns are kept.
+            let pixel_width = crate::drawer::layout::window_width_for_content(
+                (cols * self.render_metrics.cell_size.width as usize) + chrome,
+                self.drawer_min_px(dimensions.dpi),
+                self.drawer_open,
+            );
+            let drawer = self.drawer_width_for(pixel_width, dimensions.dpi, chrome);
 
             let dims = Dimensions {
                 pixel_width: pixel_width as usize,
@@ -221,13 +227,13 @@ impl super::TermWindow {
                 y: self.render_metrics.cell_size.height as u16,
                 padding_left: padding_left,
                 padding_top: padding_top,
-                padding_right: padding_right,
+                padding_right: padding_right + drawer,
                 padding_bottom: padding_bottom,
                 border: border,
                 tab_bar_height: tab_bar_height as usize,
             };
 
-            (size, dims, ri_calc)
+            (size, dims, ri_calc, drawer)
         } else {
             // Resize of the window dimensions may result in changed terminal dimensions
 
@@ -247,9 +253,14 @@ impl super::TermWindow {
                 config.window_padding.bottom.evaluate_as_pixels(v_context) as usize;
             let padding_right = effective_right_padding(&config, h_context);
 
-            let avail_width = dimensions.pixel_width.saturating_sub(
-                (padding_left + padding_right) as usize
-                    + (border.left + border.right).get() as usize,
+            let chrome = (padding_left + padding_right) as usize
+                + (border.left + border.right).get() as usize;
+            // Loupe: the panes give up the drawer's strip on the right.
+            let drawer = self.drawer_width_for(dimensions.pixel_width, dimensions.dpi, chrome);
+            let avail_width = crate::drawer::layout::terminal_avail(
+                dimensions.pixel_width,
+                chrome,
+                drawer,
             );
             let avail_height = dimensions
                 .pixel_height
@@ -279,18 +290,22 @@ impl super::TermWindow {
                 y: self.render_metrics.cell_size.height as u16,
                 padding_left: padding_left,
                 padding_top: padding_top,
-                padding_right: padding_right,
+                padding_right: padding_right + drawer,
                 padding_bottom: padding_bottom,
                 border: border,
                 tab_bar_height: tab_bar_height as usize,
             };
 
-            (size, *dimensions, ri_calc)
+            (size, *dimensions, ri_calc, drawer)
         };
 
         log::trace!("apply_dimensions computed size {:?}, dims {:?}", size, dims);
 
         self.terminal_size = size;
+        if drawer != self.drawer_px {
+            self.drawer_px = drawer;
+            self.invalidate_drawer();
+        }
 
         let mux = Mux::get();
         if let Some(window) = mux.get_window(self.mux_window_id) {
@@ -510,9 +525,13 @@ impl super::TermWindow {
         let padding_bottom = config.window_padding.bottom.evaluate_as_pixels(v_context) as usize;
 
         let dimensions = Dimensions {
-            pixel_width: ((terminal_size.cols as usize * render_metrics.cell_size.width as usize)
-                + padding_left
-                + effective_right_padding(&config, h_context)),
+            pixel_width: crate::drawer::layout::window_width_for_content(
+                (terminal_size.cols as usize * render_metrics.cell_size.width as usize)
+                    + padding_left
+                    + effective_right_padding(&config, h_context),
+                self.drawer_min_px(self.dimensions.dpi),
+                self.drawer_open,
+            ),
             pixel_height: ((terminal_size.rows as usize * render_metrics.cell_size.height as usize)
                 + padding_top
                 + padding_bottom) as usize

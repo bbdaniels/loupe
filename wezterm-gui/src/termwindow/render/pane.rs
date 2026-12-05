@@ -156,7 +156,7 @@ impl crate::TermWindow {
                 y,
                 // Go all the way to the right edge if we're right-most
                 if pos.left + pos.width >= self.terminal_size.cols as usize {
-                    self.dimensions.pixel_width as f32 - x
+                    self.content_right_edge() - x
                 } else {
                     (pos.width as f32 * cell_width) + width_delta
                 },
@@ -274,7 +274,13 @@ impl crate::TermWindow {
             let config = &self.config;
             let padding = self.effective_right_padding(&config) as f32;
 
-            let thumb_x = self.dimensions.pixel_width - padding as usize - border.right.get();
+            // Loupe: beside an open drawer, the thumb sits at the drawer's left edge.
+            let thumb_x = self.content_right_edge() as usize - padding as usize
+                - if self.drawer_width_px() > 0 {
+                    0
+                } else {
+                    border.right.get()
+                };
 
             // Register the scroll bar location
             self.ui_items.push(UIItem {
@@ -733,7 +739,7 @@ impl crate::TermWindow {
             y,
             // Go all the way to the right edge if we're right-most
             if pos.left + pos.width >= self.terminal_size.cols as usize {
-                self.dimensions.pixel_width as f32 - x
+                self.content_right_edge() - x
             } else {
                 (pos.width as f32 * cell_width) + width_delta
             },

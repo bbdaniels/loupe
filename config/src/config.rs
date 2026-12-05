@@ -789,6 +789,14 @@ pub struct Config {
     #[dynamic(default)]
     pub loupe_panels: bool,
 
+    /// Loupe: open the session drawer on the right of each new window.
+    #[dynamic(default = "default_true")]
+    pub loupe_drawer_open_at_start: bool,
+
+    /// Loupe: the least width of the session drawer, in points.
+    #[dynamic(default = "default_loupe_drawer_min_width_pt")]
+    pub loupe_drawer_min_width_pt: f64,
+
     /// When true, watch the config file and reload it automatically
     /// when it is detected as changing.
     #[dynamic(default = "default_true")]
@@ -956,6 +964,10 @@ pub struct Config {
     pub ulimit_nproc: u64,
 }
 impl_lua_conversion_dynamic!(Config);
+
+fn default_loupe_drawer_min_width_pt() -> f64 {
+    280.0
+}
 
 fn default_one() -> usize {
     1

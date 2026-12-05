@@ -698,6 +698,14 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             menubar: &["Window"],
             icon: None,
         },
+        ToggleLoupeDrawer => CommandDef {
+            brief: "Toggle the session drawer".into(),
+            doc: "Opens or closes the Loupe session drawer on the right of the window.".into(),
+            keys: vec![(Modifiers::SUPER.union(Modifiers::SHIFT), "b".into())],
+            args: &[ArgType::ActiveWindow],
+            menubar: &["View"],
+            icon: Some("md_dock_right"),
+        },
         SetWindowLevel(WindowLevel::AlwaysOnTop) => CommandDef {
             brief: "Always on Top".into(),
             doc: "Set the window level to be on top of other windows.".into(),
@@ -2067,6 +2075,7 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         ToggleFullScreen,
         ToggleAlwaysOnTop,
         ToggleAlwaysOnBottom,
+        ToggleLoupeDrawer,
         SetWindowLevel(WindowLevel::AlwaysOnBottom),
         SetWindowLevel(WindowLevel::Normal),
         SetWindowLevel(WindowLevel::AlwaysOnTop),
@@ -2144,4 +2153,49 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         // ----------------- Misc
         OpenLinkAtMouseCursor,
     ];
+}
+
+#[cfg(test)]
+mod loupe_drawer_key_tests {
+    use super::*;
+
+    fn is_b(config: &ConfigHandle, code: &KeyCode) -> bool {
+        ["b", "B"].iter().any(|label| {
+            DeferredKeyCode::try_from(*label)
+                .unwrap()
+                .resolve(config.key_map_preference)
+                == *code
+        })
+    }
+
+    #[test]
+    fn the_drawer_toggles_on_cmd_shift_b_and_on_no_ctrl_chord() {
+        let config = ConfigHandle::default_config();
+        let keys: Vec<(Modifiers, KeyCode)> = CommandDef::default_key_assignments(&config)
+            .into_iter()
+            .filter(|(_, _, action)| *action == KeyAssignment::ToggleLoupeDrawer)
+            .map(|(mods, code, _)| (mods, code))
+            .collect();
+        let cmd_shift = Modifiers::SUPER | Modifiers::SHIFT;
+        assert!(
+            keys.iter().any(|(m, k)| *m == cmd_shift
+                && is_b(&config, k)),
+            "no CMD+SHIFT+B in {keys:?}"
+        );
+        assert!(
+            keys.iter().all(|(m, _)| !m.contains(Modifiers::CTRL)),
+            "a CTRL chord was added: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn no_other_default_takes_cmd_shift_b() {
+        let config = ConfigHandle::default_config();
+        let cmd_shift = Modifiers::SUPER | Modifiers::SHIFT;
+        for (mods, code, action) in CommandDef::default_key_assignments(&config) {
+            if mods == cmd_shift && is_b(&config, &code) {
+                assert_eq!(action, KeyAssignment::ToggleLoupeDrawer);
+            }
+        }
+    }
 }

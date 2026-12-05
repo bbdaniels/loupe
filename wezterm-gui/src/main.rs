@@ -40,6 +40,7 @@ mod customglyph;
 #[cfg(target_os = "macos")]
 mod dictation;
 mod download;
+mod drawer;
 mod frontend;
 mod glyphcache;
 mod helpers;
