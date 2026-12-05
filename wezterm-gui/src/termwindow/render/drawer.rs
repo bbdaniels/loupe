@@ -631,6 +631,16 @@ impl crate::TermWindow {
         }
     }
 
+    /// Whether `item` is one of the peek's hit areas: the edge strip, or
+    /// the drawer while it is drawn over the panes. Not the pinned drawer.
+    pub fn is_drawer_peek_item(&self, item: &UIItemType) -> bool {
+        match item {
+            UIItemType::LoupeDrawer(DrawerItem::EdgeStrip) => true,
+            UIItemType::LoupeDrawer(_) => self.drawer_drawn().1,
+            _ => false,
+        }
+    }
+
     /// Feeds a mouse event to the peek. Only a move with no button held
     /// counts toward the rest in the strip; a drag (a selection) that
     /// reaches the edge never shows the drawer.

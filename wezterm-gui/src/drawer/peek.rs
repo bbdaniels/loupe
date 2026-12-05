@@ -70,6 +70,17 @@ pub fn zone(x: isize, y: isize, strip: Option<Area>, drawer: Option<Area>, thumb
     }
 }
 
+/// Whether a button release goes to the pane under the pointer instead of
+/// to the peek's hit area there (the edge strip, or the drawer while it
+/// peeks). It does when the pane captured the press: a text selection
+/// dragged to the window's edge and let go there. Its release must reach
+/// the pane, or WezTerm never copies the selection and tmux, with its
+/// mouse mode, stays mid-drag. `on_peek_area` is false for every other hit
+/// area, the pinned drawer among them, which keep their own handling.
+pub fn release_goes_to_pane(pane_captured_press: bool, on_peek_area: bool) -> bool {
+    pane_captured_press && on_peek_area
+}
+
 /// What a pointer event is, for the peek.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pointer {
@@ -378,6 +389,18 @@ mod tests {
         let (mut peek, t) = shown();
         let step = peek.on_pointer(t, Zone::Drawer, Pointer::PlainMove, true);
         assert!(step.changed && !peek.is_shown());
+    }
+
+    #[test]
+    fn a_selection_let_go_in_the_strip_reaches_the_pane() {
+        // The pane captured the press (a selection drag): the release goes
+        // to it, in the strip or over the peeking drawer.
+        assert!(release_goes_to_pane(true, true));
+        // A release whose press the peek's area took stays with the peek.
+        assert!(!release_goes_to_pane(false, true));
+        // Elsewhere (the tab bar, the pinned drawer) nothing changes.
+        assert!(!release_goes_to_pane(true, false));
+        assert!(!release_goes_to_pane(false, false));
     }
 
     #[test]

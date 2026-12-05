@@ -264,6 +264,13 @@ impl super::TermWindow {
 
         let mut capture_mouse = false;
 
+        // Loupe: whether the pane took the press this event releases, read
+        // before the release clears the capture below.
+        let pane_captured_press = matches!(
+            self.current_mouse_capture,
+            Some(MouseCapture::TerminalPane(_))
+        );
+
         match event.kind {
             WMEK::Release(ref press) => {
                 self.current_mouse_capture = None;
@@ -341,7 +348,15 @@ impl super::TermWindow {
         let prior_ui_item = self.last_ui_item.clone();
 
         let ui_item = if matches!(self.current_mouse_capture, None | Some(MouseCapture::UI)) {
-            let ui_item = self.resolve_ui_item(&event);
+            let ui_item = self.resolve_ui_item(&event).filter(|item| {
+                // Loupe: a selection let go in the peek's strip or over the
+                // peeking drawer is released in the pane that took its press.
+                !(matches!(event.kind, WMEK::Release(_))
+                    && crate::drawer::peek::release_goes_to_pane(
+                        pane_captured_press,
+                        self.is_drawer_peek_item(&item.item_type),
+                    ))
+            });
 
             match (self.last_ui_item.take(), &ui_item) {
                 (Some(prior), Some(item)) => {
