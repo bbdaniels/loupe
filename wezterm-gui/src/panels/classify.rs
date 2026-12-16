@@ -1,7 +1,7 @@
 //! Finds Ben's turns, Claude's turns and the prompt box in a Claude Code
 //! screen, and plans how each row is drawn (spec, "How Loupe finds the turns").
 
-use super::{PanelKind, Rgb, RowView, BEN_BG};
+use super::{PanelKind, Rgb, RowView};
 use std::ops::Range;
 
 /// One panel: a run of rows of one kind and the columns its fill covers.
@@ -34,6 +34,9 @@ pub struct RowPlan {
     pub hidden: Vec<Range<usize>>,
     /// The row is not drawn at all (the rules of the prompt box).
     pub skip: bool,
+    /// A cell background the panel's fill replaces: the background Claude
+    /// Code painted behind this row of Ben's message.
+    pub clear_bg: Option<Rgb>,
 }
 
 /// The column in the terminal model of the cell drawn at viewport row `row`
@@ -80,15 +83,28 @@ fn cell_bg(row: &RowView, col: usize) -> Option<Rgb> {
     row.bg.get(col).copied().flatten()
 }
 
-fn is_ben_bg(bg: Option<Rgb>) -> bool {
-    bg.map_or(false, |c| BEN_BG.contains(&c))
+/// The background painted across a row: its first cell's background, when
+/// at least half the row's cells carry it. `None` for a row on the default
+/// background. Claude Code paints one behind every row of Ben's message;
+/// which color it paints is not read (it changed from #373737 to #323232 in
+/// December 2026, and differs through tmux and in a light theme).
+fn painted_bg(row: &RowView, ncols: usize) -> Option<Rgb> {
+    let c = cell_bg(row, 0)?;
+    let painted = (0..ncols).filter(|&k| cell_bg(row, k) == Some(c)).count();
+    (painted * 2 >= ncols).then(|| c)
 }
 
-/// A row Claude Code painted as part of Ben's message: its first cell and at
-/// least half the pane's cells carry one of `BEN_BG`.
-fn is_ben_row(row: &RowView, ncols: usize) -> bool {
-    let painted = (0..ncols).filter(|&c| is_ben_bg(cell_bg(row, c))).count();
-    is_ben_bg(cell_bg(row, 0)) && painted * 2 >= ncols
+/// A dark neutral grey: the only color read, and only for a message cut off
+/// at the top of the screen that matches no message Ben sent (its marker row
+/// is gone, so nothing else tells it from a painted diff row).
+fn is_dark_grey((r, g, b): Rgb) -> bool {
+    r == g && g == b && r < 0x60
+}
+
+/// Text with all whitespace taken out, so a message compares equal however
+/// Claude Code wrapped it, mid-word included.
+pub fn squash<'a>(chars: impl IntoIterator<Item = &'a char>) -> String {
+    chars.into_iter().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// The markers Claude Code puts before a message: `❯` for a prompt, `!` for
@@ -192,43 +208,11 @@ fn has_header(rows: &[RowView]) -> bool {
         .any(|r| r.text.windows(2).any(|w| w == ['▐', '▛']))
 }
 
-/// Classifies rows whose width is that of the widest row. Rows recorded or
-/// padded to the pane's width give its true width; a caller that holds the
-/// pane's width uses `classify_width`.
-pub fn classify(rows: &[RowView]) -> Option<PanelLayout> {
-    let ncols = rows.iter().map(|r| r.text.len()).max().unwrap_or(0);
-    classify_width(rows, ncols)
-}
-
-/// Classifies the visible rows of a pane `ncols` cells wide. A row shorter
-/// than the pane counts its missing cells as blank with no background.
-/// Returns `None` unless the screen holds a Ben turn, a prompt box or the
-/// logo header (spec rule 5).
-pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
+/// The prompt box: the last pair of rule rows with no rule row between them
+/// whose first row between starts with `❯` (after leading spaces), and the
+/// rows between; with whether its last row is a rule.
+fn find_prompt_box(rows: &[RowView], ncols: usize, blank: &[bool]) -> Option<(Range<usize>, bool)> {
     let n = rows.len();
-    let blank: Vec<bool> = rows.iter().map(RowView::is_blank).collect();
-
-    // Ben turns: runs of Ben rows whose first row starts with a marker, or
-    // that start at row 0 (his message cut off at the top of the screen). A
-    // run also splits at every row starting with a marker, so two messages
-    // with no blank row between them are two turns.
-    let mut ben_turns: Vec<Range<usize>> = Vec::new();
-    let mut i = 0;
-    while i < n {
-        if is_ben_row(&rows[i], ncols) {
-            let start = i;
-            i += 1;
-            while i < n && is_ben_row(&rows[i], ncols) && !starts_with_marker(&rows[i]) {
-                i += 1;
-            }
-            if start == 0 || starts_with_marker(&rows[start]) {
-                ben_turns.push(start..i);
-            }
-        } else {
-            i += 1;
-        }
-    }
-
     // The prompt box: the last pair of rule rows with no rule row between
     // them whose first row between starts with `❯` (after leading spaces),
     // and the rows between. A question dialog's last option ("Chat about
@@ -236,7 +220,7 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
     // option is chosen: its first row starts with the option's number. Ben,
     // 2026-12-03, of that look when the option was chosen: "i like that!".
     let rules: Vec<usize> = (0..n).filter(|&i| is_rule_row(&rows[i], ncols)).collect();
-    let prompt_box = rules
+    rules
         .windows(2)
         .rev()
         .find(|pair| {
@@ -283,7 +267,161 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
             }
             let end = if ruled { bottom + 1 } else { footer + 1 };
             Some((options_start - 1..end, ruled))
-        });
+        })
+}
+
+/// The text in the prompt box's input as Ben would send it, whitespace taken
+/// out (`squash`): read when he presses Enter, the moment he sends. `None`
+/// with no prompt box, an empty one, or a dialog in its place.
+pub fn prompt_input(rows: &[RowView], ncols: usize) -> Option<String> {
+    let blank: Vec<bool> = rows.iter().map(RowView::is_blank).collect();
+    let (pb, _) = find_prompt_box(rows, ncols, &blank)?;
+    let mut inside = pb.filter(|&r| !is_rule_row(&rows[r], ncols));
+    let first = &rows[inside.next()?];
+    let start = first.text.iter().position(|c| *c != ' ')?;
+    if !is_marker(first.text[start]) {
+        return None;
+    }
+    let mut text = squash(&first.text[start + 1..]);
+    for r in inside {
+        text.push_str(&squash(&rows[r].text));
+    }
+    (!text.is_empty()).then(|| text)
+}
+
+/// How far a message whose marker row is `i` runs, read from the messages Ben
+/// sent: the row after its last row, when the marker row begins one of them.
+/// Rows after it count while their text goes on with the message (blank rows
+/// inside it included), and the row where the message ends or runs past what
+/// was read at Enter (characters not yet echoed over ssh) is its last.
+fn sent_extent(rows: &[RowView], i: usize, end: usize, sent: &[String]) -> Option<usize> {
+    let first = squash(rows[i].text.get(2..).unwrap_or(&[]));
+    if first.is_empty() {
+        return None;
+    }
+    sent.iter()
+        .filter(|m| !m.is_empty() && (m.starts_with(&first) || first.starts_with(m.as_str())))
+        .map(|m| {
+            let mut acc = first.clone();
+            let mut last = i;
+            let mut j = i + 1;
+            while j < end && acc.len() < m.len() && !starts_with_marker(&rows[j]) {
+                let t = squash(&rows[j].text);
+                if !t.is_empty() {
+                    let cand = format!("{}{}", acc, t);
+                    if m.starts_with(&cand) {
+                        acc = cand;
+                        last = j;
+                    } else if cand.starts_with(m.as_str()) {
+                        last = j;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            last + 1
+        })
+        .max()
+}
+
+/// How far a message that begins at row `i` runs by its painted background:
+/// while the rows below are painted across and start no new message.
+fn painted_extent(rows: &[RowView], i: usize, end: usize, ncols: usize) -> usize {
+    let mut j = i + 1;
+    while j < end && !starts_with_marker(&rows[j]) && painted_bg(&rows[j], ncols).is_some() {
+        j += 1;
+    }
+    j
+}
+
+/// Ben's turns among rows `0..end` (the rows above the prompt box). A turn
+/// begins at a row starting with `❯ ` or `! ` that either begins a message Ben
+/// sent (`sent`, read from the prompt box each time he pressed Enter) or is
+/// painted across, as Claude Code paints his messages. It runs as far as the
+/// longer of the two reads. A message cut off at the top of the screen is the
+/// rows from row 0 whose text ends a sent message, or, matching none, a run of
+/// rows painted dark grey.
+fn find_ben_turns(
+    rows: &[RowView],
+    ncols: usize,
+    blank: &[bool],
+    end: usize,
+    sent: &[String],
+) -> Vec<Range<usize>> {
+    let mut turns: Vec<Range<usize>> = Vec::new();
+    let mut i = 0;
+    if end > 0 && !starts_with_marker(&rows[0]) {
+        let by_text = if blank[0] {
+            None
+        } else {
+            let mut acc = String::new();
+            let mut found = None;
+            let mut j = 0;
+            while j < end && !starts_with_marker(&rows[j]) {
+                acc.push_str(&squash(&rows[j].text));
+                if !sent.iter().any(|m| m.contains(&acc)) {
+                    break;
+                }
+                if !blank[j] && acc.len() >= 12 && sent.iter().any(|m| m.ends_with(&acc)) {
+                    found = Some(j + 1);
+                }
+                j += 1;
+            }
+            found
+        };
+        let by_bg = painted_bg(&rows[0], ncols)
+            .filter(|c| is_dark_grey(*c))
+            .map(|_| painted_extent(rows, 0, end, ncols));
+        if let Some(e) = by_text.max(by_bg) {
+            turns.push(0..e);
+            i = e;
+        }
+    }
+    while i < end {
+        if !starts_with_marker(&rows[i]) {
+            i += 1;
+            continue;
+        }
+        let by_text = sent_extent(rows, i, end, sent);
+        let by_bg = painted_bg(&rows[i], ncols).map(|_| painted_extent(rows, i, end, ncols));
+        match by_text.max(by_bg) {
+            Some(e) => {
+                turns.push(i..e);
+                i = e;
+            }
+            None => i += 1,
+        }
+    }
+    turns
+}
+
+/// Classifies rows whose width is that of the widest row. Rows recorded or
+/// padded to the pane's width give its true width; a caller that holds the
+/// pane's width uses `classify_width`.
+pub fn classify(rows: &[RowView]) -> Option<PanelLayout> {
+    let ncols = rows.iter().map(|r| r.text.len()).max().unwrap_or(0);
+    classify_width(rows, ncols)
+}
+
+/// Classifies the visible rows of a pane `ncols` cells wide. A row shorter
+/// than the pane counts its missing cells as blank with no background.
+/// Returns `None` unless the screen holds a Ben turn, a prompt box or the
+/// logo header (spec rule 5).
+pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
+    classify_sent(rows, ncols, &[])
+}
+
+/// `classify_width` knowing the messages Ben sent in this pane (each
+/// `squash`ed), which find his turns by their text.
+pub fn classify_sent(rows: &[RowView], ncols: usize, sent: &[String]) -> Option<PanelLayout> {
+    let n = rows.len();
+    let blank: Vec<bool> = rows.iter().map(RowView::is_blank).collect();
+
+    let prompt_box = find_prompt_box(rows, ncols, &blank);
+    let ben_end = prompt_box.as_ref().map_or(n, |(pb, _)| pb.start);
+    let ben_turns = find_ben_turns(rows, ncols, &blank, ben_end, sent);
 
     let header = has_header(rows);
     if ben_turns.is_empty() && prompt_box.is_none() && !header {
@@ -374,6 +512,7 @@ pub fn classify_width(rows: &[RowView], ncols: usize) -> Option<PanelLayout> {
                     vec![]
                 },
                 skip: false,
+                clear_bg: cell_bg(&rows[r], 0),
             };
         }
         zones.push(Zone {
@@ -439,6 +578,9 @@ mod tests {
     use crate::panels::fixtures::screen;
     use PanelKind::{Ben, Claude, PromptBox};
 
+    /// The grey Claude Code painted behind Ben's message until December 2026.
+    const BEN_GREY: Rgb = (0x37, 0x37, 0x37);
+
     fn kinds(l: &PanelLayout) -> Vec<PanelKind> {
         l.zones.iter().map(|z| z.kind).collect()
     }
@@ -456,7 +598,7 @@ mod tests {
 
     /// A row of Ben's message, painted across the full width.
     fn ben_row(text: &str, ncols: usize) -> RowView {
-        row_of(text, ncols, Some(BEN_BG[0]))
+        row_of(text, ncols, Some(BEN_GREY))
     }
 
     /// A row on the default background.
@@ -520,8 +662,12 @@ mod tests {
         // Through tmux Ben's rows carry palette color 237; his turn must land
         // on the same rows and columns, with the same shift, as when direct.
         assert_eq!(a.zones[0], b.zones[0]);
+        // Only the painted grey differs, which each row's plan clears.
         let r = a.zones[0].rows.start;
-        assert_eq!(a.row(r), b.row(r));
+        let plain = |p: RowPlan| RowPlan { clear_bg: None, ..p };
+        assert_eq!(plain(a.row(r)), plain(b.row(r)));
+        assert_eq!(a.row(r).clear_bg, Some((0x37, 0x37, 0x37)));
+        assert_eq!(b.row(r).clear_bg, Some((0x3a, 0x3a, 0x3a)));
     }
 
     #[test]
@@ -931,7 +1077,109 @@ mod tests {
         assert_eq!(l.ncols, 40);
         assert_eq!(l.zones[1].rows, 2..4);
         // A Ben row painted on fewer than half the pane's cells is not his.
-        let short = vec![row_of("❯ hi", 15, Some(BEN_BG[0]))];
+        let short = vec![row_of("❯ hi", 15, Some(BEN_GREY))];
         assert!(classify_width(&short, 40).is_none());
+    }
+
+    /// Claude Code 2.1.349 (2026-12-16) paints Ben's message in palette color
+    /// 236 through tmux, a grey no list knew: the turn is still found, by its
+    /// marker and painted row, and by its text once he has sent it.
+    #[test]
+    fn a_turn_in_a_new_grey_is_found() {
+        let rows = screen("tmux-dec16");
+        let ben = |l: &PanelLayout| l.zones.iter().filter(|z| z.kind == Ben).count();
+        assert_eq!(ben(&classify(&rows).unwrap()), 1);
+        let sent = vec![squash(&"reply with only the word ok".chars().collect::<Vec<_>>())];
+        assert_eq!(ben(&classify_sent(&rows, 120, &sent).unwrap()), 1);
+    }
+
+    /// What Enter sends is read from the prompt box, wrapped lines joined.
+    #[test]
+    fn the_prompt_box_input_is_read() {
+        let rows = screen("multiline-paste-dec16");
+        assert_eq!(
+            prompt_input(&rows, 120).as_deref(),
+            Some("firstpastedlinesecondpastedlinethirdpastedline")
+        );
+        let ncols = 30;
+        let empty = vec![rule_row(ncols), plain_row("❯ ", ncols), rule_row(ncols)];
+        assert_eq!(prompt_input(&empty, ncols), None);
+    }
+
+    /// With no painted background at all, a message Ben sent is found by its
+    /// text: wrapped mid-word, with a blank row inside, up to where it ends.
+    #[test]
+    fn a_sent_message_is_found_by_its_text() {
+        let ncols = 30;
+        let rows = vec![
+            plain_row("❯ please look at the scr", ncols),
+            plain_row("  eenshot", ncols),
+            plain_row("", ncols),
+            plain_row("  and fix it", ncols),
+            plain_row("", ncols),
+            plain_row("● Done.", ncols),
+            plain_row("", ncols),
+            rule_row(ncols),
+            plain_row("❯ ", ncols),
+            rule_row(ncols),
+        ];
+        assert!(classify(&rows).unwrap().zones.iter().all(|z| z.kind != Ben));
+        let sent = vec!["pleaselookatthescreenshotandfixit".to_string()];
+        let l = classify_sent(&rows, ncols, &sent).unwrap();
+        assert_eq!(kinds(&l), vec![Ben, Claude, PromptBox]);
+        assert_eq!(l.zones[0].rows, 0..4);
+        assert_eq!(l.zones[1].rows, 5..6);
+    }
+
+    /// Characters typed just before Enter that had not yet come back over ssh
+    /// are missing from what was read; the row they end is still the turn's.
+    #[test]
+    fn a_message_read_short_still_ends_on_its_row() {
+        let ncols = 20;
+        let rows = vec![
+            plain_row("❯ one two three", ncols),
+            plain_row("  four five", ncols),
+            plain_row("", ncols),
+            plain_row("● ok", ncols),
+        ];
+        let sent = vec!["onetwothreefourfi".to_string()];
+        let l = classify_sent(&rows, ncols, &sent).unwrap();
+        assert_eq!(l.zones[0].kind, Ben);
+        assert_eq!(l.zones[0].rows, 0..2);
+    }
+
+    /// A sent message cut off at the top of the screen is found by its end.
+    #[test]
+    fn a_sent_message_cut_off_at_the_top_is_found() {
+        let ncols = 30;
+        let rows = vec![
+            plain_row("  the second half of it", ncols),
+            plain_row("", ncols),
+            plain_row("● ok", ncols),
+        ];
+        let sent = vec!["thefirsthalfofthemessageandthesecondhalfofit".to_string()];
+        let l = classify_sent(&rows, ncols, &sent).unwrap();
+        assert_eq!(kinds(&l), vec![Ben, Claude]);
+        assert!(l.zones[0].open_top);
+        // Matching no sent message and not painted grey, it is Claude's text.
+        let l = classify_sent(&rows, ncols, &[]);
+        assert!(l.map_or(true, |l| l.zones.iter().all(|z| z.kind != Ben)));
+    }
+
+    /// A marker row on the default background that matches nothing sent is
+    /// not a turn (Claude's text, or a quoted prompt).
+    #[test]
+    fn an_unsent_unpainted_marker_row_is_not_a_turn() {
+        let ncols = 20;
+        let rows = vec![
+            plain_row("❯ something", ncols),
+            plain_row("", ncols),
+            rule_row(ncols),
+            plain_row("❯ ", ncols),
+            rule_row(ncols),
+        ];
+        let sent = vec!["otherthing".to_string()];
+        let l = classify_sent(&rows, ncols, &sent).unwrap();
+        assert!(l.zones.iter().all(|z| z.kind != Ben));
     }
 }

@@ -18,6 +18,7 @@ pub mod colors;
 #[cfg(test)]
 mod fixtures;
 pub mod geometry;
+pub mod sent;
 
 /// An opaque color as red, green and blue bytes.
 pub type Rgb = (u8, u8, u8);
@@ -40,17 +41,6 @@ pub const PASTEL_SATURATION: f32 = 0.55;
 pub const BEN_FILL: Rgb = (0xff, 0xe1, 0x35);
 /// The hard plate behind every panel and tab (#ff3d8b).
 pub const PLATE: Rgb = (0xff, 0x3d, 0x8b);
-/// The backgrounds Claude Code paints behind Ben's message. In true color:
-/// normal (#373737) and under the pointer (#464646). Inside tmux Claude Code
-/// drops to 256 colors and paints palette color 237 (#3a3a3a), with its
-/// neighbor 238 (#444444) as the hover shade.
-pub const BEN_BG: [Rgb; 4] = [
-    (0x37, 0x37, 0x37),
-    (0x46, 0x46, 0x46),
-    (0x3a, 0x3a, 0x3a),
-    (0x44, 0x44, 0x44),
-];
-
 /// Outline width in points.
 pub const OUTLINE_PT: f32 = 2.5;
 /// The plate sits this far right of the outline, in points.
@@ -90,6 +80,9 @@ pub struct PanelLine {
     pub kind: PanelKind,
     pub fill: Rgb,
     pub hidden: Vec<Range<usize>>,
+    /// The background Claude Code painted behind the row, which the fill
+    /// replaces (Ben's message background).
+    pub clear_bg: Option<Rgb>,
 }
 
 impl PanelLine {
@@ -102,7 +95,7 @@ impl PanelLine {
     pub fn ink(&self, fg: LinearRgba, bg: Option<Rgb>) -> (LinearRgba, LinearRgba, bool) {
         let (.., alpha) = fg.tuple();
         let ink = to_linear(colors::ink_fg(to_rgb(fg), self.fill)).mul_alpha(alpha);
-        match colors::ink_bg(bg) {
+        match colors::ink_bg(bg.filter(|c| Some(*c) != self.clear_bg)) {
             Some(tint) => (ink, to_linear(tint), false),
             None => (ink, to_linear(self.fill), true),
         }
@@ -130,6 +123,7 @@ pub fn panel_line_for(plan: &RowPlan, background: SrgbaTuple) -> Option<PanelLin
         kind,
         fill: fill_for(kind, background),
         hidden: plan.hidden.clone(),
+        clear_bg: plan.clear_bg,
     })
 }
 
@@ -321,6 +315,7 @@ mod tests {
             shift: 7,
             hidden: vec![0..2],
             skip: false,
+            clear_bg: None,
         };
         let ben = panel_line_for(&plan(PanelKind::Ben), WHITE).unwrap();
         assert_eq!(ben.kind, PanelKind::Ben);
@@ -351,8 +346,20 @@ mod tests {
         assert_eq!(to_rgb(fg), INK);
         assert_eq!(to_rgb(bg), CLAUDE_FILL);
         assert!(bg_is_default);
-        // Ben's message background gives way to the fill.
-        assert!(claude.ink(white, Some(BEN_BG[0])).2);
+        // The background painted behind Ben's row, whatever its color, gives
+        // way to the fill; the same grey on another row is kept.
+        let painted = (0x32, 0x32, 0x32);
+        let ben = panel_line_for(
+            &RowPlan {
+                panel: Some(PanelKind::Ben),
+                clear_bg: Some(painted),
+                ..RowPlan::default()
+            },
+            WHITE,
+        )
+        .unwrap();
+        assert!(ben.ink(white, Some(painted)).2);
+        assert!(!claude.ink(white, Some(painted)).2);
         // A diff background is kept as a pale tint, drawn.
         let (_, tint, drawn_default) = claude.ink(white, Some((0x22, 0x5c, 0x2b)));
         assert!(!drawn_default);

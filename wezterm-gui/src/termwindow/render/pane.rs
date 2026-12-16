@@ -1,4 +1,4 @@
-use crate::panels::classify::classify_width;
+use crate::panels::classify::classify_sent;
 use crate::panels::geometry::Grid;
 use crate::panels::{panel_line_for, panels_enabled, RowView};
 use crate::quad::{HeapQuadAllocator, QuadTrait, TripleLayerQuadAllocator};
@@ -417,7 +417,8 @@ impl crate::TermWindow {
                         .iter()
                         .map(|line| RowView::from_line(line, self.palette))
                         .collect();
-                    let layout = match classify_width(&rows, self.dims.cols) {
+                    let sent = crate::panels::sent::for_pane(self.pane_id);
+                    let layout = match classify_sent(&rows, self.dims.cols, &sent) {
                         Some(layout) => layout,
                         None => return Ok(()),
                     };

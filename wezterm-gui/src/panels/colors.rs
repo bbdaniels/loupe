@@ -2,7 +2,7 @@
 //! a light fill, so every glyph color is remapped to dark ink, muted ink or a
 //! darkened accent, and cell backgrounds to a pale tint or nothing.
 
-use super::{Rgb, BEN_BG, INK, INK_MUTED, PASTEL_LIGHTNESS, PASTEL_SATURATION};
+use super::{Rgb, INK, INK_MUTED, PASTEL_LIGHTNESS, PASTEL_SATURATION};
 
 /// Saturation below this counts as a grey.
 const GREY_SATURATION: f32 = 0.15;
@@ -122,13 +122,9 @@ pub fn pastel(bg: Rgb) -> Rgb {
 }
 
 /// A cell background remapped for a panel; `None` means draw no cell
-/// background (the default background and Ben's message background, which the
-/// panel fill replaces).
+/// background (the default background, which the panel fill replaces).
 pub fn ink_bg(bg: Option<Rgb>) -> Option<Rgb> {
     let bg = bg?;
-    if BEN_BG.contains(&bg) {
-        return None;
-    }
     let (h, s, _) = to_hsl(bg);
     Some(from_hsl(h, s, BG_LIGHTNESS))
 }
@@ -170,8 +166,6 @@ mod tests {
     #[test]
     fn cell_backgrounds() {
         assert_eq!(ink_bg(None), None);
-        assert_eq!(ink_bg(Some((55, 55, 55))), None);
-        assert_eq!(ink_bg(Some((70, 70, 70))), None);
         let g = ink_bg(Some((2, 40, 0))).unwrap();
         assert!(contrast(INK, g) >= 7.0);
         assert!((hue(g) - hue((2, 40, 0))).abs() < 3.0);
