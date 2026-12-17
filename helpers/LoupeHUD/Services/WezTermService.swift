@@ -413,7 +413,7 @@ enum WezTerm {
                              isRemoteControl: Bool, daemonFlags: [String]?) -> Bool {
         guard isAlive, !isRemoteControl else { return false }
         switch gateHost {
-        case .mac: return gateTmux != nil && gateTmux != AskBox.tmuxSession
+        case .mac: return gateTmux != nil && !AskBox.isBoxSession(gateHost: gateHost, gateTmux: gateTmux)
         case .iMac: return false
         case nil: return daemonFlags?.contains("--remote-control") ?? false
         }

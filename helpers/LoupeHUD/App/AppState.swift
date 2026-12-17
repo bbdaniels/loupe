@@ -17,6 +17,9 @@ class AppState: ObservableObject {
     let vaultProjectService = VaultProjectService()
     let remoteControlServer = RemoteControlServerService()
     let screenCoverService: ScreenCoverService
+    /// The session box's session: what was asked and answered, and the
+    /// sending (the box and the Ask tab share it).
+    let askSession = AskSession()
 
     init() {
         self.screenCoverService = ScreenCoverService(agents: agentsService)

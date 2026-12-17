@@ -147,4 +147,73 @@ final class AskBoxTests: XCTestCase {
         XCTAssertEqual(AskBox.tab(inList: list, windowTitle: nil)?.address, "https://example.org/loupe")
         XCTAssertNil(AskBox.tab(inList: Data("x".utf8), windowTitle: nil))
     }
+
+    // MARK: The Ask tab
+
+    func testTypedWordsSayTheyWereTypedAndNameNothingInFront() {
+        let context = AskBox.Context(app: "Helium", title: "A page", address: "https://example.org/")
+        XCTAssertEqual(AskBox.message("hello", context: context, typed: true),
+                       "hello\n\n[Typed in the Ask tab of LoupeHUD.]")
+        XCTAssertEqual(context.inFront, "Helium, \"A page\", https://example.org/")
+        XCTAssertNil(AskBox.Context().inFront)
+    }
+
+    func testOnlyTheMacGateSessionNamedAskIsTheBoxSession() {
+        XCTAssertTrue(AskBox.isBoxSession(gateHost: .mac, gateTmux: "rc-ask"))
+        XCTAssertFalse(AskBox.isBoxSession(gateHost: .iMac, gateTmux: "rc-ask"))
+        XCTAssertFalse(AskBox.isBoxSession(gateHost: .mac, gateTmux: "rc-asking"))
+        XCTAssertFalse(AskBox.isBoxSession(gateHost: nil, gateTmux: nil))
+    }
+
+    func testTheLogRecordsAnExchangeAndKeepsItsReply() {
+        var log = AskLog()
+        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        let id = log.add("what is this", at: at)
+        log.note(id, inFront: "Preview")
+        XCTAssertEqual(log.entries.last?.state, .sending)
+        XCTAssertTrue(log.entries[0].isOpen)
+        log.settle(id, .working)
+        log.settle(id, .approval("Bash: list a folder"))
+        XCTAssertEqual(log.entries[0].state, .approval)
+        XCTAssertEqual(log.entries[0].text, "Bash: list a folder")
+        log.settle(id, .working)
+        XCTAssertEqual(log.entries[0].text, "")
+        log.settle(id, .reply("A picture."))
+        // A later word from the gate does not replace a reply.
+        log.settle(id, .failed("no reply after 15 minutes"))
+        XCTAssertEqual(log.entries, [AskLog.Entry(id: id, askedAt: at, question: "what is this",
+                                                  inFront: "Preview", state: .reply, text: "A picture.")])
+    }
+
+    func testTheLogNumbersEntriesOnwardAndDropsTheOldestPastItsLimit() {
+        var log = AskLog()
+        for n in 1...(AskLog.keep + 3) {
+            XCTAssertEqual(log.add("q\(n)", at: Date()), n)
+        }
+        XCTAssertEqual(log.entries.count, AskLog.keep)
+        XCTAssertEqual(log.entries.first?.id, 4)
+        XCTAssertEqual(log.add("next", at: Date()), AskLog.keep + 4)
+    }
+
+    func testAnEntryLeftOpenByAnEarlierRunSaysItsReplyWasNotSeen() {
+        var log = AskLog()
+        let done = log.add("first", at: Date())
+        log.settle(done, .reply("yes"))
+        let open = log.add("second", at: Date())
+        log.settle(open, .working)
+        log.closeOpen()
+        XCTAssertEqual(log.entries[0].state, .reply)
+        XCTAssertEqual(log.entries[1].state, .failed)
+        XCTAssertTrue(log.entries[1].text.hasPrefix("LoupeHUD restarted"))
+    }
+
+    func testTheLogReadsBackWhatItWrote() throws {
+        var log = AskLog()
+        let id = log.add("keep this", at: Date(timeIntervalSince1970: 1_800_000_000))
+        log.note(id, inFront: "Helium, \"A page\", https://example.org/")
+        log.settle(id, .reply("Kept."))
+        let data = try XCTUnwrap(log.encoded())
+        XCTAssertEqual(AskLog.decode(data), log)
+        XCTAssertNil(AskLog.decode(Data("not a log".utf8)))
+    }
 }

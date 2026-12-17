@@ -104,6 +104,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         askBoxWatch = AskBoxWatch(
             loupePid: loupe,
+            session: appState.askSession,
             anchor: { [weak self] in self?.statusItem?.button },
             openSession: { [weak self] url in self?.appState.agentsService.open(sessionLink: url) })
     }

@@ -6,12 +6,14 @@ import os
 private let logger = Logger(subsystem: "com.bbdaniels.loupe.hud", category: "AskBox")
 
 /// Observes Loupe's session box notifications (AskBox), shows the box under
-/// the menu bar gem, sends the words to the dedicated session through the
-/// gate and shows its reply. The box never takes the keyboard or raises an
+/// the menu bar gem, hands the words to `AskSession`, which sends them to
+/// the dedicated session through the gate, and shows its reply. The box never takes the keyboard or raises an
 /// app: it is a panel that does not activate.
 @MainActor
 final class AskBoxWatch: NSObject {
     private var box: AskBox
+    /// Sends the words and keeps the record the Ask tab shows.
+    private let session: AskSession
     private let anchor: () -> NSView?
     private let openSession: (URL) -> Void
     /// What was in front when the current hold began, being read.
@@ -22,8 +24,10 @@ final class AskBoxWatch: NSObject {
     private static let width: CGFloat = 380
     private static let maxHeight: CGFloat = 440
 
-    init(loupePid: Int32?, anchor: @escaping () -> NSView?, openSession: @escaping (URL) -> Void) {
+    init(loupePid: Int32?, session: AskSession, anchor: @escaping () -> NSView?,
+         openSession: @escaping (URL) -> Void) {
         box = AskBox(loupePid: loupePid)
+        self.session = session
         self.anchor = anchor
         self.openSession = openSession
         super.init()
@@ -46,12 +50,8 @@ final class AskBoxWatch: NSObject {
             }
         case .send(let words, let hold):
             logger.info("session box: sending \(words.count, privacy: .public) characters (hold \(hold, privacy: .public))")
-            let context = self.context
-            Task.detached(priority: .userInitiated) { [weak self] in
-                let message = AskBox.message(words, context: await context?.value ?? AskBox.Context())
-                await Self.deliver(message) { outcome in
-                    await self?.settle(hold: hold, outcome)
-                }
+            session.send(words, context: context) { [weak self] outcome in
+                self?.settle(hold: hold, outcome)
             }
         case .none:
             break
@@ -64,71 +64,6 @@ final class AskBoxWatch: NSObject {
             logger.error("session box: \(reason, privacy: .public)")
         }
         show()
-    }
-
-    // MARK: The gate
-
-    /// Send `message` to the session, starting it when the gate has none,
-    /// and report each change until the reply; off the main thread.
-    private nonisolated static func deliver(_ message: String,
-                                            report: @escaping (AskBox.Outcome) async -> Void) async {
-        func ask() -> AskBox.Asked {
-            AskBox.asked(stdout: HostProcs.runGate(.mac, AskBox.askArguments(),
-                                                   stdin: Data(message.utf8), timeout: 60)?.stdout)
-        }
-        var asked = ask()
-        if asked == .noSession {
-            logger.info("session box: no session, launching rc-\(AskBox.session, privacy: .public)")
-            let launched = HostProcs.runGate(.mac, AskBox.launchArguments(),
-                                             stdin: Data(AskBox.brief.utf8), timeout: 180)
-            guard let launched else {
-                await report(.failed("the gate (~/bin/pi-gate) did not run"))
-                return
-            }
-            if case .failed(let reason) = IMacLauncher.outcome(status: launched.status, stdout: launched.stdout) {
-                await report(.failed("the session did not start: \(reason)"))
-                return
-            }
-            asked = ask()
-        }
-        // The gate itself waits 40 seconds for a turn to end; a channel
-        // that is still starting answers at once, so pause before asking again.
-        var tries = 0
-        while case .busy = asked, tries < 5 {
-            tries += 1
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            asked = ask()
-        }
-        let askId: Int
-        switch asked {
-        case .asked(let id): askId = id
-        case .busy(let reason), .failed(let reason):
-            await report(.failed(reason))
-            return
-        case .noSession:
-            await report(.failed("the session did not start"))
-            return
-        }
-        await report(.working)
-        // After 15 minutes the box says so and stops asking the gate; the
-        // session goes on working.
-        let deadline = Date().addingTimeInterval(15 * 60)
-        var last = AskBox.Outcome.working
-        while Date() < deadline {
-            let outcome = AskBox.result(stdout: HostProcs.runGate(
-                .mac, AskBox.resultArguments(askId: askId), timeout: 60)?.stdout)
-            if outcome != last {
-                last = outcome
-                await report(outcome)
-            }
-            switch outcome {
-            case .reply, .failed: return
-            case .working: break
-            // The gate answers at once while a permission waits.
-            case .approval: try? await Task.sleep(nanoseconds: 2_000_000_000)
-            }
-        }
-        await report(.failed("no reply after 15 minutes; the session is still working"))
     }
 
     // MARK: What is in front

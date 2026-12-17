@@ -103,12 +103,14 @@ enum FixedTab: String, CaseIterable {
     case history
     case vault
     case today
+    case ask
 
     var icon: String {
         switch self {
         case .history: return "clock.arrow.circlepath"
         case .vault: return "briefcase"               // overridden by the LoupeLogo asset; see assetIcon.
         case .today: return "calendar"
+        case .ask: return "bubble.left"
         }
     }
 
@@ -129,6 +131,7 @@ enum FixedTab: String, CaseIterable {
         case .history: return "Sessions"
         case .vault: return "Projects"
         case .today: return "Today"
+        case .ask: return "Ask"
         }
     }
 
@@ -142,6 +145,7 @@ enum FixedTab: String, CaseIterable {
         case .history: return "Browse and resume past Claude Code sessions"
         case .vault: return "Per-project status, tasks, and notes from the Karpathy archive"
         case .today: return "Schedule, AI briefing, and today's daily note"
+        case .ask: return "What you asked the session box's session and what it answered"
         }
     }
 
@@ -270,6 +274,11 @@ struct HUDContentView: View {
             case .today:
                 TodayView()
                     .environmentObject(vaultManager)
+            case .ask:
+                AskTabView(openSession: {
+                    if let url = URL(string: AskBox.link) { appState.agentsService.open(sessionLink: url) }
+                })
+                .environmentObject(appState.askSession)
             }
         }
         .frame(minWidth: 380, minHeight: 420)

@@ -323,7 +323,7 @@ final class VaultProjectService: ObservableObject {
     /// needed on click, and the Projects list calls this on every body pass.
     func liveSessionsByFolder(in agents: [AgentSession]) -> [String: [AgentSession]] {
         var map: [String: [AgentSession]] = [:]
-        for a in agents {
+        for a in agents where !AskBox.isBoxSession(gateHost: a.gateHost, gateTmux: a.gateTmux) {
             guard a.isAlive, !a.cwd.isEmpty,
                   let folder = folder(forSession: a.sessionId, cwd: a.cwd) else { continue }
             // Only the three badged states: a live session in an
@@ -344,7 +344,8 @@ final class VaultProjectService: ObservableObject {
     /// 2026-11-03) until work in a project folder or `/project` files them.
     func generalSessions(in agents: [AgentSession]) -> [AgentSession] {
         agents.filter { a in
-            guard a.isAlive, [.working, .needsInput, .idle].contains(a.liveState) else { return false }
+            guard a.isAlive, [.working, .needsInput, .idle].contains(a.liveState),
+                  !AskBox.isBoxSession(gateHost: a.gateHost, gateTmux: a.gateTmux) else { return false }
             return a.cwd.isEmpty || folder(forSession: a.sessionId, cwd: a.cwd) == nil
         }
     }

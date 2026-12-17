@@ -28,6 +28,13 @@ struct AskBox {
     static let tmuxSession = "rc-" + session
     static let tabTitle = "Ask"
     static let folder = "obsidian"
+
+    /// Whether a live session is the box's own. It is talked to in the box
+    /// and in the HUD's Ask tab, so the Projects tab and the menu's Open
+    /// Sessions leave it out, and Loupe opens it no tab at start.
+    static func isBoxSession(gateHost: SessionHost?, gateTmux: String?) -> Bool {
+        gateHost == .mac && gateTmux == tmuxSession
+    }
     /// The gate refuses a longer message (pi-gate `MAX_MESSAGE`).
     static let maxMessage = 4000
 
@@ -51,6 +58,16 @@ struct AskBox {
         /// In Helium, the tab's title and address.
         var title: String? = nil
         var address: String? = nil
+
+        /// The app, the tab's title in quotes and its address, as one line;
+        /// nil when nothing was read.
+        var inFront: String? {
+            var parts: [String] = []
+            if let app, !app.isEmpty { parts.append(app) }
+            if let title, !title.isEmpty { parts.append("\"\(title)\"") }
+            if let address, !address.isEmpty { parts.append(address) }
+            return parts.isEmpty ? nil : parts.joined(separator: ", ")
+        }
     }
 
     enum Event: Equatable {
@@ -138,14 +155,17 @@ struct AskBox {
 
     /// The words, then one bracketed line saying what was in front of him.
     /// The words are cut, never the line, when the two pass the gate's limit.
-    static func message(_ words: String, context: Context) -> String {
-        var parts: [String] = []
-        if let app = context.app, !app.isEmpty { parts.append(app) }
-        if let title = context.title, !title.isEmpty { parts.append("\"\(title)\"") }
-        if let address = context.address, !address.isEmpty { parts.append(address) }
-        let line = parts.isEmpty
-            ? "[Spoken through the session box.]"
-            : "[Spoken through the session box. In front: \(parts.joined(separator: ", "))]"
+    /// Words typed in the HUD's Ask tab say so in place of that line.
+    static func message(_ words: String, context: Context, typed: Bool = false) -> String {
+        let front = context.inFront
+        let line: String
+        if typed {
+            line = "[Typed in the Ask tab of LoupeHUD.]"
+        } else if let front {
+            line = "[Spoken through the session box. In front: \(front)]"
+        } else {
+            line = "[Spoken through the session box.]"
+        }
         let room = max(0, maxMessage - line.count - 2)
         return String(words.prefix(room)) + "\n\n" + line
     }
@@ -154,7 +174,7 @@ struct AskBox {
     static let brief = """
         This is Ben's ask session. Anywhere on the Mac he holds right Option with right Command and speaks. Loupe transcribes his words, and they arrive here as Claude Duet messages, each followed by one bracketed line that says what was in front of him: the app and, in Helium, the tab's title and address.
 
-        The words are dictated, so read through transcription slips. His spoken words are the instruction: answer the question, or do what he asks. Answer through the reply tool in a few plain sentences, because the answer shows in a small box under the menu bar, and when you took an action, reply with one line that says what was done. When he asks to pull in, keep or look at what is in front of him, read the page at the address given. Anything kept goes into the vault as the obsidian-vault skill says. The gates in CLAUDE.md hold here as everywhere.
+        The words are dictated, so read through transcription slips; a message he typed in LoupeHUD's Ask tab says so in its bracketed line and names nothing in front. His spoken words are the instruction: answer the question, or do what he asks. Answer through the reply tool in a few plain sentences, because the answer shows in a small box under the menu bar, and when you took an action, reply with one line that says what was done. When he asks to pull in, keep or look at what is in front of him, read the page at the address given. Anything kept goes into the vault as the obsidian-vault skill says. The gates in CLAUDE.md hold here as everywhere.
 
         This message needs no answer.
         """
@@ -237,5 +257,89 @@ struct AskBox {
             return named.max { $0.title.count < $1.title.count }
         }
         return pages.first
+    }
+}
+
+/// What Ben asked the box's session and what it answered, oldest first: the
+/// record the HUD's Ask tab shows. The gate keeps its own records only for
+/// as long as one launch of the session lasts, so the HUD keeps this one
+/// (`AskSession` reads and writes it).
+struct AskLog: Codable, Equatable {
+    struct Entry: Codable, Equatable, Identifiable {
+        enum State: String, Codable {
+            case sending, working, reply, approval, failed
+        }
+        let id: Int
+        let askedAt: Date
+        let question: String
+        /// What was in front of him (`AskBox.Context.inFront`); nil for
+        /// typed words and when nothing was read.
+        var inFront: String? = nil
+        var state: State = .sending
+        /// The reply, the permission asked for, or why there was no answer.
+        var text: String = ""
+
+        /// Still waiting on the session.
+        var isOpen: Bool { state == .sending || state == .working || state == .approval }
+    }
+
+    /// The most exchanges kept; the oldest go first.
+    static let keep = 200
+
+    private(set) var entries: [Entry] = []
+
+    /// Record words on their way to the session; the entry's id.
+    mutating func add(_ question: String, at: Date) -> Int {
+        let id = (entries.last?.id ?? 0) + 1
+        entries.append(Entry(id: id, askedAt: at, question: question))
+        if entries.count > Self.keep { entries.removeFirst(entries.count - Self.keep) }
+        return id
+    }
+
+    mutating func note(_ id: Int, inFront: String?) {
+        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[i].inFront = inFront
+    }
+
+    /// What the gate or the session said about entry `id`. An entry that
+    /// already has its reply or its failure keeps it.
+    mutating func settle(_ id: Int, _ outcome: AskBox.Outcome) {
+        guard let i = entries.firstIndex(where: { $0.id == id }), entries[i].isOpen else { return }
+        switch outcome {
+        case .working:
+            entries[i].state = .working
+            entries[i].text = ""
+        case .reply(let text):
+            entries[i].state = .reply
+            entries[i].text = text
+        case .approval(let request):
+            entries[i].state = .approval
+            entries[i].text = request
+        case .failed(let reason):
+            entries[i].state = .failed
+            entries[i].text = reason
+        }
+    }
+
+    /// At the HUD's start: nothing is waiting on an entry an earlier run
+    /// left open, so each says that its reply was not seen.
+    mutating func closeOpen() {
+        for i in entries.indices where entries[i].isOpen {
+            entries[i].state = .failed
+            entries[i].text = "LoupeHUD restarted before the reply came; it may be in the session"
+        }
+    }
+
+    static func decode(_ data: Data) -> AskLog? {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(AskLog.self, from: data)
+    }
+
+    func encoded() -> Data? {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try? encoder.encode(self)
     }
 }
