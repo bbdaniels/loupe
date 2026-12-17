@@ -22,6 +22,11 @@ struct AskBox {
     /// The dedicated session: `rc-ask` in this Mac's gate, started in the
     /// vault, where what he pulls in is filed.
     static let session = "ask"
+    /// The session's tmux session on the gate, and the title of its tab in
+    /// Loupe. The tab opens only from the box ("Open session"), never when
+    /// Loupe starts (`WezTerm.reopensOnMac`).
+    static let tmuxSession = "rc-" + session
+    static let tabTitle = "Ask"
     static let folder = "obsidian"
     /// The gate refuses a longer message (pi-gate `MAX_MESSAGE`).
     static let maxMessage = 4000

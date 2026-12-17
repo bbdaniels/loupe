@@ -98,6 +98,12 @@ enum WezTerm {
         return macTabTitle(project: URL(fileURLWithPath: cwd).lastPathComponent)
     }
 
+    /// The title of a MacBook gate session's tab: the session box's session
+    /// is "Ask", whatever folder it runs in; any other as `macTabTitle`.
+    static func macGateTabTitle(tmux: String, cwd: String, name: String) -> String {
+        tmux == AskBox.tmuxSession ? AskBox.tabTitle : macTabTitle(cwd: cwd, name: name)
+    }
+
     /// The tab each attached session is in, by its attach key
     /// (`AgentsService.attachKey`): an iMac session by its tab's title, its
     /// tmux session name; a Mac session by the terminal of its attach
@@ -400,13 +406,14 @@ enum WezTerm {
     /// `claude --bg` always carries `--remote-control`; the daemon keeps a
     /// job's flags as `respawnFlags`). A headless `claude --bg` (the Agents
     /// tab's dispatch, a background agent) has no `--remote-control` and
-    /// never had a tab to come back to. An iMac session's tab is the config's
+    /// never had a tab to come back to. The session box's own session
+    /// (`AskBox`) is answered in the box and opens only from there. An iMac session's tab is the config's
     /// (`gui-startup`); a session from the phone or claude.ai has none.
     static func reopensOnMac(isAlive: Bool, gateHost: SessionHost?, gateTmux: String?,
                              isRemoteControl: Bool, daemonFlags: [String]?) -> Bool {
         guard isAlive, !isRemoteControl else { return false }
         switch gateHost {
-        case .mac: return gateTmux != nil
+        case .mac: return gateTmux != nil && gateTmux != AskBox.tmuxSession
         case .iMac: return false
         case nil: return daemonFlags?.contains("--remote-control") ?? false
         }

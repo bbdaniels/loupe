@@ -183,6 +183,15 @@ final class WezTermServiceTests: XCTestCase {
                                             isRemoteControl: true, daemonFlags: nil))
     }
 
+    /// The session box's session is answered in the box: no tab when Loupe
+    /// starts, and a tab titled for the box when it is opened from there.
+    func testTheSessionBoxSessionHasNoTabOfItsOwnAndIsTitledAsk() {
+        XCTAssertFalse(WezTerm.reopensOnMac(isAlive: true, gateHost: .mac, gateTmux: "rc-ask",
+                                            isRemoteControl: false, daemonFlags: nil))
+        XCTAssertEqual(WezTerm.macGateTabTitle(tmux: "rc-ask", cwd: "/Users/b/Projects/obsidian", name: "ask"), "Ask")
+        XCTAssertEqual(WezTerm.macGateTabTitle(tmux: "rc-land", cwd: "/Users/b/Projects/loupe", name: "land"), "loupe (Mac)")
+    }
+
     /// Each session opens once a run: one without a tab that predates the
     /// run opens; one in a tab is recorded, so closing it does not reopen
     /// it; one started during the run is left to its own tab.
