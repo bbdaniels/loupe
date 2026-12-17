@@ -49,8 +49,8 @@ final class AskBoxTests: XCTestCase {
         _ = box.receive(info("send", "keep this page"))
         box.settle(hold: 1, .working)
         XCTAssertEqual(box.phase, .working("keep this page"))
-        box.settle(hold: 1, .approval("Bash: git push"))
-        XCTAssertEqual(box.phase, .approval(question: "keep this page", request: "Bash: git push"))
+        box.settle(hold: 1, .approval("Bash: git push", id: "abcde"))
+        XCTAssertEqual(box.phase, .approval(question: "keep this page", request: "Bash: git push", id: "abcde"))
         box.settle(hold: 1, .reply("Filed."))
         XCTAssertEqual(box.phase, .reply(question: "keep this page", text: "Filed."))
     }
@@ -121,7 +121,7 @@ final class AskBoxTests: XCTestCase {
             AskBox.result(stdout: json(["ok": true, "ask_id": 3, "state": "approval",
                                         "request": ["request_id": "abcde", "tool_name": "Bash",
                                                     "description": "git push"]])),
-            .approval("Bash: git push"))
+            .approval("Bash: git push", id: "abcde"))
         XCTAssertEqual(AskBox.result(stdout: json(["ok": false, "error": "no such ask"])), .failed("no such ask"))
     }
 
@@ -144,7 +144,7 @@ final class AskBoxTests: XCTestCase {
         let named = AskBox.tab(inList: list, windowTitle: "Loupe notes - Helium")
         XCTAssertEqual(named?.address, "https://example.org/notes")
         XCTAssertNil(AskBox.tab(inList: list, windowTitle: "Something else"))
-        XCTAssertEqual(AskBox.tab(inList: list, windowTitle: nil)?.address, "https://example.org/loupe")
+        XCTAssertNil(AskBox.tab(inList: list, windowTitle: nil))
         XCTAssertNil(AskBox.tab(inList: Data("x".utf8), windowTitle: nil))
     }
 
@@ -173,7 +173,7 @@ final class AskBoxTests: XCTestCase {
         XCTAssertEqual(log.entries.last?.state, .sending)
         XCTAssertTrue(log.entries[0].isOpen)
         log.settle(id, .working)
-        log.settle(id, .approval("Bash: list a folder"))
+        log.settle(id, .approval("Bash: list a folder", id: "abcde"))
         XCTAssertEqual(log.entries[0].state, .approval)
         XCTAssertEqual(log.entries[0].text, "Bash: list a folder")
         log.settle(id, .working)
@@ -215,5 +215,40 @@ final class AskBoxTests: XCTestCase {
         let data = try XCTUnwrap(log.encoded())
         XCTAssertEqual(AskLog.decode(data), log)
         XCTAssertNil(AskLog.decode(Data("not a log".utf8)))
+    }
+
+    func testAPermissionCarriesItsRequestIdAndWhatWouldRun() {
+        let out = json(["ok": true, "ask_id": 3, "state": "approval",
+                        "request": ["request_id": "abcde", "tool_name": "Bash",
+                                    "description": "push", "input_preview": " git push origin dance\n"]])
+        XCTAssertEqual(AskBox.result(stdout: out),
+                       .approval("Bash: push\ngit push origin dance", id: "abcde"))
+        XCTAssertEqual(AskBox.requestId("abcde"), "abcde")
+        for bad: Any? in ["abcle", "abcd", "abcdef", "ABCDE", "abc-e", 5, nil] {
+            XCTAssertNil(AskBox.requestId(bad))
+        }
+        XCTAssertEqual(AskBox.approveArguments(requestId: "abcde", allow: true), ["approve", "ask", "abcde", "allow"])
+        XCTAssertEqual(AskBox.approveArguments(requestId: "abcde", allow: false), ["approve", "ask", "abcde", "deny"])
+    }
+
+    func testAVerdictTheGateDidNotTakeSaysWhy() {
+        XCTAssertNil(AskBox.verdictRefused(stdout: json(["ok": true, "request_id": "abcde"])))
+        XCTAssertEqual(AskBox.verdictRefused(stdout: json(["ok": false, "error": "no such request"])), "no such request")
+        XCTAssertNotNil(AskBox.verdictRefused(stdout: nil))
+        XCTAssertNotNil(AskBox.verdictRefused(stdout: Data("x".utf8)))
+    }
+
+    func testTheLogHoldsAPermissionsIdUntilItIsDecided() {
+        var log = AskLog()
+        let id = log.add("push it", at: Date(timeIntervalSince1970: 0))
+        log.settle(id, .approval("Bash: git push", id: "abcde"))
+        XCTAssertEqual(log.entries[0].requestId, "abcde")
+        XCTAssertEqual(AskLog.decode(log.encoded()!)?.entries[0].requestId, "abcde")
+        log.decided("abcde")
+        XCTAssertEqual(log.entries[0].state, .working)
+        XCTAssertNil(log.entries[0].requestId)
+        XCTAssertTrue(log.entries[0].isOpen)
+        log.settle(id, .reply("pushed"))
+        XCTAssertEqual(log.entries[0].state, .reply)
     }
 }

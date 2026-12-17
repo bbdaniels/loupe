@@ -47,8 +47,10 @@ struct AskBox {
         /// The session has the words and is working.
         case working(String)
         case reply(question: String, text: String)
-        /// The session waits on a permission; it is answered in its tab.
-        case approval(question: String, request: String)
+        /// The session waits on a permission. `id` is the request's, which
+        /// Allow and Deny pass to the gate; without one it is answered in
+        /// the session's tab.
+        case approval(question: String, request: String, id: String?)
         case failed(question: String, reason: String)
     }
 
@@ -81,7 +83,8 @@ struct AskBox {
     enum Outcome: Equatable {
         case working
         case reply(String)
-        case approval(String)
+        /// What the session asks leave for, and the request's id.
+        case approval(String, id: String?)
         case failed(String)
     }
 
@@ -135,13 +138,13 @@ struct AskBox {
         let question: String
         switch phase {
         case .sending(let q), .working(let q): question = q
-        case .approval(let q, _): question = q
+        case .approval(let q, _, _): question = q
         default: return
         }
         switch outcome {
         case .working: phase = .working(question)
         case .reply(let text): phase = .reply(question: question, text: text)
-        case .approval(let request): phase = .approval(question: question, request: request)
+        case .approval(let request, let id): phase = .approval(question: question, request: request, id: id)
         case .failed(let reason): phase = .failed(question: question, reason: reason)
         }
     }
@@ -184,6 +187,27 @@ struct AskBox {
     static func askArguments() -> [String] { ["ask", session] }
     static func launchArguments() -> [String] { ["launch", session, "--dir", folder, "--prompt"] }
     static func resultArguments(askId: Int) -> [String] { ["result", session, String(askId), "45"] }
+    static func approveArguments(requestId: String, allow: Bool) -> [String] {
+        ["approve", session, requestId, allow ? "allow" : "deny"]
+    }
+
+    /// A permission request's id as the gate takes it (pi-gate `REQUEST_ID`:
+    /// five lowercase letters, never l); nil for anything else.
+    static func requestId(_ raw: Any?) -> String? {
+        guard let id = raw as? String, id.count == 5,
+              id.allSatisfy({ $0 >= "a" && $0 <= "z" && $0 != "l" }) else { return nil }
+        return id
+    }
+
+    /// Why the gate did not take a verdict; nil when it took it.
+    static func verdictRefused(stdout: Data?) -> String? {
+        guard let stdout else { return "the gate (~/bin/pi-gate) did not run" }
+        guard let obj = try? JSONSerialization.jsonObject(with: stdout) as? [String: Any],
+              let ok = obj["ok"] as? Bool else {
+            return "the gate did not answer as it does"
+        }
+        return ok ? nil : (obj["error"] as? String ?? "no reason given")
+    }
     static var link: String { "\(SessionLink.scheme)://\(SessionLink.kind)/mac/\(session)" }
 
     enum Asked: Equatable {
@@ -231,7 +255,12 @@ struct AskBox {
             let request = obj["request"] as? [String: Any]
             let tool = request?["tool_name"] as? String ?? "an action"
             let what = request?["description"] as? String ?? ""
-            return .approval(what.isEmpty ? tool : "\(tool): \(what)")
+            // What the tool would be run with, so that Allow is given on sight of it.
+            let preview = (request?["input_preview"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            var text = what.isEmpty ? tool : "\(tool): \(what)"
+            if !preview.isEmpty { text += "\n" + String(preview.prefix(600)) }
+            return .approval(text, id: requestId(request?["request_id"]))
         default: return .failed("the gate named no state")
         }
     }
@@ -239,9 +268,11 @@ struct AskBox {
     // MARK: Helium's tab
 
     /// The tab of Helium's debugging list (`/json/list`) that Ben has in
-    /// front: the page whose title the window's title carries, and with no
-    /// window title to go by (no Accessibility), the first page, which is
-    /// the one activated last.
+    /// front: the page whose title the window's title carries. With no
+    /// window title to go by (no Accessibility) no tab is named: the list's
+    /// first page is the newest tab, not the one in front (probed
+    /// 2026-12-17: a tab opened in the background and never shown came
+    /// first).
     static func tab(inList json: Data, windowTitle: String?) -> (title: String, address: String)? {
         guard let list = try? JSONSerialization.jsonObject(with: json) as? [[String: Any]] else { return nil }
         let pages: [(title: String, address: String)] = list.compactMap { entry in
@@ -256,7 +287,7 @@ struct AskBox {
             // The longest title wins, so that "Loupe" does not take "Loupe notes".
             return named.max { $0.title.count < $1.title.count }
         }
-        return pages.first
+        return nil
     }
 }
 
@@ -278,6 +309,8 @@ struct AskLog: Codable, Equatable {
         var state: State = .sending
         /// The reply, the permission asked for, or why there was no answer.
         var text: String = ""
+        /// While a permission waits: its request's id, for Allow and Deny.
+        var requestId: String? = nil
 
         /// Still waiting on the session.
         var isOpen: Bool { state == .sending || state == .working || state == .approval }
@@ -305,6 +338,7 @@ struct AskLog: Codable, Equatable {
     /// already has its reply or its failure keeps it.
     mutating func settle(_ id: Int, _ outcome: AskBox.Outcome) {
         guard let i = entries.firstIndex(where: { $0.id == id }), entries[i].isOpen else { return }
+        entries[i].requestId = nil
         switch outcome {
         case .working:
             entries[i].state = .working
@@ -312,12 +346,23 @@ struct AskLog: Codable, Equatable {
         case .reply(let text):
             entries[i].state = .reply
             entries[i].text = text
-        case .approval(let request):
+        case .approval(let request, let requestId):
             entries[i].state = .approval
             entries[i].text = request
+            entries[i].requestId = requestId
         case .failed(let reason):
             entries[i].state = .failed
             entries[i].text = reason
+        }
+    }
+
+    /// Ben gave his verdict on request `requestId`: its entry works on,
+    /// until the gate says otherwise.
+    mutating func decided(_ requestId: String) {
+        for i in entries.indices where entries[i].requestId == requestId {
+            entries[i].state = .working
+            entries[i].text = ""
+            entries[i].requestId = nil
         }
     }
 
@@ -326,6 +371,7 @@ struct AskLog: Codable, Equatable {
     mutating func closeOpen() {
         for i in entries.indices where entries[i].isOpen {
             entries[i].state = .failed
+            entries[i].requestId = nil
             entries[i].text = "LoupeHUD restarted before the reply came; it may be in the session"
         }
     }

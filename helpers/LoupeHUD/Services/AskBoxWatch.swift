@@ -118,7 +118,8 @@ final class AskBoxWatch: NSObject {
         func content(scrolls: Bool) -> AskBoxView {
             AskBoxView(phase: box.phase, width: Self.width, scrollHeight: scrolls ? Self.maxHeight : nil,
                        close: { [weak self] in self?.close() },
-                       open: { [weak self] in self?.open() })
+                       open: { [weak self] in self?.open() },
+                       decide: { [weak self] allow in self?.decide(allow) })
         }
         var view = content(scrolls: false)
         var height = NSHostingController(rootView: view)
@@ -149,6 +150,17 @@ final class AskBoxWatch: NSObject {
         return panel
     }
 
+    /// Allow or Deny on the permission the box shows.
+    private func decide(_ allow: Bool) {
+        guard case .approval(_, let request, let id?) = box.phase else { return }
+        let hold = box.hold
+        box.settle(hold: hold, .working)
+        show()
+        session.decide(id, allow: allow) { [weak self] said in
+            self?.settle(hold: hold, .approval(request + "\n" + said, id: id))
+        }
+    }
+
     private func close() {
         box.close()
         show()
@@ -175,6 +187,7 @@ private struct AskBoxView: View {
     let scrollHeight: CGFloat?
     let close: () -> Void
     let open: () -> Void
+    let decide: (Bool) -> Void
 
     private var label: String {
         switch phase {
@@ -192,17 +205,24 @@ private struct AskBoxView: View {
         switch phase {
         case .hidden: return ""
         case .listening(let text), .sending(let text), .working(let text): return text
-        case .reply(let q, _), .approval(let q, _), .failed(let q, _): return q
+        case .reply(let q, _), .failed(let q, _): return q
+        case .approval(let q, _, _): return q
         }
     }
 
     private var answer: String? {
         switch phase {
         case .reply(_, let text): return text
-        case .approval(_, let request): return request
+        case .approval(_, let request, _): return request
         case .failed(_, let reason): return reason.prefix(1).uppercased() + reason.dropFirst()
         default: return nil
         }
+    }
+
+    /// A permission waits and the gate can take a verdict on it.
+    private var canDecide: Bool {
+        if case .approval(_, _, _?) = phase { return true }
+        return false
     }
 
     private var isListening: Bool {
@@ -242,9 +262,16 @@ private struct AskBoxView: View {
                 }
             }
             if let scrollHeight {
-                ScrollView { text }.frame(height: scrollHeight - 52)
+                ScrollView { text }.frame(height: scrollHeight - (canDecide ? 84 : 52))
             } else {
                 text
+            }
+            if canDecide {
+                HStack(spacing: 8) {
+                    Button("Allow") { decide(true) }
+                    Button("Deny") { decide(false) }
+                }
+                .controlSize(.small)
             }
         }
         .padding(12)

@@ -3,8 +3,9 @@ import SwiftUI
 /// The Ask tab: what Ben asked the session box's session and what it
 /// answered, oldest first, with a line to type a question where the box
 /// takes a spoken one. The session itself is left out of the Projects tab
-/// (`AskBox.isBoxSession`); "Open session" shows its tab in Loupe, which is
-/// where a permission it waits on is answered. Its look is the plainest
+/// (`AskBox.isBoxSession`); "Open session" shows its tab in Loupe. A
+/// permission it waits on is answered here or in the box, with Allow or
+/// Deny. Its look is the plainest
 /// that works, until Ben says how it should look.
 struct AskTabView: View {
     @EnvironmentObject var ask: AskSession
@@ -28,7 +29,9 @@ struct AskTabView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 16) {
                             ForEach(ask.log.entries) { entry in
-                                AskEntryRow(entry: entry, openSession: openSession).id(entry.id)
+                                AskEntryRow(entry: entry, openSession: openSession,
+                                            decide: { id, allow in ask.decide(id, allow: allow) })
+                                    .id(entry.id)
                             }
                         }
                         .padding(14)
@@ -71,6 +74,7 @@ struct AskTabView: View {
 private struct AskEntryRow: View {
     let entry: AskLog.Entry
     let openSession: () -> Void
+    let decide: (String, Bool) -> Void
     @Environment(\.fontScale) private var scale
 
     private var status: String? {
@@ -120,9 +124,15 @@ private struct AskEntryRow: View {
             }
 
             if entry.state == .approval {
-                Button("Answer it in the session", action: openSession)
-                    .buttonStyle(.link)
-                    .font(.smallFont(scale))
+                HStack(spacing: 8) {
+                    if let id = entry.requestId {
+                        Button("Allow") { decide(id, true) }
+                        Button("Deny") { decide(id, false) }
+                    }
+                    Button("Answer it in the session", action: openSession)
+                        .buttonStyle(.link)
+                }
+                .font(.smallFont(scale))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

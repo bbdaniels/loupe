@@ -53,12 +53,46 @@ final class AskSession: ObservableObject {
 
     private func settle(_ id: Int, _ outcome: AskBox.Outcome,
                         _ report: (@MainActor @Sendable (AskBox.Outcome) -> Void)?) {
+        // The gate may name a request once more before it records the verdict.
+        if case .approval(_, let requestId?) = outcome, decided.contains(requestId) { return }
         log.settle(id, outcome)
         save()
         if case .failed(let reason) = outcome {
             logger.error("ask \(id, privacy: .public): \(reason, privacy: .public)")
         }
         report?(outcome)
+    }
+
+    /// The requests Ben has given a verdict on in this run.
+    private var decided: Set<String> = []
+
+    /// Ben's verdict on a permission the session waits on, given to the
+    /// gate. The entry works on at once; the gate's next answer says what
+    /// came of it. `refused` hears why when the gate did not take it.
+    func decide(_ requestId: String, allow: Bool,
+                refused: (@MainActor @Sendable (String) -> Void)? = nil) {
+        let waiting = log.entries.filter { $0.requestId == requestId }
+        decided.insert(requestId)
+        log.decided(requestId)
+        save()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let out = HostProcs.runGate(.mac, AskBox.approveArguments(requestId: requestId, allow: allow),
+                                        timeout: 30)?.stdout
+            guard let reason = AskBox.verdictRefused(stdout: out) else { return }
+            await self?.verdictRefused(waiting, requestId: requestId, reason: reason, refused)
+        }
+    }
+
+    private func verdictRefused(_ waiting: [AskLog.Entry], requestId: String, reason: String,
+                                _ refused: (@MainActor @Sendable (String) -> Void)?) {
+        logger.error("verdict on \(requestId, privacy: .public) not taken: \(reason, privacy: .public)")
+        let said = "The verdict was not taken: \(reason)"
+        decided.remove(requestId)
+        for entry in waiting {
+            log.settle(entry.id, .approval(entry.text + "\n" + said, id: requestId))
+        }
+        save()
+        refused?(said)
     }
 
     private func save() {
