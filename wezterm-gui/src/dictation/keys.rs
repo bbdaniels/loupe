@@ -69,6 +69,80 @@ pub fn hold_keys_after(was: [bool; 2], key_code: u16, flags: u64) -> [bool; 2] {
     now
 }
 
+/// Right Command (Ben, 2026-12-17: "write option plus write command would be
+/// a workable pair", dictated for right Option plus right Command):
+/// kVK_RightCommand and NX_DEVICERCMDKEYMASK, the device flag of the right
+/// Command key alone. Held with right Option, in either order, it sends the
+/// dictation to the session box that hangs from Loupe's menu bar icon
+/// (ask.rs) instead of typing it. Alone it does nothing here.
+pub const RIGHT_COMMAND_KEY: HoldKey = HoldKey {
+    code: 0x36,
+    flag: 0x10,
+};
+/// Where right Option sits in `HOLD_KEYS`: the hold key of the pair.
+const PAIR_HOLD_KEY: usize = 1;
+
+/// Which of the dictation's keys are down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Held {
+    /// The hold keys, as `HOLD_KEYS`.
+    pub keys: [bool; 2],
+    /// Right Command.
+    pub command: bool,
+    /// The pair went down and neither of its keys has come up since: the
+    /// dictation is going to the session box.
+    pub asking: bool,
+}
+
+/// What a flags-changed event asks of the dictation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldChange {
+    Nothing,
+    /// A hold key went down with none down before: dictate into whatever
+    /// has the keyboard.
+    Dictate,
+    /// The pair is down, whichever key came first: the dictation goes to
+    /// the session box, a running one included.
+    Ask,
+    /// The hold ended: no hold key is down any more, or one key of the pair
+    /// came up.
+    Release,
+}
+
+/// The keys' state after a flags-changed event, and what it asks. After one
+/// key of the pair comes up, the other still held starts nothing, and its
+/// own release is a second `Release`, which ends nothing twice.
+pub fn held_after(was: Held, key_code: u16, flags: u64) -> (Held, HoldChange) {
+    let keys = hold_keys_after(was.keys, key_code, flags);
+    let command = hold_key_after(RIGHT_COMMAND_KEY, was.command, key_code, flags);
+    let pair = keys[PAIR_HOLD_KEY] && command;
+    let was_down = was.keys.contains(&true);
+    let down = keys.contains(&true);
+    let (asking, change) = if was.asking {
+        if pair {
+            (true, HoldChange::Nothing)
+        } else {
+            (false, HoldChange::Release)
+        }
+    } else if pair {
+        (true, HoldChange::Ask)
+    } else if down && !was_down {
+        (false, HoldChange::Dictate)
+    } else if was_down && !down {
+        (false, HoldChange::Release)
+    } else {
+        (false, HoldChange::Nothing)
+    };
+    (
+        Held {
+            keys,
+            command,
+            asking,
+        },
+        change,
+    )
+}
+
 /// Who has the keyboard at fn down, from three readings. The frontmost
 /// app is not enough: a menu bar app's panel (Tot's, 2026-11-08) takes the
 /// keyboard without its app coming to the front, and the app in front, Loupe
@@ -114,6 +188,10 @@ pub enum Target {
     SecureInput,
     /// No app has the keyboard: nothing.
     Nowhere,
+    /// The session box that hangs from Loupe's menu bar icon (ask.rs),
+    /// whatever has the keyboard: the pair of right Option and right
+    /// Command chose it. Nothing is typed anywhere.
+    Ask,
 }
 
 /// The target for fn down, given the process that has the keyboard
@@ -270,6 +348,100 @@ mod tests {
         // fn and right Option held together: each released on its own event.
         assert_eq!(hold_keys_after([true, false], 0x3D, 0x88_0040), [true, true]);
         assert_eq!(hold_keys_after([true, true], FN_KEY.code, 0x8_0040), [false, true]);
+    }
+
+    const RIGHT_OPTION_DOWN: u64 = 0x8_0040;
+    const RIGHT_COMMAND_DOWN: u64 = 0x10_0010;
+    const BOTH_DOWN: u64 = 0x18_0050;
+    const NONE_DOWN: u64 = 0x100;
+
+    /// The changes a run of flags-changed events asks for, from all keys up.
+    fn changes(events: &[(u16, u64)]) -> Vec<HoldChange> {
+        let mut held = Held::default();
+        events
+            .iter()
+            .map(|&(code, flags)| {
+                let (now, change) = held_after(held, code, flags);
+                held = now;
+                change
+            })
+            .collect()
+    }
+
+    #[test]
+    fn right_option_alone_dictates_as_before() {
+        use HoldChange::*;
+        assert_eq!(
+            changes(&[(0x3D, RIGHT_OPTION_DOWN), (0x3D, NONE_DOWN)]),
+            [Dictate, Release]
+        );
+        assert_eq!(
+            changes(&[(FN_KEY.code, FN_KEY.flag), (FN_KEY.code, NONE_DOWN)]),
+            [Dictate, Release]
+        );
+    }
+
+    #[test]
+    fn the_pair_asks_in_either_order() {
+        use HoldChange::*;
+        // Right Option first: it dictates, then right Command moves it.
+        assert_eq!(
+            changes(&[(0x3D, RIGHT_OPTION_DOWN), (0x36, BOTH_DOWN)]),
+            [Dictate, Ask]
+        );
+        // Right Command first: nothing, then right Option asks at once.
+        assert_eq!(
+            changes(&[(0x36, RIGHT_COMMAND_DOWN), (0x3D, BOTH_DOWN)]),
+            [Nothing, Ask]
+        );
+    }
+
+    #[test]
+    fn either_key_of_the_pair_coming_up_ends_the_ask_once() {
+        use HoldChange::*;
+        // Right Command up first; right Option, still held, starts nothing,
+        // and its own release ends nothing new.
+        assert_eq!(
+            changes(&[
+                (0x3D, RIGHT_OPTION_DOWN),
+                (0x36, BOTH_DOWN),
+                (0x36, RIGHT_OPTION_DOWN),
+                (0x3D, NONE_DOWN),
+            ]),
+            [Dictate, Ask, Release, Release]
+        );
+        // Right Option up first; right Command's release is nothing.
+        assert_eq!(
+            changes(&[
+                (0x36, RIGHT_COMMAND_DOWN),
+                (0x3D, BOTH_DOWN),
+                (0x3D, RIGHT_COMMAND_DOWN),
+                (0x36, NONE_DOWN),
+            ]),
+            [Nothing, Ask, Release, Nothing]
+        );
+    }
+
+    #[test]
+    fn right_command_alone_or_with_fn_or_the_left_command_does_nothing() {
+        use HoldChange::*;
+        assert_eq!(
+            changes(&[(0x36, RIGHT_COMMAND_DOWN), (0x36, NONE_DOWN)]),
+            [Nothing, Nothing]
+        );
+        // fn is not of the pair.
+        assert_eq!(
+            changes(&[
+                (FN_KEY.code, FN_KEY.flag),
+                (0x36, FN_KEY.flag | RIGHT_COMMAND_DOWN)
+            ]),
+            [Dictate, Nothing]
+        );
+        // The left Command (kVK_Command, NX_DEVICELCMDKEYMASK) with right Option.
+        assert_eq!(
+            changes(&[(0x3D, RIGHT_OPTION_DOWN), (0x37, 0x18_0048)]),
+            [Dictate, Nothing]
+        );
     }
 
     #[test]

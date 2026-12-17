@@ -97,7 +97,10 @@ enum HostProcs {
 
     /// The gate on `host` run with `args`: this Mac's directly, the iMac's
     /// over ssh. Blocks up to `timeout`: call it off the main thread.
-    static func runGate(_ host: SessionHost, _ args: [String], timeout: TimeInterval) -> (status: Int32, stdout: Data)? {
+    /// `stdin` is what the gate reads (the message of `ask`, the brief of
+    /// `launch --prompt`); with none it reads nothing.
+    static func runGate(_ host: SessionHost, _ args: [String], stdin: Data? = nil,
+                        timeout: TimeInterval) -> (status: Int32, stdout: Data)? {
         let process = Process()
         switch host {
         case .mac:
@@ -109,10 +112,15 @@ enum HostProcs {
                                  ([IMacLauncher.gatePath] + args.map(IMacLauncher.shellQuote)).joined(separator: " ")]
         }
         let output = Pipe()
-        process.standardInput = FileHandle.nullDevice
+        let input = stdin.map { _ in Pipe() }
+        process.standardInput = input ?? FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         do { try process.run() } catch { return nil }
+        if let input, let stdin {
+            try? input.fileHandleForWriting.write(contentsOf: stdin)
+            try? input.fileHandleForWriting.close()
+        }
         let finished = DispatchSemaphore(value: 0)
         var data = Data()
         DispatchQueue.global(qos: .utility).async {

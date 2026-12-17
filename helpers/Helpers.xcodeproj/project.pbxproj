@@ -21,6 +21,7 @@
 		16FE19EAC06C873C8C0153D9 /* SessionHostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5E9AAFAA2BEBABFED541989 /* SessionHostTests.swift */; };
 		17EE5C591C4994B5441299E1 /* SessionMenuTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C832293AE372A8608152588 /* SessionMenuTests.swift */; };
 		1D0D293D7B1FEC5ED293585D /* MCPServerManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BE2BB7420A38F7A92819EB3 /* MCPServerManager.swift */; };
+		1DD3624BBB9C400B4E756173 /* AskBox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99C0D7534CA3ED14BBE2312D /* AskBox.swift */; };
 		227C5A2332C3D1E4B98011AB /* JSONRPCTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = D78B15EFD19CDC253F692C44 /* JSONRPCTypes.swift */; };
 		239B7230A163A6E3C89232A0 /* ActiveTasksDueDateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FAB393B72721BE7FEF71EF1 /* ActiveTasksDueDateTests.swift */; };
 		250496945DAA96F7817341FD /* UsageService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F7FC7C3E0A609FD941C2BBB /* UsageService.swift */; };
@@ -85,12 +86,14 @@
 		94362BCEC5E82A4FE436F34E /* HotKeyCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 390550696C18C91D5272E596 /* HotKeyCenter.swift */; };
 		95D056B7F72D9CD8C8B75215 /* WindowMoverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3053CB794339EB66184637DC /* WindowMoverTests.swift */; };
 		9624B063794452D3417A697A /* HotkeyService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 750ED81CDB5809AAF5950532 /* HotkeyService.swift */; };
+		96446153FD5CEBFAD7FE1DC1 /* AskBoxTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5D03D15DB9B72BD70A5FD53 /* AskBoxTests.swift */; };
 		973C998D48C896611D07A53E /* MCPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96322406F3965E539AA6BF34 /* MCPClient.swift */; };
 		974752C973D45A4F1F146F3F /* LoupeLauncherApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 777CFA20B4EC63DF14B1E469 /* LoupeLauncherApp.swift */; };
 		98574ED250298C0BA6EA0DC1 /* WindowMover.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBC54949C8B75B095DF60CF0 /* WindowMover.swift */; };
 		98BF48961218F2B8FF54F638 /* VaultProjectTree.swift in Sources */ = {isa = PBXBuildFile; fileRef = 705B75FF8F4909778CEFA954 /* VaultProjectTree.swift */; };
 		9D10457562A902C6E7A355B5 /* StripHosting.swift in Sources */ = {isa = PBXBuildFile; fileRef = F18B2FE6C93EF40DB0E0DEF2 /* StripHosting.swift */; };
 		9E42EDBC7D2261664C04A976 /* VaultManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CC5C5450FFE020E04318F6B /* VaultManager.swift */; };
+		A21B7BF9AF82AB59104E1F93 /* AskBoxWatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 732EB4C4B8259797190EA1B6 /* AskBoxWatch.swift */; };
 		A2B1A12D9E7ACE4F5655864E /* SecurityTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD10EFA2AA94A3630354CE33 /* SecurityTool.swift */; };
 		A4FE6582F9EE4E58B4CC3B5A /* TerminalService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D157F747C429E778983768F /* TerminalService.swift */; };
 		AB4F157E4E649926AF254E8C /* NoteContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF6DF15848EB3446C64A867D /* NoteContentView.swift */; };
@@ -125,6 +128,7 @@
 		D6C9896D888E39E63DF9B339 /* HotKeyCenterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20C6113FCB311B8A7848D06 /* HotKeyCenterTests.swift */; };
 		DA7C6BD022995DABDA11F09E /* VaultAccessTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AF65B17443BBF511B65E987 /* VaultAccessTests.swift */; };
 		DC3449E6E1532EADF6923733 /* SecurityTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD10EFA2AA94A3630354CE33 /* SecurityTool.swift */; };
+		E48708BF7A390889DA262E35 /* AskBox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99C0D7534CA3ED14BBE2312D /* AskBox.swift */; };
 		E4D4F4C38F08BF3C34E47BD2 /* ClaudeWebFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76AF557E2197EB41CA6F0B2A /* ClaudeWebFetcher.swift */; };
 		E744567944CA65F68BF7B880 /* SessionHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAEB92EB04D0A28474B9735F /* SessionHost.swift */; };
 		E99DBFDBF44D8770D8EE0188 /* LauncherPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 774F914A50AE0FAF019DCA3C /* LauncherPanel.swift */; };
@@ -188,6 +192,7 @@
 		705B75FF8F4909778CEFA954 /* VaultProjectTree.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultProjectTree.swift; sourceTree = "<group>"; };
 		71EBA2D59759F8477E8EB51F /* ProjectResolverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectResolverTests.swift; sourceTree = "<group>"; };
 		720CC44607615C32973C0DCE /* SecurityToolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecurityToolTests.swift; sourceTree = "<group>"; };
+		732EB4C4B8259797190EA1B6 /* AskBoxWatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskBoxWatch.swift; sourceTree = "<group>"; };
 		743E959AAF1356C0127B007E /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		750ED81CDB5809AAF5950532 /* HotkeyService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotkeyService.swift; sourceTree = "<group>"; };
 		76AF557E2197EB41CA6F0B2A /* ClaudeWebFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudeWebFetcher.swift; sourceTree = "<group>"; };
@@ -206,11 +211,13 @@
 		93666A33E643A8C97334D760 /* SessionScanTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionScanTests.swift; sourceTree = "<group>"; };
 		96322406F3965E539AA6BF34 /* MCPClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPClient.swift; sourceTree = "<group>"; };
 		9651016512CCBCA33C993BCC /* WezTermService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WezTermService.swift; sourceTree = "<group>"; };
+		99C0D7534CA3ED14BBE2312D /* AskBox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskBox.swift; sourceTree = "<group>"; };
 		99C9C15C0C01355419E81C86 /* AppMatcherTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppMatcherTests.swift; sourceTree = "<group>"; };
 		9C832293AE372A8608152588 /* SessionMenuTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionMenuTests.swift; sourceTree = "<group>"; };
 		9DFFF13F65149B0C2BA9F558 /* WezTermServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WezTermServiceTests.swift; sourceTree = "<group>"; };
 		A18EECBC4C5FFA141A508694 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		A5A4F7B4DC5BC3CA0C9BC866 /* AppIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIndex.swift; sourceTree = "<group>"; };
+		A5D03D15DB9B72BD70A5FD53 /* AskBoxTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskBoxTests.swift; sourceTree = "<group>"; };
 		A5E9AAFAA2BEBABFED541989 /* SessionHostTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionHostTests.swift; sourceTree = "<group>"; };
 		A86A9305202A45D4158DCEE7 /* EditRequestTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditRequestTests.swift; sourceTree = "<group>"; };
 		AD5CDD3FCD31C2C3C3A788FE /* VaultSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSettings.swift; sourceTree = "<group>"; };
@@ -320,6 +327,7 @@
 			children = (
 				4FAB393B72721BE7FEF71EF1 /* ActiveTasksDueDateTests.swift */,
 				99C9C15C0C01355419E81C86 /* AppMatcherTests.swift */,
+				A5D03D15DB9B72BD70A5FD53 /* AskBoxTests.swift */,
 				F58F748AFF01C658C1BA669F /* ClaudeProcessClassifierTests.swift */,
 				E0FE14B2BCF7A75254CA65CF /* DictationLightTests.swift */,
 				A86A9305202A45D4158DCEE7 /* EditRequestTests.swift */,
@@ -393,6 +401,8 @@
 			children = (
 				334D63C40A1D72D4387C16C8 /* ActiveTasks.swift */,
 				CEF39ADDB25F372015180109 /* AgentsService.swift */,
+				99C0D7534CA3ED14BBE2312D /* AskBox.swift */,
+				732EB4C4B8259797190EA1B6 /* AskBoxWatch.swift */,
 				DCFBA68D87AFABC333FA0045 /* ClaudeProcessClassifier.swift */,
 				B7C5DBFA43290B0335347BBC /* ClaudeProcessMonitor.swift */,
 				76AF557E2197EB41CA6F0B2A /* ClaudeWebFetcher.swift */,
@@ -669,6 +679,8 @@
 				239B7230A163A6E3C89232A0 /* ActiveTasksDueDateTests.swift in Sources */,
 				B55F63F4F91F3DACC7F234D5 /* AppMatcher.swift in Sources */,
 				85D4F04627E94F912A95BC08 /* AppMatcherTests.swift in Sources */,
+				E48708BF7A390889DA262E35 /* AskBox.swift in Sources */,
+				96446153FD5CEBFAD7FE1DC1 /* AskBoxTests.swift in Sources */,
 				384733D8C45CF7900263A346 /* ClaudeProcessClassifier.swift in Sources */,
 				FC545C5184347B1CC50D7F03 /* ClaudeProcessClassifierTests.swift in Sources */,
 				4225F2CD97BF621AE9968AFF /* DictationLight.swift in Sources */,
@@ -743,6 +755,8 @@
 				4B83B8C0636BA4649CF1326C /* AgentsService.swift in Sources */,
 				83685F9C7C0310B641A14364 /* AgentsView.swift in Sources */,
 				2F469110213C347EACEA6B36 /* AppState.swift in Sources */,
+				1DD3624BBB9C400B4E756173 /* AskBox.swift in Sources */,
+				A21B7BF9AF82AB59104E1F93 /* AskBoxWatch.swift in Sources */,
 				CEB414D9F2A2C63A077AD63F /* ClaudeProcessClassifier.swift in Sources */,
 				0FB360094CFAFBDC58624224 /* ClaudeProcessMonitor.swift in Sources */,
 				E4D4F4C38F08BF3C34E47BD2 /* ClaudeWebFetcher.swift in Sources */,

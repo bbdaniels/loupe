@@ -89,6 +89,7 @@ targets:
       - path: LoupeHUD/Services/RemoteControlReload.swift
       - path: LoupeHUD/Services/MenuBarHiding.swift
       - path: LoupeHUD/Services/DictationLight.swift
+      - path: LoupeHUD/Services/AskBox.swift
       - path: LoupeHUD/Views/StripHosting.swift
       - path: LoupeHUD/Services/PanelPlacement.swift
       - path: LoupeHUD/Services/SecurityTool.swift

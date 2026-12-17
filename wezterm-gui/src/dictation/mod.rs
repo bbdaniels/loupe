@@ -21,6 +21,7 @@
 //! The token is read from the Keychain at each use and never kept or logged;
 //! on a 401 it is read once more, since Claude Code refreshes it.
 
+pub mod ask;
 pub mod control;
 pub mod everywhere;
 pub mod keys;
@@ -104,6 +105,12 @@ pub fn start(
     let light = hud_light(pressed);
     Session::spawn(pressed, move |commands, shared| {
         let mut light = light;
+        // The session box opens before anything can fail, so that every way
+        // out closes it.
+        let boxed = match target {
+            Target::Ask => Sink::for_target(target, focus_at_press),
+            _ => None,
+        };
         // The microphone first, then the pane: what Ben says while the GUI
         // thread names the focused pane (up to FOCUSED_PANE_WAIT) waits in
         // the capture's channel instead of being lost.
@@ -115,14 +122,25 @@ pub fn start(
                 return;
             }
         };
-        let Some(mut sink) = Sink::for_target(target, focus_at_press) else {
+        let Some(mut sink) = boxed.or_else(|| Sink::for_target(target, focus_at_press)) else {
             shared
                 .timing
                 .log(format_args!("session end (no focused pane)"));
+            if shared.asking() {
+                post_ask(ask::State::Cancelled, "");
+            }
             return;
         };
         shared.timing.log(format_args!("sink ready"));
-        match run(&mut sink, capture, &keyterms, &commands, &shared, &mut light) {
+        let result = run(&mut sink, capture, &keyterms, &commands, &shared, &mut light);
+        match &mut sink {
+            Sink::Ask(ask_box) => ask_box.end(shared.cancelled() || result.is_err()),
+            // Right Command joined and the words never reached the box,
+            // which everywhere.rs opened at the key: close it.
+            _ if shared.asking() => post_ask(ask::State::Cancelled, ""),
+            _ => {}
+        }
+        match result {
             Ok(end) => shared.timing.log(format_args!("session end ({end})")),
             Err(err) => {
                 shared.timing.log(format_args!("session end (error)"));
@@ -191,6 +209,9 @@ enum Sink {
     /// The app that had the keyboard at fn down, typed into with keyboard
     /// events from the session's thread.
     App(AppSink<everywhere::EventPoster>),
+    /// The session box under LoupeHUD's menu bar gem (ask.rs): the pair of
+    /// right Option and right Command. Nothing is typed.
+    Ask(ask::AskBox<fn(ask::State, &str)>),
 }
 
 impl Sink {
@@ -202,6 +223,9 @@ impl Sink {
                 focus_at_press,
                 everywhere::EventPoster::new(),
             ))),
+            Target::Ask => Some(Self::Ask(ask::AskBox::open(
+                post_ask as fn(ask::State, &str),
+            ))),
             Target::SecureInput | Target::Nowhere => None,
         }
     }
@@ -212,7 +236,7 @@ impl Sink {
             Self::Pane { pane_id, window } => {
                 crate::termwindow::show_dictation_notice(window, *pane_id, message)
             }
-            Self::App(_) => everywhere::notice(message),
+            Self::App(_) | Self::Ask(_) => everywhere::notice(message),
         }
     }
 
@@ -222,18 +246,36 @@ impl Sink {
     /// after the key that cancelled. Into another app it is checked just
     /// before posting, with secure input and who has the keyboard: Some(how the
     /// session ends) when typing must stop.
+    ///
+    /// `ask` is whether right Command has joined the hold (`Shared::asking`):
+    /// the first call that sees it takes back what was typed and moves the
+    /// words to the session box, which has them from then on.
     fn type_into(
         &mut self,
+        ask: bool,
         cancelled: &Arc<AtomicBool>,
         typed: &mut String,
         wanted: &str,
         timing: &Timing,
     ) -> Option<End> {
+        if ask && !matches!(self, Self::Ask(_)) {
+            if let Some(end) = self.type_into(false, cancelled, typed, "", timing) {
+                return Some(end);
+            }
+            typed.clear();
+            *self = Self::Ask(ask::AskBox::open(post_ask as fn(ask::State, &str)));
+            timing.log(format_args!("moved to the session box"));
+        }
         let edit = edit_between(typed, wanted);
         if edit.is_empty() {
             return None;
         }
         match self {
+            Self::Ask(ask_box) => {
+                ask_box.heard(wanted);
+                *typed = wanted.to_string();
+                None
+            }
             Self::Pane { pane_id, .. } => {
                 *typed = wanted.to_string();
                 type_into_pane(*pane_id, cancelled, edit, timing);
@@ -493,7 +535,7 @@ fn run(
                             ));
                         }
                         if let Some(end) =
-                            sink.type_into(&cancelled, &mut typed, &transcript.text(), timing)
+                            sink.type_into(shared.asking(), &cancelled, &mut typed, &transcript.text(), timing)
                         {
                             socket.close(None).ok();
                             return Ok(end);
@@ -501,7 +543,7 @@ fn run(
                     }
                     Heard::Endpoint => {
                         if let Some(end) =
-                            sink.type_into(&cancelled, &mut typed, &transcript.text(), timing)
+                            sink.type_into(shared.asking(), &cancelled, &mut typed, &transcript.text(), timing)
                         {
                             socket.close(None).ok();
                             return Ok(end);
@@ -515,7 +557,7 @@ fn run(
                         }
                     }
                     Heard::Error => {
-                        sink.type_into(&cancelled, &mut typed, &transcript.text(), timing);
+                        sink.type_into(shared.asking(), &cancelled, &mut typed, &transcript.text(), timing);
                         socket.close(None).ok();
                         return Err(anyhow!("the service reported {message}"));
                     }
@@ -537,7 +579,7 @@ fn run(
         }
     }
 
-    let stopped = sink.type_into(&cancelled, &mut typed, &transcript.text(), timing);
+    let stopped = sink.type_into(shared.asking(), &cancelled, &mut typed, &transcript.text(), timing);
     socket.close(None).ok();
     log::info!(
         "fn dictation timing: last TranscriptText was at +{} ms; {messages} messages \
@@ -554,18 +596,44 @@ fn run(
 /// delivered at once, from the fn tap's thread at the press and from the
 /// session's thread after.
 fn post_to_hud(state: light::State) {
+    post_distributed(light::NOTIFICATION, state.as_str(), None);
+    log::debug!("fn dictation: told LoupeHUD {}", state.as_str());
+}
+
+/// Tell LoupeHUD the session box's state and words (ask.rs). Lengths only
+/// are logged, never the words.
+pub(super) fn post_ask(state: ask::State, text: &str) {
+    post_distributed(ask::NOTIFICATION, state.as_str(), Some(text));
+    log::debug!(
+        "fn dictation: told LoupeHUD's session box {} ({} chars)",
+        state.as_str(),
+        text.chars().count()
+    );
+}
+
+/// Post the distributed notification `name`, delivered at once, with
+/// userInfo `state`, `pid` (Loupe's) and, when given, `text`.
+fn post_distributed(name: &str, state: &str, text: Option<&str>) {
     use objc2::rc::autoreleasepool;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
     use objc2_foundation::{NSDictionary, NSString};
     autoreleasepool(|_| unsafe {
-        let name = NSString::from_str(light::NOTIFICATION);
+        let name = NSString::from_str(name);
         let state_key = NSString::from_str("state");
         let pid_key = NSString::from_str("pid");
-        let state_value = NSString::from_str(state.as_str());
+        let text_key = NSString::from_str("text");
+        let state_value = NSString::from_str(state);
         let pid_value = NSString::from_str(&std::process::id().to_string());
-        let info =
-            NSDictionary::from_slices(&[&*state_key, &*pid_key], &[&*state_value, &*pid_value]);
+        let text_value = NSString::from_str(text.unwrap_or(""));
+        let info = if text.is_some() {
+            NSDictionary::from_slices(
+                &[&*state_key, &*pid_key, &*text_key],
+                &[&*state_value, &*pid_value, &*text_value],
+            )
+        } else {
+            NSDictionary::from_slices(&[&*state_key, &*pid_key], &[&*state_value, &*pid_value])
+        };
         let center: *mut AnyObject =
             msg_send![class!(NSDistributedNotificationCenter), defaultCenter];
         let () = msg_send![
@@ -576,7 +644,6 @@ fn post_to_hud(state: light::State) {
             deliverImmediately: true
         ];
     });
-    log::debug!("fn dictation: told LoupeHUD {}", state.as_str());
 }
 /// Send the buffered audio in whole chunks, and the remainder too when `all`;
 /// how many samples went.

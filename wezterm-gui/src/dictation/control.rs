@@ -63,6 +63,7 @@ pub enum Command {
 pub struct Shared {
     cancelled: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
+    ask: Arc<AtomicBool>,
     pub timing: Timing,
 }
 
@@ -73,6 +74,12 @@ impl Shared {
     /// dictation can land after that key.
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Whether right Command joined the hold: the words go to the session
+    /// box (ask.rs) from now on, and what was typed so far is taken back.
+    pub fn asking(&self) -> bool {
+        self.ask.load(Ordering::SeqCst)
     }
 
     /// A handle the typing on the GUI thread can check.
@@ -108,6 +115,7 @@ impl Session {
         let shared = Shared {
             cancelled: Arc::default(),
             ended: Arc::default(),
+            ask: Arc::default(),
             timing: Timing::new(pressed),
         };
         let thread_shared = shared.clone();
@@ -136,6 +144,15 @@ impl Session {
             self.finished = true;
             self.shared.timing.log(format_args!("fn released"));
             self.commands.send(Command::Finish).ok();
+        }
+    }
+
+    /// Right Command joined the hold: its words go to the session box.
+    /// After the release it changes nothing.
+    pub fn ask(&self) {
+        if !self.finished {
+            self.shared.timing.log(format_args!("right Command joined"));
+            self.shared.ask.store(true, Ordering::SeqCst);
         }
     }
 
@@ -179,6 +196,17 @@ impl Dictation {
         self.session = start();
     }
 
+    /// The pair of right Option and right Command is down. A session still
+    /// held moves its words to the session box; one that waits for its
+    /// final text is left alone, and nothing starts; with no session alive,
+    /// `start` starts one for the box.
+    pub fn ask(&mut self, start: impl FnOnce() -> Option<Session>) {
+        match self.session.as_ref() {
+            Some(session) if session.is_alive() => session.ask(),
+            _ => self.session = start(),
+        }
+    }
+
     /// fn went up.
     pub fn fn_up(&mut self) {
         if let Some(session) = self.session.as_mut() {
@@ -193,6 +221,13 @@ impl Dictation {
         if let Some(session) = self.session.take() {
             session.cancel();
         }
+    }
+
+    /// Whether a live session's words are going to the session box.
+    pub fn asking(&self) -> bool {
+        self.session
+            .as_ref()
+            .map_or(false, |session| session.is_alive() && session.shared.asking())
     }
 
     #[cfg(test)]
@@ -251,6 +286,39 @@ mod tests {
         assert!(flag.load(Ordering::SeqCst), "typing must see the cancel");
         assert_eq!(events.recv_timeout(WAIT), Ok("cancel"));
         assert!(!dictation.has_session());
+    }
+
+    #[test]
+    fn the_pair_moves_a_held_session_to_the_box_and_starts_none() {
+        let (seen, _events) = channel();
+        let mut dictation = Dictation::default();
+        dictation.fn_down(|| Some(recording_session(seen)));
+        let shared = dictation.session.as_ref().unwrap().shared.clone();
+        assert!(!shared.asking());
+        dictation.ask(|| panic!("a session is held: none may start"));
+        assert!(shared.asking());
+    }
+
+    #[test]
+    fn the_pair_after_the_release_changes_nothing() {
+        let (seen, events) = channel();
+        let mut dictation = Dictation::default();
+        dictation.fn_down(|| Some(recording_session(seen)));
+        dictation.fn_up();
+        assert_eq!(events.recv_timeout(WAIT), Ok("finish"));
+        let shared = dictation.session.as_ref().unwrap().shared.clone();
+        dictation.ask(|| panic!("the last one is still finishing: none may start"));
+        assert!(!shared.asking(), "words already final stay where they were typed");
+    }
+
+    #[test]
+    fn the_pair_with_no_session_starts_one() {
+        let (seen, events) = channel();
+        let mut dictation = Dictation::default();
+        dictation.ask(|| Some(recording_session(seen)));
+        assert!(dictation.has_session());
+        dictation.fn_up();
+        assert_eq!(events.recv_timeout(WAIT), Ok("finish"));
     }
 
     #[test]

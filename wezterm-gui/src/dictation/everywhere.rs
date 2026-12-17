@@ -207,7 +207,7 @@ fn mask(kind: u32) -> u64 {
 struct TapState {
     port: CFMachPortRef,
     /// Whether each of `keys::HOLD_KEYS` is down.
-    held: [bool; 2],
+    held: keys::Held,
 }
 
 /// How long to wait before trying the tap again when macOS refuses it
@@ -224,7 +224,7 @@ fn run_tap() {
     }
     let state = Box::into_raw(Box::new(TapState {
         port: std::ptr::null_mut(),
-        held: [false; 2],
+        held: keys::Held::default(),
     }));
     let events = mask(FLAGS_CHANGED)
         | mask(KEY_DOWN)
@@ -295,18 +295,18 @@ fn on_event_inner(state: &mut TapState, kind: u32, event: CGEventRef) {
             let key_code =
                 unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u16;
             let flags = unsafe { CGEventGetFlags(event) };
-            let was_down = state.held.contains(&true);
-            state.held = keys::hold_keys_after(state.held, key_code, flags);
-            let down = state.held.contains(&true);
-            if down != was_down {
-                if down {
+            let (held, change) = keys::held_after(state.held, key_code, flags);
+            state.held = held;
+            match change {
+                keys::HoldChange::Dictate => {
                     let target = unsafe {
                         CGEventGetIntegerValueField(event, K_CG_EVENT_TARGET_UNIX_PROCESS_ID)
                     };
                     fn_pressed(Instant::now(), (target > 0).then_some(target as i32));
-                } else {
-                    dictation().fn_up();
                 }
+                keys::HoldChange::Ask => ask_pressed(Instant::now()),
+                keys::HoldChange::Release => dictation().fn_up(),
+                keys::HoldChange::Nothing => {}
             }
         }
         KEY_DOWN | LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN | OTHER_MOUSE_DOWN => dictation().cancel(),
@@ -318,6 +318,30 @@ pub const SECURE_INPUT_NOTICE: &str = "fn dictation types nothing while a passwo
      field (secure input) has the keyboard.";
 const NO_ACCESSIBILITY_NOTICE: &str = "fn dictation in other apps needs Accessibility \
      for Loupe: System Settings, Privacy & Security, Accessibility. Then hold fn again.";
+
+/// The pair of right Option and right Command is down, at `pressed`, on the
+/// tap's thread: the words go to the session box (ask.rs). A session right
+/// Option already started is moved there, and the box is opened here, at
+/// the key, since the session itself moves at its next words; with none, one
+/// starts for the box. The box needs no Accessibility permission, no app
+/// with the keyboard and no check of secure input: nothing is typed.
+fn ask_pressed(pressed: Instant) {
+    let config = config::configuration();
+    if !config.fn_dictation {
+        return;
+    }
+    log::info!("fn dictation timing: the pair for the session box is down");
+    let keyterms = config.fn_dictation_keyterms.clone();
+    let mut started = false;
+    let mut dictation = dictation();
+    dictation.ask(|| {
+        started = true;
+        Some(super::start(Target::Ask, None, keyterms, pressed))
+    });
+    if !started && dictation.asking() {
+        super::post_ask(super::ask::State::Listening, "");
+    }
+}
 
 /// fn went down, at `pressed`, on the tap's thread; the system sent its
 /// event to `event_target`.
@@ -364,7 +388,7 @@ fn fn_pressed(pressed: Instant, event_target: Option<i32>) {
             notice(NO_ACCESSIBILITY_NOTICE.to_string());
             return;
         }
-        Target::Pane | Target::App(_) => {}
+        Target::Pane | Target::App(_) | Target::Ask => {}
     }
     let keyterms = config.fn_dictation_keyterms.clone();
     let focus_at_press = focus.later();

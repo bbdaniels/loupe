@@ -48,6 +48,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var loupeWatch: DispatchSourceProcess?
     /// Turns the gem blue while Loupe's fn dictation is listening.
     private var dictationWatch: DictationWatch?
+    private var askBoxWatch: AskBoxWatch?
 
     override init() {
         appState = AppState()
@@ -101,6 +102,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         dictationWatch = DictationWatch(loupePid: loupe) { [weak self] listening in
             self?.showDictation(listening)
         }
+        askBoxWatch = AskBoxWatch(
+            loupePid: loupe,
+            anchor: { [weak self] in self?.statusItem?.button },
+            openSession: { [weak self] url in self?.appState.agentsService.open(sessionLink: url) })
     }
 
     /// Made after the gem, so macOS places it to the gem's left; Cmd-drag can
