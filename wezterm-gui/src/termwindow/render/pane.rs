@@ -1,4 +1,4 @@
-use crate::panels::classify::classify_sent;
+use crate::panels::classify::{classify_sent, messages_on_screen};
 use crate::panels::geometry::Grid;
 use crate::panels::{panel_line_for, panels_enabled, RowView};
 use crate::quad::{HeapQuadAllocator, QuadTrait, TripleLayerQuadAllocator};
@@ -422,6 +422,9 @@ impl crate::TermWindow {
                         Some(layout) => layout,
                         None => return Ok(()),
                     };
+                    for text in messages_on_screen(&rows, &layout) {
+                        crate::panels::sent::seen(self.pane_id, text);
+                    }
                     self.term_window
                         .paint_panels(
                             self.pos,

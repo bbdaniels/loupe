@@ -1,5 +1,6 @@
 //! The messages Ben sent in each pane, read from the prompt box when he
-//! presses Enter (`classify::prompt_input`). The classifier finds his turns
+//! presses Enter (`classify::prompt_input`) and from the screen while a
+//! message's first row shows (`classify::messages_on_screen`). The classifier finds his turns
 //! by their text, so a change in how Claude Code colors them does not lose
 //! them (Ben, 2026-12-16: "The color shouldn't be the trigger").
 
@@ -19,6 +20,14 @@ pub fn record(pane: usize, text: String) {
     list.push(text);
     if list.len() > KEEP {
         list.remove(0);
+    }
+}
+
+/// Keeps a message read from the screen of pane `pane`, unless it is kept
+/// already: a screen is read at every paint.
+pub fn seen(pane: usize, text: String) {
+    if !for_pane(pane).contains(&text) {
+        record(pane, text);
     }
 }
 
@@ -49,6 +58,10 @@ mod tests {
         record(pane, "b".into());
         record(pane, "a".into());
         assert_eq!(for_pane(pane), vec!["b".to_string(), "a".to_string()]);
+        seen(pane, "b".into());
+        assert_eq!(for_pane(pane), vec!["b".to_string(), "a".to_string()]);
+        seen(pane, "c".into());
+        assert_eq!(for_pane(pane).len(), 3);
         for k in 0..KEEP + 5 {
             record(pane, k.to_string());
         }

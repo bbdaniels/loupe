@@ -94,13 +94,6 @@ fn painted_bg(row: &RowView, ncols: usize) -> Option<Rgb> {
     (painted * 2 >= ncols).then(|| c)
 }
 
-/// A dark neutral grey: the only color read, and only for a message cut off
-/// at the top of the screen that matches no message Ben sent (its marker row
-/// is gone, so nothing else tells it from a painted diff row).
-fn is_dark_grey((r, g, b): Rgb) -> bool {
-    r == g && g == b && r < 0x60
-}
-
 /// Text with all whitespace taken out, so a message compares equal however
 /// Claude Code wrapped it, mid-word included.
 pub fn squash<'a>(chars: impl IntoIterator<Item = &'a char>) -> String {
@@ -336,13 +329,82 @@ fn painted_extent(rows: &[RowView], i: usize, end: usize, ncols: usize) -> usize
     j
 }
 
+/// How far a message cut off at the top of the screen runs: the rows from
+/// row 0 whose text ends one of the messages in `sent`. Its marker row is
+/// gone, so only its text tells it from Claude's rows: Claude Code also paints
+/// a block of tool output while the pointer is on it (Ben, 2026-12-24: "all
+/// the bash was seeded as my turns"). An end shorter than 12 characters counts
+/// only when the painted run from row 0 stops where the text does.
+fn cut_off_extent(
+    rows: &[RowView],
+    ncols: usize,
+    blank: &[bool],
+    end: usize,
+    sent: &[String],
+) -> Option<usize> {
+    let painted = |r: usize| painted_bg(&rows[r], ncols).is_some();
+    if end == 0 || starts_with_marker(&rows[0]) || (blank[0] && !painted(0)) {
+        return None;
+    }
+    let painted_end = if painted(0) {
+        painted_extent(rows, 0, end, ncols)
+    } else {
+        0
+    };
+    let mut acc = String::new();
+    let mut found = None;
+    let mut j = 0;
+    while j < end && !starts_with_marker(&rows[j]) {
+        acc.push_str(&squash(&rows[j].text));
+        if !sent.iter().any(|m| m.contains(&acc)) {
+            break;
+        }
+        if !blank[j] && sent.iter().any(|m| m.ends_with(&acc)) {
+            // Blank rows painted below the text are the message's too.
+            let mut e = j + 1;
+            while e < painted_end && blank[e] {
+                e += 1;
+            }
+            if acc.chars().count() >= 12 || e == painted_end {
+                found = Some(e);
+            }
+        }
+        j += 1;
+    }
+    found
+}
+
+/// The messages of Ben's whose first row is on screen, painted as Claude Code
+/// paints them, each `squash`ed. Kept with those read at Enter
+/// (`sent::seen`), they find a message by its text once its first row has
+/// scrolled off, one sent from the phone or before Loupe started included. A
+/// message that runs to the last row given may go on below it and is left out.
+pub fn messages_on_screen(rows: &[RowView], layout: &PanelLayout) -> Vec<String> {
+    layout
+        .zones
+        .iter()
+        .filter(|z| z.kind == PanelKind::Ben && z.rows.end < rows.len())
+        .filter(|z| {
+            let first = &rows[z.rows.start];
+            starts_with_marker(first) && painted_bg(first, layout.ncols).is_some()
+        })
+        .map(|z| {
+            let mut text = squash(&rows[z.rows.start].text[2..]);
+            for row in &rows[z.rows.start + 1..z.rows.end] {
+                text.push_str(&squash(&row.text));
+            }
+            text
+        })
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
 /// Ben's turns among rows `0..end` (the rows above the prompt box). A turn
 /// begins at a row starting with `❯ ` or `! ` that either begins a message Ben
-/// sent (`sent`, read from the prompt box each time he pressed Enter) or is
-/// painted across, as Claude Code paints his messages. It runs as far as the
-/// longer of the two reads. A message cut off at the top of the screen is the
-/// rows from row 0 whose text ends a sent message, or, matching none, a run of
-/// rows painted dark grey.
+/// sent (`sent`, read from the prompt box each time he pressed Enter, or from
+/// the screen while its first row showed) or is painted across, as Claude Code
+/// paints his messages. It runs as far as the longer of the two reads. A
+/// message cut off at the top of the screen is found by its text alone.
 fn find_ben_turns(
     rows: &[RowView],
     ncols: usize,
@@ -352,32 +414,9 @@ fn find_ben_turns(
 ) -> Vec<Range<usize>> {
     let mut turns: Vec<Range<usize>> = Vec::new();
     let mut i = 0;
-    if end > 0 && !starts_with_marker(&rows[0]) {
-        let by_text = if blank[0] {
-            None
-        } else {
-            let mut acc = String::new();
-            let mut found = None;
-            let mut j = 0;
-            while j < end && !starts_with_marker(&rows[j]) {
-                acc.push_str(&squash(&rows[j].text));
-                if !sent.iter().any(|m| m.contains(&acc)) {
-                    break;
-                }
-                if !blank[j] && acc.len() >= 12 && sent.iter().any(|m| m.ends_with(&acc)) {
-                    found = Some(j + 1);
-                }
-                j += 1;
-            }
-            found
-        };
-        let by_bg = painted_bg(&rows[0], ncols)
-            .filter(|c| is_dark_grey(*c))
-            .map(|_| painted_extent(rows, 0, end, ncols));
-        if let Some(e) = by_text.max(by_bg) {
-            turns.push(0..e);
-            i = e;
-        }
+    if let Some(e) = cut_off_extent(rows, ncols, blank, end, sent) {
+        turns.push(0..e);
+        i = e;
     }
     while i < end {
         if !starts_with_marker(&rows[i]) {
@@ -973,7 +1012,10 @@ mod tests {
         // rows 0 to 6 gone, its second row is row 0 and has no marker.
         let rows = screen("tool-call");
         assert!(starts_with_marker(&rows[6]) && !starts_with_marker(&rows[7]));
-        let l = classify(&rows[7..]).unwrap();
+        // Its text was read while its first row was on screen.
+        let seen = messages_on_screen(&rows, &classify(&rows).unwrap());
+        assert_eq!(seen.len(), 1);
+        let l = classify_sent(&rows[7..], 120, &seen).unwrap();
         assert_eq!(kinds(&l), [Ben, Claude, PromptBox]);
         let ben = &l.zones[0];
         assert_eq!(ben.rows, 0..1);
@@ -1181,5 +1223,70 @@ mod tests {
         let sent = vec!["otherthing".to_string()];
         let l = classify_sent(&rows, ncols, &sent).unwrap();
         assert!(l.zones.iter().all(|z| z.kind != Ben));
+    }
+
+    /// Claude Code 2.1.358 paints a block of tool output #3d3d3d while the
+    /// pointer is on it, the shade it gives a message of Ben's under the
+    /// pointer. As seen on 2026-12-24, the block began above the screen.
+    #[test]
+    fn painted_tool_output_at_the_top_is_claudes() {
+        let n = 60;
+        let hover = |text: &str| row_of(text, n, Some((0x3d, 0x3d, 0x3d)));
+        let rows = vec![
+            hover("          }"),
+            hover("        ],"),
+            hover("        \"total\": 71"),
+            hover(""),
+            hover("● Bash(sleep 40; make test)"),
+            hover("  ⎿  Running in the background"),
+            hover(""),
+            plain_row("", n),
+            ben_row("❯ ok second one is there }", n),
+            plain_row("", n),
+            plain_row("● Reading 1 file", n),
+            plain_row("", n),
+            rule_row(n),
+            plain_row("❯ ", n),
+            rule_row(n),
+        ];
+        // His message ends as the block's first row does; the block goes on.
+        let seen = messages_on_screen(&rows, &classify_width(&rows, n).unwrap());
+        assert_eq!(seen, vec!["oksecondoneisthere}".to_string()]);
+        for sent in [&[][..], &seen[..]] {
+            let l = classify_sent(&rows, n, sent).unwrap();
+            assert_eq!(kinds(&l), vec![Claude, Ben, Claude, PromptBox]);
+            assert_eq!(l.zones[0].rows, 0..6);
+            assert!(l.zones[0].open_top);
+            assert_eq!(l.zones[1].rows, 8..9);
+        }
+    }
+
+    /// The last few characters of a message, alone on a painted row at the
+    /// top, are his; so are painted blank rows inside and below his text.
+    #[test]
+    fn a_short_or_blank_edged_end_of_a_message_is_his() {
+        let n = 40;
+        let rows = vec![
+            ben_row("❯ first part of the message", n),
+            ben_row("", n),
+            ben_row("  hidden", n),
+            ben_row("", n),
+            plain_row("", n),
+            plain_row("● ok", n),
+        ];
+        let seen = messages_on_screen(&rows, &classify_width(&rows, n).unwrap());
+        for top in 1..3 {
+            let l = classify_sent(&rows[top..], n, &seen).unwrap();
+            assert_eq!(kinds(&l), vec![Ben, Claude]);
+            assert_eq!(l.zones[0].rows, 0..4 - top);
+        }
+    }
+
+    /// A message that runs off the bottom is not read, since it may go on.
+    #[test]
+    fn a_message_cut_off_at_the_bottom_is_not_read() {
+        let rows = vec![ben_row("❯ first part", 40), ben_row("  second", 40)];
+        let l = classify_width(&rows, 40).unwrap();
+        assert!(messages_on_screen(&rows, &l).is_empty());
     }
 }
