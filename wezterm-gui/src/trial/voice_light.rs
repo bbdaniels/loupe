@@ -1,7 +1,11 @@
-//! Voice light: light each passage Claude gives back by how far it reads from
-//! Ben's own voice (a pangram style score), and rewrite a lit passage into his
-//! voice interactively.
-//! A stub: its switch is `loupe_trial_voice_light`, and it does nothing yet.
+//! Voice light (`loupe_trial_voice_light`): Loupe scores each passage of a
+//! reply with an outside scorer, colors the text by score, and on a click
+//! asks the session to rewrite the passage following
+//! ~/.claude/style/voice-digest.md. The scorer is aidetect's score.py in
+//! `--serve` mode (one JSON object per line in, sentence spans with scores
+//! and bands out), run by `loupe_trial_voice_light_scorer_command` and kept
+//! as one long-lived child process (`LineChild`).
+//! A stub: its switch does nothing yet.
 
 use super::Feature;
 use config::Config;

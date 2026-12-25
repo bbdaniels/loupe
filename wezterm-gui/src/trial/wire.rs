@@ -1,5 +1,7 @@
-//! Wire: route one session's answer into another session as its next prompt.
-//! A stub: its switch is `loupe_trial_wire`, and it does nothing yet.
+//! Wire (`loupe_trial_wire`): one session's result is sent as another
+//! session's prompt, with a link drawn between their tabs (`TabLink`,
+//! `send_when_idle`).
+//! A stub: its switch does nothing yet.
 
 use super::Feature;
 use config::Config;

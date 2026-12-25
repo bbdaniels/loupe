@@ -1,5 +1,7 @@
-//! Morning open: open the morning's tabs, panes and sessions in one action.
-//! A stub: its switch is `loupe_trial_morning_open`, and it does nothing yet.
+//! Morning open (`loupe_trial_morning_open`): opens one tab per Ready card
+//! on the vault board, listed by `loupe_trial_morning_open_board_command`,
+//! and sends each tab its card (`run_job`, `spawn_tab`, `send_when_idle`).
+//! A stub: its switch does nothing yet.
 
 use super::Feature;
 use config::Config;

@@ -1,5 +1,8 @@
-//! Speak a passage: read a passage of a session's answer aloud.
-//! A stub: its switch is `loupe_trial_speak_passage`, and it does nothing yet.
+//! Speak a passage (`loupe_trial_speak_passage`): Ben selects text in a
+//! reply, holds the dictation key and speaks; the quote and his comment are
+//! sent to the session together (`claim_dictation` with the pane's
+//! selection, `send_prompt`).
+//! A stub: its switch does nothing yet.
 
 use super::Feature;
 use config::Config;

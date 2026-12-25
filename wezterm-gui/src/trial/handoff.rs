@@ -1,6 +1,8 @@
-//! Handoff: hand a session's work to a new session, with a brief drawn from
-//! what is on its screen.
-//! A stub: its switch is `loupe_trial_handoff`, and it does nothing yet.
+//! Handoff (`loupe_trial_handoff`): when a session's context is nearly full
+//! (`loupe_trial_handoff_threshold`, read from its transcript), Loupe asks it
+//! for a brief and starts a successor session in a new tab with it
+//! (`send_when_idle`, `spawn_tab`).
+//! A stub: its switch does nothing yet.
 
 use super::Feature;
 use config::Config;

@@ -1,6 +1,7 @@
-//! Talk to a tab: dictate a prompt and send it to a chosen tab's session, not
-//! only the front one.
-//! A stub: its switch is `loupe_trial_talk_to_tab`, and it does nothing yet.
+//! Talk to a tab (`loupe_trial_talk_to_tab`): Ben holds the session box keys
+//! over a tab's dot and speaks to that tab's session without switching to it
+//! (`claim_dictation` with the tab under the mouse, `send_prompt`).
+//! A stub: its switch does nothing yet.
 
 use super::Feature;
 use config::Config;

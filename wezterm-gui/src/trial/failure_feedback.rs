@@ -1,6 +1,8 @@
-//! Failure feedback: when a command in a shell pane fails, offer to send its
-//! output to the Claude session in the same tab.
-//! A stub: its switch is `loupe_trial_failure_feedback`, and it does nothing yet.
+//! Failure feedback (`loupe_trial_failure_feedback`): a watcher runs the
+//! project's tests (`loupe_trial_failure_feedback_test_command`) when its
+//! files change, and sends a failure's output to the session
+//! (`watch_files`, `run_job`, `send_when_idle`).
+//! A stub: its switch does nothing yet.
 
 use super::Feature;
 use config::Config;

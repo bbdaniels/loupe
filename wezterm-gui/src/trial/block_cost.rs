@@ -1,6 +1,7 @@
-//! Block cost: show what each block of a session's output cost in time and
-//! tokens.
-//! A stub: its switch is `loupe_trial_block_cost`, and it does nothing yet.
+//! Block cost (`loupe_trial_block_cost`): each tool block in a reply shows
+//! its duration and its tokens as a small bar. The durations and tokens come
+//! from the session's transcript (`transcript_for`, `Transcript`).
+//! A stub: its switch does nothing yet.
 
 use super::Feature;
 use config::Config;

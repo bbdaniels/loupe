@@ -1,6 +1,7 @@
-//! Hunk review: walk a diff a session shows hunk by hunk, marking each as kept
-//! or sent back.
-//! A stub: its switch is `loupe_trial_hunk_review`, and it does nothing yet.
+//! Hunk review (`loupe_trial_hunk_review`): each diff hunk in a reply
+//! carries accept and reject marks; the clicks go back to the session as one
+//! reply.
+//! A stub: its switch does nothing yet.
 
 use super::Feature;
 use config::Config;

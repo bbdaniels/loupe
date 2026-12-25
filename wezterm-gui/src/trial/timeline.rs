@@ -1,6 +1,7 @@
-//! Timeline: marks on a tab for each of its session's turns, to jump between
-//! them.
-//! A stub: its switch is `loupe_trial_timeline`, and it does nothing yet.
+//! Timeline (`loupe_trial_timeline`): a strip of marks along the tab's edge
+//! for the session's turns, tool calls, errors and stops; a click jumps the
+//! pane there (`TabMark` positions, `Transcript`, `ActionContext::scroll_to_row`).
+//! A stub: its switch does nothing yet.
 
 use super::Feature;
 use config::Config;

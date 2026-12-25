@@ -1,6 +1,8 @@
-//! Verify a stop: when a session goes idle, check that it did what it said it
-//! would (tests run, files written) and mark the tab when it did not.
-//! A stub: its switch is `loupe_trial_verify_stop`, and it does nothing yet.
+//! Verify a stop (`loupe_trial_verify_stop`): when a session reports done,
+//! Loupe sends it a fixed verification prompt
+//! (`loupe_trial_verify_stop_prompt`, through `send_when_idle`) before its
+//! light may turn green.
+//! A stub: its switch does nothing yet.
 
 use super::Feature;
 use config::Config;

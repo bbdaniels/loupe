@@ -1146,6 +1146,25 @@ mod tests {
         assert!(tab_badges(&config, 1, &[1]).is_empty());
     }
 
+    /// The trial settings have their defaults: the ones that name a
+    /// project's own command are empty, so nothing runs until Ben sets them.
+    #[test]
+    fn the_trial_settings_have_sane_defaults() {
+        let config = Config::default_config();
+        assert!(config
+            .loupe_trial_verify_stop_prompt
+            .starts_with("Before you stop"));
+        assert_eq!(config.loupe_trial_failure_feedback_test_command, "");
+        assert_eq!(config.loupe_trial_handoff_threshold, 160_000);
+        assert_eq!(config.loupe_trial_morning_open_board_command, "");
+        assert!(config
+            .loupe_trial_voice_light_scorer_command
+            .starts_with("ssh imac "));
+        assert!(config
+            .loupe_trial_voice_light_scorer_command
+            .contains("uv run score.py --serve"));
+    }
+
     #[test]
     fn features_have_distinct_names_and_actions() {
         let names: HashSet<&str> = FEATURES.iter().map(|f| f.name()).collect();

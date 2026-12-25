@@ -791,47 +791,91 @@ pub struct Config {
 
     /// Loupe trial features (wezterm-gui/src/trial). Each is off by
     /// default; with all of them off Loupe behaves as it did before.
-    /// The prompt queue: queue lines for a pane's Claude session and
-    /// send the next one each time the session goes idle.
+    /// The prompt queue: a stack of prompts per tab; Loupe sends the next
+    /// when the tab's session goes idle.
     #[dynamic(default)]
     pub loupe_trial_queue: bool,
-    /// Check, when a session stops, that it did what it said it would.
+    /// Verify a stop: when a session reports done, Loupe sends it a fixed
+    /// verification prompt (`loupe_trial_verify_stop_prompt`) before its
+    /// light may turn green.
     #[dynamic(default)]
     pub loupe_trial_verify_stop: bool,
-    /// Feed a failing command's output back to the session.
+    /// The verification prompt `loupe_trial_verify_stop` sends.
+    #[dynamic(default = "default_loupe_trial_verify_stop_prompt")]
+    pub loupe_trial_verify_stop_prompt: String,
+    /// Failure feedback: a watcher runs the project's tests
+    /// (`loupe_trial_failure_feedback_test_command`) when its files change,
+    /// and sends a failure's output to the session.
     #[dynamic(default)]
     pub loupe_trial_failure_feedback: bool,
-    /// Hand a session's work to a new session.
+    /// The command `loupe_trial_failure_feedback` runs, through the shell, in
+    /// the session's directory. Empty, the default: no project's tests are
+    /// known, and nothing runs.
+    #[dynamic(default)]
+    pub loupe_trial_failure_feedback_test_command: String,
+    /// Handoff: when a session's context is nearly full
+    /// (`loupe_trial_handoff_threshold`), Loupe asks it for a brief and
+    /// starts a successor session with it.
     #[dynamic(default)]
     pub loupe_trial_handoff: bool,
-    /// Open the morning's sessions and panes.
+    /// The context size, in tokens, at which `loupe_trial_handoff` asks for
+    /// the brief: input, cache read and cache creation tokens of the last
+    /// assistant message. The default, 160000, is four fifths of a 200000
+    /// token window.
+    #[dynamic(default = "default_loupe_trial_handoff_threshold")]
+    pub loupe_trial_handoff_threshold: u64,
+    /// Morning open: opens one tab per Ready card on the vault board and
+    /// sends each its card.
     #[dynamic(default)]
     pub loupe_trial_morning_open: bool,
-    /// Wire one session's output into another session.
+    /// The command `loupe_trial_morning_open` runs, through the shell, to
+    /// list the Ready cards: one JSON object per line on standard output,
+    /// `{"cwd": "...", "card": "..."}`, the directory to open the tab in and
+    /// the card's text. Empty, the default: no board is known, and nothing
+    /// opens.
+    #[dynamic(default)]
+    pub loupe_trial_morning_open_board_command: String,
+    /// Wire: one session's result is sent as another session's prompt,
+    /// with a link drawn between their tabs.
     #[dynamic(default)]
     pub loupe_trial_wire: bool,
-    /// Clickable buttons over the choices a session offers.
+    /// Buttons: the options in a reply are drawn as clickable marks; a
+    /// click sends that answer.
     #[dynamic(default)]
     pub loupe_trial_buttons: bool,
-    /// Speak a passage of a session's output aloud.
+    /// Speak a passage: select text in a reply, hold the dictation key and
+    /// speak; the quote and the comment are sent together.
     #[dynamic(default)]
     pub loupe_trial_speak_passage: bool,
-    /// Review a diff hunk by hunk.
+    /// Hunk review: each diff hunk carries accept and reject marks; the
+    /// clicks go back to the session as one reply.
     #[dynamic(default)]
     pub loupe_trial_hunk_review: bool,
-    /// Dictate a prompt to a tab's session.
+    /// Talk to a tab: hold the session box keys over a tab's dot and speak
+    /// to that tab's session without switching to it.
     #[dynamic(default)]
     pub loupe_trial_talk_to_tab: bool,
-    /// A timeline of a session's turns.
+    /// Timeline: a strip of marks along the tab's edge for turns, tool
+    /// calls, errors and stops; a click jumps there.
     #[dynamic(default)]
     pub loupe_trial_timeline: bool,
-    /// The cost of each block of a session's output.
+    /// Block cost: each tool block shows its duration and tokens as a small
+    /// bar.
     #[dynamic(default)]
     pub loupe_trial_block_cost: bool,
-    /// Light passages of a session's output by how far they are from
-    /// Ben's voice, and rewrite them into it.
+    /// Voice light: Loupe scores each passage of a reply with an outside
+    /// scorer (`loupe_trial_voice_light_scorer_command`), colors the text by
+    /// score, and on a click asks the session to rewrite the passage
+    /// following ~/.claude/style/voice-digest.md.
     #[dynamic(default)]
     pub loupe_trial_voice_light: bool,
+    /// The scorer `loupe_trial_voice_light` keeps running as one long-lived
+    /// child process, through the shell: one JSON object per line in,
+    /// `{"id": 1, "text": "..."}`, and one per line out, the sentence spans
+    /// with their scores and bands (aidetect/README.md in
+    /// bbdaniels/personal, "Serve mode").
+    #[dynamic(default = "default_loupe_trial_voice_light_scorer_command")]
+    pub loupe_trial_voice_light_scorer_command: String,
 
     /// When true, watch the config file and reload it automatically
     /// when it is detected as changing.
@@ -1966,6 +2010,22 @@ fn default_num_alphabet() -> String {
 
 fn default_alphabet() -> String {
     "asdfqwerzxcvjklmiuopghtybn".to_string()
+}
+
+fn default_loupe_trial_verify_stop_prompt() -> String {
+    "Before you stop: check that you did what you said you would. Run the tests \
+     or commands that show it, read back what you wrote, and report what you \
+     checked, what passed and anything not done."
+        .to_string()
+}
+
+fn default_loupe_trial_handoff_threshold() -> u64 {
+    160_000
+}
+
+fn default_loupe_trial_voice_light_scorer_command() -> String {
+    "ssh imac 'cd ~/Projects/personal/aidetect && HF_HUB_OFFLINE=1 uv run score.py --serve'"
+        .to_string()
 }
 
 fn default_word_boundary() -> String {
