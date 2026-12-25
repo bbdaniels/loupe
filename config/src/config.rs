@@ -838,13 +838,23 @@ pub struct Config {
     /// sends each its card.
     #[dynamic(default)]
     pub loupe_trial_morning_open: bool,
-    /// The command `loupe_trial_morning_open` runs, through the shell, to
-    /// list the Ready cards: one JSON object per line on standard output,
-    /// `{"cwd": "...", "card": "..."}`, the directory to open the tab in and
-    /// the card's text. Empty, the default: no board is known, and nothing
-    /// opens.
-    #[dynamic(default)]
+    /// The command `loupe_trial_morning_open` runs, through the login
+    /// shell, to list the Ready cards: one JSON object per line on standard
+    /// output, `{"cwd": "...", "card": "..."}`, the directory to open the
+    /// tab in and the card's text, with `"project"` and `"title"` if known.
+    /// The default reads every project's `Tasks.md` in the vault with the
+    /// board's own parser (`~/.claude/scripts/board.py`), and gives each
+    /// card the first folder of its project's `cwds:` that exists here.
+    #[dynamic(default = "default_loupe_trial_morning_open_board_command")]
     pub loupe_trial_morning_open_board_command: String,
+    /// The command `loupe_trial_morning_open` starts in each tab it opens,
+    /// through the login shell, in the card's folder.
+    #[dynamic(default = "default_loupe_trial_morning_open_command")]
+    pub loupe_trial_morning_open_command: String,
+    /// The words `loupe_trial_morning_open` sends before each card; `{project}`
+    /// is replaced by the card's project.
+    #[dynamic(default = "default_loupe_trial_morning_open_prompt")]
+    pub loupe_trial_morning_open_prompt: String,
     /// Wire: one session's result is sent as another session's prompt,
     /// with a link drawn between their tabs.
     #[dynamic(default)]
@@ -2039,6 +2049,52 @@ fn default_loupe_trial_handoff_threshold() -> u64 {
 
 fn default_loupe_trial_handoff_command() -> String {
     "claude".to_string()
+}
+
+/// Lists the Ready cards of every project on the vault board, with the
+/// board's own parser, one JSON line each.
+const LOUPE_TRIAL_MORNING_OPEN_BOARD_PROGRAM: &str = r#"import sys, os, json
+sys.path.insert(0, os.path.expanduser("~/.claude/scripts"))
+import board
+def folder(front):
+    lines = [l.rstrip() for l in front]
+    found = []
+    for i, l in enumerate(lines):
+        if l.startswith("cwds:"):
+            found += [x.strip() for x in l[5:].strip().strip("[]").split(",") if x.strip()]
+            for m in lines[i + 1:]:
+                if not m.lstrip().startswith("- "):
+                    break
+                found.append(m.lstrip()[2:].strip())
+    for c in found:
+        c = os.path.expanduser(c.strip("\"").rstrip("*").rstrip("/"))
+        if "*" not in c and os.path.isdir(c):
+            return c
+    return ""
+for p in board.all_tasks():
+    try:
+        t = board.Tasks.load(p.parent.relative_to(board.VAULT).as_posix())
+    except Exception:
+        continue
+    for c in t.columns.get("Ready", []):
+        card = c.title + (": " + c.text if c.text else "")
+        parts = [x for m, x in c.parts() if m in board.OPEN_MARKS]
+        if parts:
+            card += " Open parts: " + "; ".join(parts) + "."
+        print(json.dumps({"project": t.project, "title": c.title, "cwd": folder(t.front), "card": card}))"#;
+
+fn default_loupe_trial_morning_open_board_command() -> String {
+    format!("python3 -c '{LOUPE_TRIAL_MORNING_OPEN_BOARD_PROGRAM}'")
+}
+
+fn default_loupe_trial_morning_open_command() -> String {
+    "claude".to_string()
+}
+
+fn default_loupe_trial_morning_open_prompt() -> String {
+    "Open a work session on the {project} project, then do this card from \
+     the Ready column of its board:"
+        .to_string()
 }
 
 fn default_loupe_trial_voice_light_scorer_command() -> String {

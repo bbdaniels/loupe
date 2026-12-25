@@ -315,25 +315,50 @@ pub type OnSpawned = Box<dyn FnOnce(anyhow::Result<PaneId>) + Send>;
 /// thread. GUI thread only.
 #[allow(dead_code)] // A hook for the features still to come.
 pub fn spawn_tab(window: MuxWindowId, tab: NewTab, on_spawned: OnSpawned) {
+    if !has_gui_window(window) {
+        on_spawned(Err(anyhow::anyhow!(
+            "mux window {window} has no GUI window"
+        )));
+        return;
+    }
+    in_window(window, None, move |ctx| ctx.spawn_tab(tab, on_spawned));
+}
+
+fn has_gui_window(window: MuxWindowId) -> bool {
+    crate::frontend::try_front_end()
+        .and_then(|f| f.gui_window_for_mux_window(window))
+        .is_some()
+}
+
+/// Calls `f` with an `ActionContext` of mux window `window`, its front pane
+/// `pane`, once the window takes it on the GUI thread: for a feature that,
+/// after a job, asks Ben a line (`read_line`) or opens a tab where an
+/// action's context is gone (morning_open). False, and `f` dropped, when the
+/// window has no GUI window. GUI thread only.
+pub fn in_window(
+    window: MuxWindowId,
+    pane: Option<PaneId>,
+    f: impl FnOnce(&mut ActionContext) + Send + 'static,
+) -> bool {
     use window::WindowOps;
     let Some(gui_window) =
         crate::frontend::try_front_end().and_then(|f| f.gui_window_for_mux_window(window))
     else {
-        on_spawned(Err(anyhow::anyhow!("mux window {window} has no GUI window")));
-        return;
+        return false;
     };
     // `Apply` takes a `Sync` closure, which a boxed `FnOnce` is not alone.
-    let job = Mutex::new(Some((tab, on_spawned)));
+    let job = Mutex::new(Some(f));
     gui_window
         .window
         .notify(crate::termwindow::TermWindowNotif::Apply(Box::new(
             move |term_window| {
                 let job = job.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some((tab, on_spawned)) = job {
-                    term_window.trial_spawn_tab(tab, on_spawned);
+                if let Some(f) = job {
+                    f(&mut ActionContext::new(term_window, pane));
                 }
             },
         )));
+    true
 }
 
 /// The mux window and tab that hold pane `pane`.
@@ -2422,7 +2447,8 @@ mod tests {
     }
 
     /// The trial settings have their defaults: the ones that name a
-    /// project's own command are empty, so nothing runs until Ben sets them.
+    /// project's own command are empty, so nothing runs until Ben sets them;
+    /// the board's listing reads the vault's board, which is one for all.
     #[test]
     fn the_trial_settings_have_sane_defaults() {
         let config = Config::default_config();
@@ -2431,7 +2457,15 @@ mod tests {
             .starts_with("Before you stop"));
         assert_eq!(config.loupe_trial_failure_feedback_test_command, "");
         assert_eq!(config.loupe_trial_handoff_threshold, 160_000);
-        assert_eq!(config.loupe_trial_morning_open_board_command, "");
+        // The board's program is one single-quoted shell word.
+        let program = config
+            .loupe_trial_morning_open_board_command
+            .strip_prefix("python3 -c 'import sys, os, json")
+            .and_then(|rest| rest.strip_suffix('\''))
+            .unwrap();
+        assert!(!program.contains('\''));
+        assert_eq!(config.loupe_trial_morning_open_command, "claude");
+        assert!(config.loupe_trial_morning_open_prompt.contains("{project}"));
         assert!(config
             .loupe_trial_voice_light_scorer_command
             .starts_with("ssh imac "));
