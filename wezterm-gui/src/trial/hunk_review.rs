@@ -365,12 +365,16 @@ pub fn reply(verdicts: &[(Hunk, Verdict)]) -> Option<String> {
 }
 
 /// The labels for the hunks on screen, given the review so far, in a pane
-/// `ncols` cells wide.
+/// `ncols` cells wide: none in a pane too narrow for the two labels side by
+/// side, and no send label in one too narrow for it beside them.
 fn marks(hunks: &[Hunk], review: &Review, ncols: usize) -> Vec<Mark> {
-    let reject_cols = ncols.saturating_sub(LABEL_WIDTH)..ncols;
-    let accept_cols = ncols.saturating_sub(2 * LABEL_WIDTH + 1)..reject_cols.start - 1;
+    if ncols < 2 * LABEL_WIDTH + 1 {
+        return vec![];
+    }
+    let reject_cols = ncols - LABEL_WIDTH..ncols;
+    let accept_cols = ncols - (2 * LABEL_WIDTH + 1)..reject_cols.start - 1;
     let send_end = accept_cols.start.saturating_sub(1);
-    let send_cols = send_end.saturating_sub(SEND_WIDTH)..send_end;
+    let send_cols = (send_end >= SEND_WIDTH).then(|| send_end - SEND_WIDTH..send_end);
     let mut marks = vec![];
     let mut last_open = None;
     for hunk in hunks {
@@ -414,7 +418,7 @@ fn marks(hunks: &[Hunk], review: &Review, ncols: usize) -> Vec<Mark> {
             });
         }
     }
-    if let Some(hunk) = last_open {
+    if let (Some(hunk), Some(send_cols)) = (last_open, send_cols) {
         if !review.verdicts.is_empty() {
             marks.push(Mark {
                 id: mark_id(hunk.key(), Label::Send),
@@ -447,13 +451,15 @@ fn read_hunks(screen: &Screen) -> (Vec<Hunk>, usize) {
 /// Sends pane `pane`'s verdicts, in place of any send of them waiting.
 fn send(pane: PaneId) {
     cancel_sends(NAME, pane, None);
-    let next = reviews().entry(pane).or_default().take_send();
+    let next = reviews().get_mut(&pane).and_then(Review::take_send);
     let Some((tag, text)) = next else {
         log::info!("Loupe hunk_review: pane {pane}: no verdicts to send");
         return;
     };
     if !send_when_idle(NAME, pane, tag, &text, Place::Last) {
-        reviews().entry(pane).or_default().on_sent(tag, false);
+        if let Some(review) = reviews().get_mut(&pane) {
+            review.on_sent(tag, false);
+        }
     }
     refresh_windows();
 }
@@ -479,7 +485,9 @@ impl Feature for HunkReview {
             "hunk_review.send" => send(pane),
             "hunk_review.clear" => {
                 cancel_sends(NAME, pane, None);
-                reviews().entry(pane).or_default().clear();
+                if let Some(review) = reviews().get_mut(&pane) {
+                    review.clear();
+                }
                 refresh_windows();
             }
             _ => {}
@@ -526,10 +534,11 @@ impl Feature for HunkReview {
                 sent.result
             );
         }
-        reviews()
-            .entry(sent.pane)
-            .or_default()
-            .on_sent(sent.prompt.tag, sent.result.is_ok());
+        // A send dropped as its pane closed comes after the pane's review
+        // is gone, and does not bring it back.
+        if let Some(review) = reviews().get_mut(&sent.pane) {
+            review.on_sent(sent.prompt.tag, sent.result.is_ok());
+        }
         refresh_windows();
     }
 
@@ -755,5 +764,22 @@ mod tests {
         let (tag, _) = review.take_send().unwrap();
         review.on_sent(tag, true);
         assert!(marks(&found, &review, 120).is_empty());
+    }
+
+    #[test]
+    fn a_narrow_pane_has_no_labels_that_do_not_fit() {
+        let found = hunks(&fixture_rows("diff"));
+        let mut review = Review::default();
+        review.toggle(&found[0], Verdict::Accept);
+        for ncols in [0, 5, LABEL_WIDTH, 2 * LABEL_WIDTH] {
+            assert!(marks(&found, &review, ncols).is_empty(), "{}", ncols);
+        }
+        // The two labels fit, the send label beside them does not.
+        let two = marks(&found, &review, 2 * LABEL_WIDTH + 1);
+        assert_eq!(two.len(), 2);
+        assert_eq!((two[0].cols.clone(), two[1].cols.clone()), (0..8, 9..17));
+        let three = marks(&found, &review, 2 * LABEL_WIDTH + 2 + SEND_WIDTH);
+        assert_eq!(three.len(), 3);
+        assert_eq!(three[2].cols, 0..SEND_WIDTH);
     }
 }
