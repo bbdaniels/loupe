@@ -1,6 +1,8 @@
 //! Talk to a tab (`loupe_trial_talk_to_tab`): Ben holds the session box keys
 //! over a tab's dot and speaks to that tab's session without switching to it
-//! (`claim_dictation` with the tab under the mouse, `send_prompt`).
+//! (`Feature::claim_dictation` taking a `DictationHold::SessionBox`, the tab
+//! under the mouse as the keys are let go, then `on_dictation` and
+//! `send_prompt`).
 //! A stub: its switch does nothing yet.
 
 use super::Feature;

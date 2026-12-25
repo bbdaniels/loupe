@@ -61,6 +61,11 @@ impl<P: FnMut(State, &str)> AskBox<P> {
         }
     }
 
+    /// The words heard so far.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// The hold is over: send the words, unless it was cancelled or nothing
     /// was heard. Once.
     pub fn end(&mut self, cancelled: bool) {

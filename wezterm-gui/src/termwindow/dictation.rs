@@ -3,7 +3,9 @@
 //! keyboard at fn down, the words go to the focused window's active pane,
 //! which the session asks for here; any key in a window, or a window losing
 //! focus, cancels, so nothing is typed after Ben's own keys. Nothing happens
-//! on other systems.
+//! on other systems. `ask_every_window` is how the session asks the windows,
+//! for the focused pane here and for a trial feature's claim on the hold
+//! (`super::trial`).
 
 impl super::TermWindow {
     /// A key went down or the window lost focus: the dictation types nothing
@@ -64,27 +66,41 @@ pub fn show_dictation_notice(
 /// None when no window is focused, or no answer came within `wait`.
 #[cfg(target_os = "macos")]
 pub fn focused_pane(wait: std::time::Duration) -> Option<(mux::pane::PaneId, ::window::Window)> {
+    ask_every_window(wait, |term_window| {
+        let window = term_window.window.clone()?;
+        term_window
+            .focused
+            .is_some()
+            .then(|| term_window.get_active_pane_or_overlay())
+            .flatten()
+            .map(|pane| (pane.pane_id(), window))
+    })
+}
+
+/// Asks every Loupe window `ask` on the GUI thread and returns the first
+/// answer that is Some; from any thread but that one. None when no window
+/// answers Some within `wait`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn ask_every_window<T: Send + 'static>(
+    wait: std::time::Duration,
+    ask: impl Fn(&mut super::TermWindow) -> Option<T> + Send + Sync + 'static,
+) -> Option<T> {
     use std::sync::mpsc::channel;
+    let ask = std::sync::Arc::new(ask);
     let (count_tx, count) = channel::<usize>();
-    let (answer_tx, answers) = channel::<Option<(mux::pane::PaneId, ::window::Window)>>();
+    let (answer_tx, answers) = channel::<Option<T>>();
     promise::spawn::spawn_into_main_thread(async move {
         use ::window::WindowOps;
         let windows = crate::frontend::front_end().gui_windows();
         count_tx.send(windows.len()).ok();
         for gui_window in windows {
             let answer_tx = answer_tx.clone();
-            let window = gui_window.window.clone();
+            let ask = std::sync::Arc::clone(&ask);
             gui_window
                 .window
                 .notify(super::TermWindowNotif::Apply(Box::new(
                     move |term_window| {
-                        let answer = term_window
-                            .focused
-                            .is_some()
-                            .then(|| term_window.get_active_pane_or_overlay())
-                            .flatten()
-                            .map(|pane| (pane.pane_id(), window));
-                        answer_tx.send(answer).ok();
+                        answer_tx.send(ask(term_window)).ok();
                     },
                 )));
         }

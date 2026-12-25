@@ -1,7 +1,8 @@
 //! Speak a passage (`loupe_trial_speak_passage`): Ben selects text in a
 //! reply, holds the dictation key and speaks; the quote and his comment are
-//! sent to the session together (`claim_dictation` with the pane's
-//! selection, `send_prompt`).
+//! sent to the session together (`Feature::claim_dictation` taking a
+//! `DictationHold::Pane` whose selection is set, then `on_dictation` and
+//! `send_prompt`).
 //! A stub: its switch does nothing yet.
 
 use super::Feature;

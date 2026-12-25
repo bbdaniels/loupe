@@ -1,7 +1,9 @@
 //! The window's side of the Loupe trial features (`crate::trial`): their
 //! actions, the line they ask Ben for, their marks over a pane and on the
-//! tabs, and clicks on those marks. Every entry here is reached only when a
-//! trial switch is on.
+//! tabs, clicks on those marks, and a trial feature's claim on a hold of fn
+//! dictation's keys. Every entry here is reached only when a trial switch is
+//! on, but for the claim's three functions, which fn dictation calls on each
+//! hold and which return at once with every switch off.
 
 use crate::panels::geometry::Grid;
 use crate::panels::to_linear;
@@ -10,7 +12,9 @@ use crate::tabbar::TabBarItem;
 use crate::termwindow::box_model::{ComputedElement, ComputedElementContent};
 use crate::termwindow::{TermWindow, UIItem, UIItemType};
 use crate::spawn::SpawnWhere;
-use crate::trial::{ActionContext, Hit, MarkStyle, NewTab, OnSpawned};
+use crate::trial::{
+    ActionContext, DictationClaim, DictationHold, Hit, MarkStyle, NewTab, OnSpawned,
+};
 use ::window::{CursorIcon, MouseEventKind as WMEK, MousePress, RectF, WindowOps};
 use config::keyassignment::SpawnCommand;
 use config::TermConfig;
@@ -18,6 +22,7 @@ use mux::pane::PaneId;
 use mux::tab::{PositionedPane, TabId};
 use mux::Mux;
 use std::sync::Arc;
+use std::time::Duration;
 use wezterm_term::StableRowIndex;
 
 impl TermWindow {
@@ -106,6 +111,47 @@ impl TermWindow {
             on_line(line);
         })
         .detach();
+    }
+
+    /// The tab under the mouse in this window's tab bar, or under one of
+    /// its trial tab marks; None when the mouse is elsewhere or outside the
+    /// window.
+    pub(crate) fn trial_hovered_tab(&self) -> Option<TabId> {
+        self.current_mouse_event.as_ref()?;
+        match &self.last_ui_item.as_ref()?.item_type {
+            UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. }) => Mux::get()
+                .get_window(self.mux_window_id)?
+                .get_tab_at_idx(*tab_idx)
+                .map(|tab| tab.tab_id()),
+            UIItemType::Trial(Hit {
+                tab: Some(tab),
+                pane: None,
+                ..
+            }) => Some(*tab),
+            _ => None,
+        }
+    }
+
+    /// The claim on a hold of the dictation keys over pane `pane_id`, with
+    /// the text selected in it.
+    fn trial_claim_pane_dictation(&self, pane_id: PaneId) -> Option<DictationClaim> {
+        let pane = Mux::get().get_pane(pane_id)?;
+        let selection = Some(self.selection_text(&pane)).filter(|text| !text.is_empty());
+        crate::trial::claim_dictation(
+            &self.config,
+            DictationHold::Pane {
+                pane: pane_id,
+                selection,
+            },
+        )
+    }
+
+    /// The claim on a let go of the session box keys over the tab under the
+    /// mouse in this window.
+    fn trial_claim_session_box_dictation(&self) -> Option<DictationClaim> {
+        let tab = self.trial_hovered_tab()?;
+        let panes = crate::trial::panes_of_tab(tab);
+        crate::trial::claim_dictation(&self.config, DictationHold::SessionBox { tab, panes })
     }
 
     /// Redraws after a trial feature's marks or badges changed.
@@ -278,4 +324,52 @@ fn collect_all_tab_rects(element: &ComputedElement, out: &mut Vec<(usize, RectF)
             collect_all_tab_rects(kid, out);
         }
     }
+}
+
+/// The claim of a trial feature on a hold of fn, or right Option, over pane
+/// `pane_id` of `window`, asked on the GUI thread; from fn dictation's
+/// session thread. None at once with every trial switch off, and when no
+/// feature takes the hold or no answer came within `wait`: the words are
+/// then typed into the pane as before.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn claim_pane_dictation(
+    window: &::window::Window,
+    pane_id: PaneId,
+    wait: Duration,
+) -> Option<DictationClaim> {
+    if !crate::trial::any_on(&config::configuration()) {
+        return None;
+    }
+    let (answer_tx, answer) = std::sync::mpsc::channel();
+    window.notify(super::TermWindowNotif::Apply(Box::new(move |term_window| {
+        answer_tx
+            .send(term_window.trial_claim_pane_dictation(pane_id))
+            .ok();
+    })));
+    answer.recv_timeout(wait).ok().flatten()
+}
+
+/// The claim of a trial feature on the session box keys let go over a tab
+/// in any Loupe window, asked of every window on the GUI thread; from fn
+/// dictation's session thread. None at once with every trial switch off,
+/// and when no feature takes the hold or no answer came within `wait`: the
+/// session box then sends the words as before.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn claim_session_box_dictation(wait: Duration) -> Option<DictationClaim> {
+    if !crate::trial::any_on(&config::configuration()) {
+        return None;
+    }
+    super::dictation::ask_every_window(wait, |term_window| {
+        term_window.trial_claim_session_box_dictation()
+    })
+}
+
+/// Hands the final words of claimed hold `claim` to its feature on the GUI
+/// thread (`crate::trial::dictated`); from any thread.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn deliver_dictation(claim: DictationClaim, text: String) {
+    promise::spawn::spawn_into_main_thread(async move {
+        crate::trial::dictated(&config::configuration(), &claim, &text);
+    })
+    .detach();
 }

@@ -132,11 +132,29 @@ pub fn start(
         };
         shared.timing.log(format_args!("sink ready"));
         let result = run(&mut sink, capture, &keyterms, &commands, &shared, &mut light);
+        let finished = !(shared.cancelled() || result.is_err());
         match &mut sink {
-            Sink::Ask(ask_box) => ask_box.end(shared.cancelled() || result.is_err()),
+            // A trial feature may take the words of a hold let go over a
+            // tab (crate::trial::DictationHold::SessionBox); the box then
+            // closes without sending. With every trial switch off nothing
+            // is asked and the box sends as before.
+            Sink::Ask(ask_box) => match finished
+                .then(|| crate::termwindow::claim_session_box_dictation(FOCUSED_PANE_WAIT))
+                .flatten()
+            {
+                Some(claim) => {
+                    let text = ask_box.text().to_string();
+                    ask_box.end(true);
+                    crate::termwindow::deliver_dictation(claim, text);
+                }
+                None => ask_box.end(!finished),
+            },
             // Right Command joined and the words never reached the box,
             // which everywhere.rs opened at the key: close it.
             _ if shared.asking() => post_ask(ask::State::Cancelled, ""),
+            Sink::Claimed { claim, heard } if finished => {
+                crate::termwindow::deliver_dictation(claim.clone(), heard.clone());
+            }
             _ => {}
         }
         match result {
@@ -211,13 +229,33 @@ enum Sink {
     /// The session box under LoupeHUD's menu bar gem (ask.rs): the pair of
     /// right Option and right Command. Nothing is typed.
     Ask(ask::AskBox<fn(ask::State, &str)>),
+    /// Loupe's active pane at fn down, when a trial feature took the hold
+    /// (crate::trial::DictationHold::Pane): nothing is typed, and at the
+    /// end the words heard go to the feature.
+    Claimed {
+        claim: crate::trial::DictationClaim,
+        heard: String,
+    },
 }
 
 impl Sink {
     fn for_target(target: Target, focus_at_press: Option<i32>) -> Option<Self> {
         match target {
-            Target::Pane => crate::termwindow::focused_pane(FOCUSED_PANE_WAIT)
-                .map(|(pane_id, window)| Self::Pane { pane_id, window }),
+            Target::Pane => crate::termwindow::focused_pane(FOCUSED_PANE_WAIT).map(
+                |(pane_id, window)| {
+                    match crate::termwindow::claim_pane_dictation(
+                        &window,
+                        pane_id,
+                        FOCUSED_PANE_WAIT,
+                    ) {
+                        Some(claim) => Self::Claimed {
+                            claim,
+                            heard: String::new(),
+                        },
+                        None => Self::Pane { pane_id, window },
+                    }
+                },
+            ),
             Target::App(_) => Some(Self::App(AppSink::new(
                 focus_at_press,
                 everywhere::EventPoster::new(),
@@ -235,7 +273,7 @@ impl Sink {
             Self::Pane { pane_id, window } => {
                 crate::termwindow::show_dictation_notice(window, *pane_id, message)
             }
-            Self::App(_) | Self::Ask(_) => everywhere::notice(message),
+            Self::App(_) | Self::Ask(_) | Self::Claimed { .. } => everywhere::notice(message),
         }
     }
 
@@ -278,6 +316,11 @@ impl Sink {
             Self::Pane { pane_id, .. } => {
                 *typed = wanted.to_string();
                 type_into_pane(*pane_id, cancelled, edit, timing);
+                None
+            }
+            Self::Claimed { heard, .. } => {
+                *heard = wanted.to_string();
+                *typed = wanted.to_string();
                 None
             }
             Self::App(app) => {

@@ -112,6 +112,18 @@ pub trait Feature: Sync {
 
     /// What became of a prompt it gave `send_when_idle`.
     fn on_sent(&self, _sent: &Sent) {}
+
+    /// Whether it takes a hold of the dictation keys made over `hold`. The
+    /// words of a hold taken are neither typed into the pane nor sent from
+    /// the session box: they go to `on_dictation`. The first feature, in
+    /// `FEATURES` order, that takes a hold has it.
+    fn claim_dictation(&self, _hold: &DictationHold) -> bool {
+        false
+    }
+
+    /// The final words of a hold it took, trimmed and not empty; not called
+    /// for a hold that was cancelled, failed, or heard nothing.
+    fn on_dictation(&self, _hold: &DictationHold, _text: &str) {}
 }
 
 /// Every feature, in the order their hooks are called.
@@ -233,6 +245,14 @@ impl<'a> ActionContext<'a> {
     #[allow(dead_code)] // A hook for the features still to come.
     pub fn scroll_to_row(&mut self, pane: PaneId, row: StableRowIndex) {
         self.term_window.trial_scroll_to_row(pane, row);
+    }
+
+    /// The tab under the mouse in this window's tab bar, or under one of its
+    /// tab marks: where Ben points at a tab's dot. `None` when the mouse is
+    /// elsewhere or outside the window.
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn hovered_tab(&self) -> Option<TabId> {
+        self.term_window.trial_hovered_tab()
     }
 
     /// The text Ben has selected in pane `pane`, `None` when nothing is.
@@ -1586,6 +1606,76 @@ impl TranscriptFile {
     }
 }
 
+// ---------------------------------------------------------------- Dictation
+
+/// What a hold of the dictation keys was made over, as a feature is asked
+/// whether it takes the hold (`Feature::claim_dictation`). fn dictation is
+/// macOS only (`crate::dictation`), and asks here only while a trial switch
+/// is on; with every switch off, or no feature taking the hold, its words
+/// are typed or sent exactly as before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DictationHold {
+    /// fn, or right Option, held while Loupe had the keyboard: the focused
+    /// window's active pane, asked at the press, and the text selected in
+    /// it then, `None` when nothing was.
+    Pane {
+        pane: PaneId,
+        selection: Option<String>,
+    },
+    /// The session box keys, right Option with right Command, let go with
+    /// the mouse over a tab in a Loupe window's tab bar: that tab, and its
+    /// panes with the active pane first. A tab's dot is drawn inside its
+    /// title by Ben's WezTerm configuration, at a place this code cannot
+    /// know, so the whole tab counts as its dot (`hovered_tab`).
+    SessionBox { tab: TabId, panes: Vec<PaneId> },
+}
+
+/// A hold a feature took: the feature's name and what the hold was over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DictationClaim {
+    pub feature: &'static str,
+    pub hold: DictationHold,
+}
+
+/// The first of `features` that takes a hold over `hold`.
+fn claimant<'a>(
+    mut features: impl Iterator<Item = &'a dyn Feature>,
+    hold: &DictationHold,
+) -> Option<&'a dyn Feature> {
+    features.find(|feature| feature.claim_dictation(hold))
+}
+
+/// The claim on a hold over `hold`, when a feature whose switch is on takes
+/// it; `None` with every switch off. On the GUI thread.
+pub fn claim_dictation(config: &Config, hold: DictationHold) -> Option<DictationClaim> {
+    let feature = claimant(enabled(config), &hold)?;
+    Some(DictationClaim {
+        feature: feature.name(),
+        hold,
+    })
+}
+
+/// Hands the final words of a claimed hold to the feature that took it,
+/// unless its switch went off meanwhile or `text` is only spaces. On the
+/// GUI thread.
+pub fn dictated(config: &Config, claim: &DictationClaim, text: &str) {
+    hand_dictation(enabled(config), claim, text);
+}
+
+fn hand_dictation<'a>(
+    mut features: impl Iterator<Item = &'a dyn Feature>,
+    claim: &DictationClaim,
+    text: &str,
+) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if let Some(feature) = features.find(|feature| feature.name() == claim.feature) {
+        feature.on_dictation(&claim.hold, text);
+    }
+}
+
 // ---------------------------------------------------------------- Jobs
 
 /// Runs `job` on a thread of its own and then calls `on_done` with what it
@@ -2390,5 +2480,94 @@ mod tests {
         assert_eq!(screen.prompt_box(), PromptBox::Holds("draft".into()));
         let screen = Screen::from_rows(vec![row("● Done.", 30)], 30, &[]);
         assert_eq!(screen.prompt_box(), PromptBox::Absent);
+    }
+
+    /// A feature for the dictation tests: it takes holds over a selection
+    /// (`Selections`) or over any tab (`Tabs`), and keeps the words it is
+    /// handed.
+    struct Taker {
+        name: &'static str,
+        tabs: bool,
+        heard: Mutex<Vec<(DictationHold, String)>>,
+    }
+
+    impl Taker {
+        fn new(name: &'static str, tabs: bool) -> Self {
+            Self {
+                name,
+                tabs,
+                heard: Mutex::new(vec![]),
+            }
+        }
+    }
+
+    impl Feature for Taker {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn enabled(&self, _config: &Config) -> bool {
+            true
+        }
+        fn claim_dictation(&self, hold: &DictationHold) -> bool {
+            match hold {
+                DictationHold::Pane { selection, .. } => !self.tabs && selection.is_some(),
+                DictationHold::SessionBox { .. } => self.tabs,
+            }
+        }
+        fn on_dictation(&self, hold: &DictationHold, text: &str) {
+            self.heard
+                .lock()
+                .unwrap()
+                .push((hold.clone(), text.to_string()));
+        }
+    }
+
+    #[test]
+    fn a_hold_goes_to_the_first_feature_that_takes_it() {
+        let passage = Taker::new("speak_passage", false);
+        let tab = Taker::new("talk_to_tab", true);
+        let features: [&dyn Feature; 2] = [&passage, &tab];
+        let plain = DictationHold::Pane {
+            pane: 3,
+            selection: None,
+        };
+        let quoted = DictationHold::Pane {
+            pane: 3,
+            selection: Some("a passage".into()),
+        };
+        let over_tab = DictationHold::SessionBox {
+            tab: 2,
+            panes: vec![5],
+        };
+        assert!(claimant(features.iter().copied(), &plain).is_none());
+        let name = |hold| claimant(features.iter().copied(), hold).map(|f| f.name());
+        assert_eq!(name(&quoted), Some("speak_passage"));
+        assert_eq!(name(&over_tab), Some("talk_to_tab"));
+        // With no feature on, nothing takes a hold and dictation is as before.
+        assert!(claimant(std::iter::empty(), &quoted).is_none());
+        assert!(claim_dictation(&Config::default_config(), quoted).is_none());
+    }
+
+    #[test]
+    fn the_words_of_a_hold_go_to_its_taker_trimmed_and_never_empty() {
+        let passage = Taker::new("speak_passage", false);
+        let tab = Taker::new("talk_to_tab", true);
+        let features: [&dyn Feature; 2] = [&passage, &tab];
+        let claim = DictationClaim {
+            feature: "talk_to_tab",
+            hold: DictationHold::SessionBox {
+                tab: 2,
+                panes: vec![5],
+            },
+        };
+        hand_dictation(features.iter().copied(), &claim, "  ");
+        hand_dictation(features.iter().copied(), &claim, " run the tests \n");
+        // A taker whose switch went off is not among the features.
+        hand_dictation(features[..1].iter().copied(), &claim, "lost");
+        assert!(passage.heard.lock().unwrap().is_empty());
+        assert_eq!(
+            *tab.heard.lock().unwrap(),
+            vec![(claim.hold.clone(), "run the tests".to_string())]
+        );
     }
 }

@@ -88,6 +88,8 @@ pub mod resize;
 mod selection;
 pub mod spawn;
 mod trial;
+#[cfg(target_os = "macos")]
+pub use trial::{claim_pane_dictation, claim_session_box_dictation, deliver_dictation};
 pub mod webgpu;
 use crate::spawn::SpawnWhere;
 use prevcursor::PrevCursorPos;
