@@ -9,31 +9,71 @@ use crate::quad::TripleLayerQuadAllocator;
 use crate::tabbar::TabBarItem;
 use crate::termwindow::box_model::{ComputedElement, ComputedElementContent};
 use crate::termwindow::{TermWindow, UIItem, UIItemType};
-use crate::trial::{ActionContext, Hit, MarkStyle};
+use crate::spawn::SpawnWhere;
+use crate::trial::{ActionContext, Hit, MarkStyle, NewTab, OnSpawned};
 use ::window::{CursorIcon, MouseEventKind as WMEK, MousePress, RectF, WindowOps};
+use config::keyassignment::SpawnCommand;
+use config::TermConfig;
+use mux::pane::PaneId;
 use mux::tab::{PositionedPane, TabId};
 use mux::Mux;
+use std::sync::Arc;
+use wezterm_term::StableRowIndex;
 
 impl TermWindow {
-    /// The window's front pane and its tab: the active pane of the active
-    /// tab, under any overlay.
-    fn trial_front(&self) -> (Option<mux::pane::PaneId>, Option<TabId>) {
-        let mux = Mux::get();
-        match mux.get_active_tab_for_window(self.mux_window_id) {
-            Some(tab) => (
-                tab.get_active_pane().map(|pane| pane.pane_id()),
-                Some(tab.tab_id()),
-            ),
-            None => (None, None),
-        }
+    /// The window's front pane: the active pane of the active tab, under
+    /// any overlay.
+    fn trial_front(&self) -> Option<PaneId> {
+        Mux::get()
+            .get_active_tab_for_window(self.mux_window_id)
+            .and_then(|tab| tab.get_active_pane())
+            .map(|pane| pane.pane_id())
     }
 
     /// `KeyAssignment::LoupeTrial(name)`.
     pub(crate) fn perform_trial_action(&mut self, name: &str) {
         let config = self.config.clone();
-        let (pane, tab) = self.trial_front();
-        let mut ctx = ActionContext::new(self, pane, tab);
+        let pane = self.trial_front();
+        let mut ctx = ActionContext::new(self, pane);
         crate::trial::perform(&config, name, &mut ctx);
+    }
+
+    /// Opens `tab` as a new tab of this window, made active, with this
+    /// window's size and configuration, as Ben's own new tab is; calls
+    /// `on_spawned` on the GUI thread with its pane.
+    pub(crate) fn trial_spawn_tab(&mut self, tab: NewTab, on_spawned: OnSpawned) {
+        let spawn = SpawnCommand {
+            cwd: tab.cwd.map(Into::into),
+            args: tab.args,
+            ..SpawnCommand::default()
+        };
+        let size = self.terminal_size;
+        let term_config = Arc::new(TermConfig::with_config(self.config.clone()));
+        let window = self.mux_window_id;
+        promise::spawn::spawn(async move {
+            let spawned = crate::spawn::spawn_command_internal(
+                spawn,
+                SpawnWhere::NewTab,
+                size,
+                Some(window),
+                term_config,
+            )
+            .await;
+            on_spawned(spawned);
+        })
+        .detach();
+    }
+
+    /// Scrolls pane `pane_id` so that scrollback row `row` shows a third of
+    /// the way down, or back to the bottom when the row is on the live
+    /// screen (`set_viewport` drops out of scrollback there).
+    pub(crate) fn trial_scroll_to_row(&mut self, pane_id: PaneId, row: StableRowIndex) {
+        let Some(pane) = Mux::get().get_pane(pane_id) else {
+            return;
+        };
+        let dims = pane.get_dimensions();
+        let top = row - (dims.viewport_rows / 3) as StableRowIndex;
+        self.set_viewport(pane_id, Some(top), dims);
     }
 
     /// Asks for one line in an overlay over the active tab and calls
@@ -85,10 +125,8 @@ impl TermWindow {
     ) {
         if let WMEK::Press(MousePress::Left) = event.kind {
             let config = self.config.clone();
-            let (front, front_tab) = self.trial_front();
-            let pane = hit.pane.or(front);
-            let tab = hit.tab.or(front_tab);
-            let mut ctx = ActionContext::new(self, pane, tab);
+            let pane = hit.pane.or_else(|| self.trial_front());
+            let mut ctx = ActionContext::new(self, pane);
             crate::trial::click(&config, &hit, &mut ctx);
         }
         context.set_cursor(Some(CursorIcon::Pointer));

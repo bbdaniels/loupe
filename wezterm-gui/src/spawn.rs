@@ -3,6 +3,7 @@ use config::keyassignment::SpawnCommand;
 use config::TermConfig;
 use mux::activity::Activity;
 use mux::domain::SplitSource;
+use mux::pane::PaneId;
 use mux::tab::SplitRequest;
 use mux::window::WindowId as MuxWindowId;
 use mux::Mux;
@@ -42,7 +43,7 @@ pub async fn spawn_command_internal(
     size: TerminalSize,
     src_window_id: Option<MuxWindowId>,
     term_config: Arc<TermConfig>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PaneId> {
     let mux = Mux::get();
     let activity = Activity::new();
 
@@ -92,7 +93,7 @@ pub async fn spawn_command_internal(
 
     let workspace = mux.active_workspace().clone();
 
-    match spawn_where {
+    let pane_id = match spawn_where {
         SpawnWhere::SplitPane(direction) => {
             let src_window_id = match src_window_id {
                 Some(id) => id,
@@ -118,6 +119,7 @@ pub async fn spawn_command_internal(
                     .await
                     .context("split_pane")?;
                 pane.set_config(term_config);
+                pane.pane_id()
             } else {
                 bail!("there is no active tab while splitting pane!?");
             }
@@ -146,10 +148,11 @@ pub async fn spawn_command_internal(
             if Some(window_id) == src_window_id {
                 pane.set_config(term_config);
             }
+            pane.pane_id()
         }
     };
 
     drop(activity);
 
-    Ok(())
+    Ok(pane_id)
 }

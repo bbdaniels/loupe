@@ -49,6 +49,7 @@ use config::keyassignment::KeyAssignment;
 use config::Config;
 use mux::pane::{Pane, PaneId};
 use mux::tab::TabId;
+use mux::window::WindowId as MuxWindowId;
 use mux::Mux;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -196,23 +197,13 @@ pub fn perform(config: &Config, name: &str, ctx: &mut ActionContext) {
 pub struct ActionContext<'a> {
     term_window: &'a mut crate::TermWindow,
     /// The window's front pane: the active pane of its active tab, under any
-    /// overlay.
+    /// overlay; for a click on a pane mark, that mark's pane.
     pub pane: Option<PaneId>,
-    #[allow(dead_code)] // For the features still to come.
-    pub tab: Option<TabId>,
 }
 
 impl<'a> ActionContext<'a> {
-    pub(crate) fn new(
-        term_window: &'a mut crate::TermWindow,
-        pane: Option<PaneId>,
-        tab: Option<TabId>,
-    ) -> Self {
-        Self {
-            term_window,
-            pane,
-            tab,
-        }
+    pub(crate) fn new(term_window: &'a mut crate::TermWindow, pane: Option<PaneId>) -> Self {
+        Self { term_window, pane }
     }
 
     /// Asks Ben for one line in an overlay over the active tab, then calls
@@ -229,6 +220,131 @@ impl<'a> ActionContext<'a> {
             Box::new(on_line),
         );
     }
+
+    /// Opens a new tab in this window, as `spawn_tab` does.
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn spawn_tab(&mut self, tab: NewTab, on_spawned: OnSpawned) {
+        self.term_window.trial_spawn_tab(tab, on_spawned);
+    }
+
+    /// Scrolls pane `pane` so that row `row` of its scrollback shows a third
+    /// of the way down the screen, or returns to the bottom when the row is
+    /// on the live screen.
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn scroll_to_row(&mut self, pane: PaneId, row: StableRowIndex) {
+        self.term_window.trial_scroll_to_row(pane, row);
+    }
+
+    /// The text Ben has selected in pane `pane`, `None` when nothing is.
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn selection_text(&self, pane: PaneId) -> Option<String> {
+        let pane = live_pane(pane)?;
+        Some(self.term_window.selection_text(&pane)).filter(|text| !text.is_empty())
+    }
+}
+
+/// A tab for `spawn_tab` to open: its working directory and its command, the
+/// default shell when `args` is `None`.
+#[allow(dead_code)] // A hook for the features still to come.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewTab {
+    pub cwd: Option<String>,
+    pub args: Option<Vec<String>>,
+}
+
+/// What `spawn_tab` calls on the GUI thread once the tab is open, with its
+/// pane, or the reason it could not open.
+#[allow(dead_code)] // A hook for the features still to come.
+pub type OnSpawned = Box<dyn FnOnce(anyhow::Result<PaneId>) + Send>;
+
+/// Opens `tab` as a new tab of mux window `window`, made the active tab
+/// there, as Ben's own new tab is (`spawn_command_internal`, with the
+/// window's size and configuration). `on_spawned` is called on the GUI
+/// thread. GUI thread only.
+#[allow(dead_code)] // A hook for the features still to come.
+pub fn spawn_tab(window: MuxWindowId, tab: NewTab, on_spawned: OnSpawned) {
+    use window::WindowOps;
+    let Some(gui_window) =
+        crate::frontend::try_front_end().and_then(|f| f.gui_window_for_mux_window(window))
+    else {
+        on_spawned(Err(anyhow::anyhow!("mux window {window} has no GUI window")));
+        return;
+    };
+    // `Apply` takes a `Sync` closure, which a boxed `FnOnce` is not alone.
+    let job = Mutex::new(Some((tab, on_spawned)));
+    gui_window
+        .window
+        .notify(crate::termwindow::TermWindowNotif::Apply(Box::new(
+            move |term_window| {
+                let job = job.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((tab, on_spawned)) = job {
+                    term_window.trial_spawn_tab(tab, on_spawned);
+                }
+            },
+        )));
+}
+
+/// The mux window and tab that hold pane `pane`.
+#[allow(dead_code)] // A hook for the features still to come.
+pub fn window_and_tab_of_pane(pane: PaneId) -> Option<(MuxWindowId, TabId)> {
+    Mux::try_get()?
+        .resolve_pane_id(pane)
+        .map(|(_domain, window, tab)| (window, tab))
+}
+
+/// The mux window of the first GUI window, for a feature that opens tabs on
+/// its own (morning_open). GUI thread only.
+#[allow(dead_code)] // A hook for the features still to come.
+pub fn first_window() -> Option<MuxWindowId> {
+    crate::frontend::try_front_end()?
+        .gui_windows()
+        .first()
+        .map(|w| w.mux_window_id)
+}
+
+/// Makes tab `tab` the active tab of its window, with its active pane
+/// focused; the window itself is not raised. GUI thread only.
+#[allow(dead_code)] // A hook for the features still to come.
+pub fn activate_tab(tab: TabId) -> anyhow::Result<()> {
+    let mux = Mux::try_get().ok_or_else(|| anyhow::anyhow!("no mux"))?;
+    let pane = mux
+        .get_tab(tab)
+        .and_then(|tab| tab.get_active_pane())
+        .ok_or_else(|| anyhow::anyhow!("tab {tab} has no pane"))?;
+    mux.focus_pane_and_containing_tab(pane.pane_id())?;
+    refresh_windows();
+    Ok(())
+}
+
+/// The scrollback rows of pane `pane` whose text holds `needle`, compared
+/// with all whitespace squashed out (`squash`), oldest first;
+/// a wrapped line counts as the row it starts on. For a feature that jumps
+/// to a turn by its prompt's text (timeline). A needle split across a wrap
+/// is found only where the wrapped line holds it whole.
+#[allow(dead_code)] // A hook for the features still to come.
+pub fn rows_holding(pane: &dyn Pane, needle: &str) -> Vec<StableRowIndex> {
+    let dims = pane.get_dimensions();
+    let end = dims.physical_top + dims.viewport_rows as StableRowIndex;
+    let lines = pane.get_logical_lines(dims.scrollback_top..end);
+    let texts: Vec<(StableRowIndex, String)> = lines
+        .iter()
+        .map(|line| (line.first_row, line.logical.as_str().to_string()))
+        .collect();
+    rows_holding_in(&texts, needle)
+}
+
+#[allow(dead_code)] // A hook for the features still to come.
+fn rows_holding_in(lines: &[(StableRowIndex, String)], needle: &str) -> Vec<StableRowIndex> {
+    let squash_str = |s: &str| squash(&s.chars().collect::<Vec<_>>());
+    let needle = squash_str(needle);
+    if needle.is_empty() {
+        return vec![];
+    }
+    lines
+        .iter()
+        .filter(|(_, text)| squash_str(text).contains(&needle))
+        .map(|(row, _)| *row)
+        .collect()
 }
 
 /// Redraws the tab bar and panes of every window, after a feature's marks or
@@ -1144,6 +1260,20 @@ mod tests {
         assert!(palette_actions(&config).is_empty());
         assert!(pane_marks(&config, 1).is_empty());
         assert!(tab_badges(&config, 1, &[1]).is_empty());
+    }
+
+    #[test]
+    fn rows_are_found_by_their_text_without_its_spaces() {
+        let lines = vec![
+            (-40, "❯ run the tests".to_string()),
+            (-38, "● Bash(cargo test)".to_string()),
+            (-30, "❯ run   the tests again".to_string()),
+            (2, "❯ runthe tests".to_string()),
+        ];
+        assert_eq!(rows_holding_in(&lines, "run the tests"), vec![-40, -30, 2]);
+        assert_eq!(rows_holding_in(&lines, "Bash(cargo"), vec![-38]);
+        assert!(rows_holding_in(&lines, "  ").is_empty());
+        assert!(rows_holding_in(&lines, "nowhere").is_empty());
     }
 
     /// The trial settings have their defaults: the ones that name a
