@@ -30,6 +30,7 @@ use crate::panels::PanelKind;
 use chrono::{DateTime, Utc};
 use config::Config;
 use mux::pane::PaneId;
+use std::sync::{Arc, Mutex};
 
 pub struct BlockCost;
 pub static FEATURE: BlockCost = BlockCost;
@@ -397,18 +398,79 @@ fn block_marks(id: u64, row: usize, end: usize, ncols: usize, cost: &Cost) -> Ve
 }
 
 /// The marks of every block of `blocks` that matches a call of `t`.
+#[cfg(test)]
 pub fn marks(blocks: &[Block], t: &Transcript, ncols: usize, now: DateTime<Utc>) -> Vec<Mark> {
-    match_blocks(blocks, t)
-        .into_iter()
+    marks_matched(blocks, t, &match_blocks(blocks, t), ncols, now)
+}
+
+/// The marks of the blocks of `blocks` matched to calls of `t` as
+/// `matched` (`match_blocks`).
+fn marks_matched(
+    blocks: &[Block],
+    t: &Transcript,
+    matched: &[(usize, Vec<usize>)],
+    ncols: usize,
+    now: DateTime<Utc>,
+) -> Vec<Mark> {
+    matched
+        .iter()
         .flat_map(|(b, calls)| {
-            let block = &blocks[b];
-            block_marks(b as u64, block.row, block.end, ncols, &cost(t, &calls, now))
+            let block = &blocks[*b];
+            block_marks(*b as u64, block.row, block.end, ncols, &cost(t, calls, now))
         })
         .collect()
 }
 
 /// The tool blocks on each pane's screen, with its width.
-static BLOCKS: ScreenCache<(Vec<Block>, usize)> = ScreenCache::new();
+static BLOCKS: ScreenCache<(Arc<Vec<Block>>, usize)> = ScreenCache::new();
+
+/// The calls a pane's blocks were last matched to, with the blocks and the
+/// transcript they were matched from.
+struct Matched {
+    pane: PaneId,
+    blocks: Arc<Vec<Block>>,
+    from: Arc<Transcript>,
+    calls: Arc<Vec<(usize, Vec<usize>)>>,
+}
+
+/// The matches of each pane, kept until its screen changes or its
+/// transcript is read further, so a paint does not match the blocks again.
+static MATCHED: Mutex<Vec<Matched>> = Mutex::new(Vec::new());
+
+/// The calls `blocks` show of `t` for pane `pane`, from `kept` when they
+/// were matched from these blocks and this transcript, else matched by
+/// `work_out` and kept.
+fn matched_in(
+    kept: &mut Vec<Matched>,
+    pane: PaneId,
+    blocks: &Arc<Vec<Block>>,
+    t: &Arc<Transcript>,
+    work_out: impl FnOnce() -> Vec<(usize, Vec<usize>)>,
+) -> Arc<Vec<(usize, Vec<usize>)>> {
+    if let Some(m) = kept.iter().find(|m| m.pane == pane) {
+        if Arc::ptr_eq(&m.blocks, blocks) && Arc::ptr_eq(&m.from, t) {
+            return m.calls.clone();
+        }
+    }
+    let calls = Arc::new(work_out());
+    kept.retain(|m| m.pane != pane);
+    kept.push(Matched {
+        pane,
+        blocks: blocks.clone(),
+        from: t.clone(),
+        calls: calls.clone(),
+    });
+    calls
+}
+
+fn matched(
+    pane: PaneId,
+    blocks: &Arc<Vec<Block>>,
+    t: &Arc<Transcript>,
+) -> Arc<Vec<(usize, Vec<usize>)>> {
+    let mut kept = MATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    matched_in(&mut kept, pane, blocks, t, || match_blocks(blocks, t))
+}
 
 impl Feature for BlockCost {
     fn name(&self) -> &'static str {
@@ -421,6 +483,10 @@ impl Feature for BlockCost {
 
     fn on_pane_closed(&self, pane: PaneId) {
         BLOCKS.forget(pane);
+        MATCHED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.pane != pane);
     }
 
     fn pane_marks(&self, pane: PaneId) -> Vec<Mark> {
@@ -430,11 +496,13 @@ impl Feature for BlockCost {
         let Some(transcript) = pane_transcript(pane) else {
             return vec![];
         };
-        let Some((blocks, ncols)) = BLOCKS.get(pane, |screen| (blocks_on(screen), screen.ncols))
+        let Some((blocks, ncols)) =
+            BLOCKS.get(pane, |screen| (Arc::new(blocks_on(screen)), screen.ncols))
         else {
             return vec![];
         };
-        marks(&blocks, &transcript, ncols, Utc::now())
+        let calls = matched(pane, &blocks, &transcript);
+        marks_matched(&blocks, &transcript, &calls, ncols, Utc::now())
     }
 }
 
@@ -816,5 +884,34 @@ mod tests {
                 (22, "1.0s · 300 tok".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn the_blocks_are_matched_again_only_when_the_screen_or_the_transcript_changed() {
+        let t = Arc::new(diff_session());
+        let blocks = Arc::new(blocks_on(&screen("diff")));
+        let mut kept = vec![];
+        let mut works = 0;
+        let mut get = |kept: &mut Vec<Matched>, pane, b: &Arc<Vec<Block>>, t: &Arc<Transcript>| {
+            matched_in(kept, pane, b, t, || {
+                works += 1;
+                match_blocks(b, t)
+            })
+        };
+        let first = get(&mut kept, 1, &blocks, &t);
+        assert_eq!(*first, match_blocks(&blocks, &t));
+        get(&mut kept, 1, &blocks, &t);
+        assert_eq!(kept.len(), 1);
+        get(&mut kept, 1, &Arc::new(blocks_on(&screen("diff"))), &t);
+        get(&mut kept, 1, &blocks, &Arc::new(diff_session()));
+        get(&mut kept, 2, &blocks, &t);
+        assert_eq!(kept.len(), 2);
+        drop(get);
+        assert_eq!(
+            works, 4,
+            "matched once, then for a new screen, a new read and a new pane"
+        );
+        let drawn = marks_matched(&blocks, &t, &first, 120, now());
+        assert_eq!(drawn, marks(&blocks, &t, 120, now()));
     }
 }
