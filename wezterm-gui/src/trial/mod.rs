@@ -989,6 +989,7 @@ const RESEND_AFTER: Duration = Duration::from_secs(45);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
     /// Before every prompt waiting, as a check on a finished turn must.
+    #[allow(dead_code)] // For verify_stop, still to come.
     First,
     /// After every prompt waiting, as a queued prompt does.
     Last,
@@ -1249,6 +1250,332 @@ fn drain_outbox(config: &Config, closed: &[PaneId], now: Instant) {
     }
 }
 
+// ---------------------------------------------------------------- Jobs
+
+/// Runs `job` on a thread of its own and then calls `on_done` with what it
+/// returned on the GUI thread, so that a slow job (a test run, a board
+/// listing, a transcript read) does not hold up the window.
+#[allow(dead_code)] // A hook for the features still to come.
+pub fn run_job<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    on_done: impl FnOnce(T) + Send + 'static,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("loupe trial job".to_string())
+        .spawn(move || {
+            let result = job();
+            promise::spawn::spawn_into_main_thread(async move { on_done(result) }).detach();
+        });
+    if let Err(err) = spawned {
+        log::error!("Loupe trial: cannot start a job thread: {err:#}");
+    }
+}
+
+/// What a command printed, and how it ended: `status` is its exit code,
+/// `None` when a signal ended it or it was killed at its time limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub status: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+impl CommandOutput {
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn success(&self) -> bool {
+        self.status == Some(0) && !self.timed_out
+    }
+}
+
+/// Command line `command` as Ben's login shell runs it (`$SHELL -l -c`,
+/// `/bin/sh` when SHELL is unset), so that it finds the programs on his PATH
+/// even when Loupe was opened from the Dock, in a process group of its own
+/// so that killing it kills what it started.
+fn shell_command(command: &str) -> std::process::Command {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_string());
+    let mut cmd = std::process::Command::new(shell);
+    cmd.arg("-l").arg("-c").arg(command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
+/// Kills the process group that `shell_command` started `child` in.
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    child.kill().ok();
+}
+
+/// Runs `command` through the login shell in directory `cwd` and waits for
+/// it, killing it and all it started after `limit`. Blocks: a feature calls
+/// it inside `run_job`.
+#[allow(dead_code)] // A hook for the features still to come.
+pub fn run_command(
+    command: &str,
+    cwd: Option<&std::path::Path>,
+    limit: Duration,
+) -> anyhow::Result<CommandOutput> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut cmd = shell_command(command);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd.spawn()?;
+    let read_all = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = vec![];
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut bytes).ok();
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    };
+    let stdout = read_all(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let stderr = read_all(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let started = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= limit {
+            timed_out = true;
+            kill_group(&mut child);
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // The shell may have exited before what it started: end those too, so
+    // that the pipes close.
+    kill_group(&mut child);
+    Ok(CommandOutput {
+        status: if timed_out { None } else { status.code() },
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+        timed_out,
+    })
+}
+
+/// What a `LineChild` reports: a line it printed, without its newline, or
+/// that its output closed (it exited, or closed it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChildEvent {
+    Line(String),
+    Closed,
+}
+
+/// A long-lived child process spoken to a line at a time: each line written
+/// to it is one request, each line it prints is reported to the feature on
+/// the GUI thread (voice_light's scorer). It is run through the login shell
+/// (`shell_command`), what it prints on its standard error goes to the log,
+/// and it is killed, with all it started, when this is dropped. Whether its
+/// answers come in the order of the requests is up to the child; a feature
+/// matches them by an id it puts in each line.
+pub struct LineChild {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+}
+
+impl LineChild {
+    /// Starts command line `command`, calling `on_event` on the GUI thread
+    /// for each line it prints and once when its output closes.
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn start(
+        command: &str,
+        on_event: impl Fn(ChildEvent) + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        let on_event = std::sync::Arc::new(on_event);
+        Self::start_with_sink(command, move |event| {
+            let on_event = on_event.clone();
+            promise::spawn::spawn_into_main_thread(async move { on_event(event) }).detach();
+        })
+    }
+
+    /// `start`, with each event handed to `sink` on the reader thread.
+    fn start_with_sink(
+        command: &str,
+        mut sink: impl FnMut(ChildEvent) + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        use std::io::BufRead;
+        use std::process::Stdio;
+        let mut child = shell_command(command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no standard input"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no standard output"))?;
+        let stderr = child.stderr.take();
+        let name = command.to_string();
+        std::thread::Builder::new()
+            .name("loupe trial child".to_string())
+            .spawn(move || {
+                for line in std::io::BufReader::new(stdout).lines() {
+                    match line {
+                        Ok(line) => sink(ChildEvent::Line(line)),
+                        Err(_) => break,
+                    }
+                }
+                sink(ChildEvent::Closed);
+            })?;
+        if let Some(stderr) = stderr {
+            std::thread::Builder::new()
+                .name("loupe trial child stderr".to_string())
+                .spawn(move || {
+                    for line in std::io::BufReader::new(stderr).lines().flatten() {
+                        log::debug!("Loupe trial child {name}: {line}");
+                    }
+                })?;
+        }
+        Ok(Self { child, stdin })
+    }
+
+    /// Writes `line` and a newline to the child. A line holding a newline
+    /// would be two requests, and is refused.
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn send_line(&mut self, line: &str) -> anyhow::Result<()> {
+        use std::io::Write;
+        anyhow::ensure!(!line.contains('\n'), "a request line holds a newline");
+        self.stdin.write_all(line.as_bytes())?;
+        self.stdin.write_all(b"\n")?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+
+    /// Whether the child is still running.
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for LineChild {
+    fn drop(&mut self) {
+        kill_group(&mut self.child);
+        self.child.wait().ok();
+    }
+}
+
+/// Files a `watch_files` watch reports changes under, until it is dropped.
+pub struct FileWatch {
+    _watcher: notify::RecommendedWatcher,
+}
+
+/// After a change, how long the watch waits for the files to go quiet before
+/// it reports them all at once: a save, a checkout or a formatter touches
+/// many files in a burst. A guess.
+const WATCH_SETTLE: Duration = Duration::from_millis(500);
+
+/// A burst that never settles (a log written without pause) is reported
+/// after this many settle times all the same.
+const WATCH_BURST_AT_MOST: u32 = 10;
+
+/// Whether a change at `path` counts, under watched folder `root`: not inside
+/// a hidden folder (`.git`, `.venv`) or a build output folder (`target`,
+/// `node_modules`, `__pycache__`), which a test run itself writes and which
+/// would set the watch off again.
+fn watched_change(root: &std::path::Path, path: &std::path::Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let rel: Vec<_> = rel.components().collect();
+    rel.iter().all(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        !(name.starts_with('.')
+            || name == "target"
+            || name == "node_modules"
+            || name == "__pycache__")
+    })
+}
+
+/// Watches every file under folder `root`, and once a burst of changes there
+/// has settled (`WATCH_SETTLE`) calls `on_change` on the GUI thread with the
+/// changed paths, sorted, leaving out hidden and build output folders
+/// (`watched_change`). Dropping the watch stops it.
+#[allow(dead_code)] // A hook for the features still to come.
+pub fn watch_files(
+    root: &std::path::Path,
+    on_change: impl Fn(Vec<std::path::PathBuf>) + Send + Sync + 'static,
+) -> anyhow::Result<FileWatch> {
+    let on_change = std::sync::Arc::new(on_change);
+    watch_files_with_sink(root, WATCH_SETTLE, move |paths| {
+        let on_change = on_change.clone();
+        promise::spawn::spawn_into_main_thread(async move { on_change(paths) }).detach();
+    })
+}
+
+/// `watch_files`, with each settled burst handed to `sink` on the watch's
+/// thread.
+fn watch_files_with_sink(
+    root: &std::path::Path,
+    settle: Duration,
+    mut sink: impl FnMut(Vec<std::path::PathBuf>) + Send + 'static,
+) -> anyhow::Result<FileWatch> {
+    use notify::{EventKind, Watcher};
+    let root = root.canonicalize()?;
+    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+    let mut watcher = notify::recommended_watcher(tx)?;
+    watcher.watch(&root, notify::RecursiveMode::Recursive)?;
+    let paths_of = {
+        let root = root.clone();
+        move |event: notify::Result<notify::Event>| -> Vec<std::path::PathBuf> {
+            match event {
+                Ok(event) => match event.kind {
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => event
+                        .paths
+                        .into_iter()
+                        .filter(|p| watched_change(&root, p))
+                        .collect(),
+                    _ => vec![],
+                },
+                Err(_) => vec![],
+            }
+        }
+    };
+    std::thread::Builder::new()
+        .name("loupe trial file watch".to_string())
+        .spawn(move || {
+            while let Ok(event) = rx.recv() {
+                let mut paths = paths_of(event);
+                if paths.is_empty() {
+                    continue;
+                }
+                let burst = Instant::now();
+                while burst.elapsed() < settle * WATCH_BURST_AT_MOST {
+                    match rx.recv_timeout(settle) {
+                        Ok(event) => paths.extend(paths_of(event)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                paths.sort();
+                paths.dedup();
+                sink(paths);
+            }
+        })?;
+    Ok(FileWatch { _watcher: watcher })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,6 +1601,91 @@ mod tests {
         assert_eq!(rows_holding_in(&lines, "Bash(cargo"), vec![-38]);
         assert!(rows_holding_in(&lines, "  ").is_empty());
         assert!(rows_holding_in(&lines, "nowhere").is_empty());
+    }
+
+    #[test]
+    fn a_command_runs_through_the_shell_and_reports_its_output() {
+        let out = run_command(
+            "echo out; echo err >&2; exit 3",
+            None,
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert_eq!(out.status, Some(3));
+        assert!(out.stdout.ends_with("out\n"), "{:?}", out.stdout);
+        assert!(out.stderr.ends_with("err\n"), "{:?}", out.stderr);
+        assert!(!out.success());
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_command("pwd", Some(dir.path()), Duration::from_secs(20)).unwrap();
+        assert!(out.success());
+        let here = dir.path().canonicalize().unwrap();
+        assert!(out.stdout.trim_end().ends_with(&*here.to_string_lossy()));
+    }
+
+    #[test]
+    fn a_command_past_its_limit_is_killed_with_what_it_started() {
+        let started = Instant::now();
+        let out = run_command("sleep 30 & sleep 30", None, Duration::from_millis(1500)).unwrap();
+        assert!(out.timed_out);
+        assert_eq!(out.status, None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_line_child_answers_line_by_line_and_reports_its_close() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut child = LineChild::start_with_sink("cat", move |event| {
+            tx.send(event).ok();
+        })
+        .unwrap();
+        let next = || rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        child.send_line(r#"{"id":1,"text":"one"}"#).unwrap();
+        child.send_line("two").unwrap();
+        assert_eq!(next(), ChildEvent::Line(r#"{"id":1,"text":"one"}"#.to_string()));
+        assert_eq!(next(), ChildEvent::Line("two".to_string()));
+        assert!(child.send_line("three\nfour").is_err());
+        assert!(child.is_running());
+        drop(child);
+        assert_eq!(next(), ChildEvent::Closed);
+    }
+
+    #[test]
+    fn hidden_and_build_folders_are_not_watched() {
+        let root = std::path::Path::new("/p");
+        let yes = |p: &str| watched_change(root, std::path::Path::new(p));
+        assert!(yes("/p/src/lib.rs"));
+        assert!(yes("/p/README.md"));
+        assert!(!yes("/p/.git/index"));
+        assert!(!yes("/p/target/debug/x"));
+        assert!(!yes("/p/web/node_modules/a.js"));
+        assert!(!yes("/p/py/__pycache__/a.pyc"));
+        assert!(!yes("/elsewhere/a.rs"));
+    }
+
+    #[test]
+    fn a_burst_of_changes_is_reported_once_it_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watch = watch_files_with_sink(dir.path(), Duration::from_millis(300), move |paths| {
+            tx.send(paths).ok();
+        })
+        .unwrap();
+        std::fs::write(dir.path().join(".git/index"), "x").unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "a").unwrap();
+        std::fs::write(dir.path().join("src/b.rs"), "b").unwrap();
+        let paths = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let names: Vec<String> = paths
+            .iter()
+            .map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"src/a.rs".to_string()), "{:?}", names);
+        assert!(names.contains(&"src/b.rs".to_string()), "{:?}", names);
+        assert!(names.iter().all(|n| !n.starts_with(".git")), "{:?}", names);
+        drop(watch);
     }
 
     /// The trial settings have their defaults: the ones that name a
