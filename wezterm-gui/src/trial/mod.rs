@@ -2505,10 +2505,14 @@ pub enum ChildEvent {
 /// (`shell_command`), what it prints on its standard error goes to the log,
 /// and it is killed, with all it started, when this is dropped. Whether its
 /// answers come in the order of the requests is up to the child; a feature
-/// matches them by an id it puts in each line.
+/// matches them by an id it puts in each line. The lines are written on a
+/// thread of their own, so a child slow to read its input (a scorer busy on
+/// a long reply, an ssh link that stalls) never holds up the GUI thread.
 pub struct LineChild {
     child: std::process::Child,
-    stdin: std::process::ChildStdin,
+    /// The lines for the writer thread; dropping it ends the thread, which
+    /// closes the child's standard input.
+    lines: std::sync::mpsc::Sender<String>,
 }
 
 impl LineChild {
@@ -2538,7 +2542,7 @@ impl LineChild {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| anyhow::anyhow!("no standard input"))?;
@@ -2548,6 +2552,22 @@ impl LineChild {
             .ok_or_else(|| anyhow::anyhow!("no standard output"))?;
         let stderr = child.stderr.take();
         let name = command.to_string();
+        let (lines, to_write) = std::sync::mpsc::channel::<String>();
+        std::thread::Builder::new()
+            .name("loupe trial child stdin".to_string())
+            .spawn(move || {
+                use std::io::Write;
+                for line in to_write {
+                    let written = stdin
+                        .write_all(line.as_bytes())
+                        .and_then(|()| stdin.write_all(b"\n"))
+                        .and_then(|()| stdin.flush());
+                    if let Err(err) = written {
+                        log::warn!("Loupe trial child: writing a line: {err:#}");
+                        break;
+                    }
+                }
+            })?;
         std::thread::Builder::new()
             .name("loupe trial child".to_string())
             .spawn(move || {
@@ -2568,19 +2588,20 @@ impl LineChild {
                     }
                 })?;
         }
-        Ok(Self { child, stdin })
+        Ok(Self { child, lines })
     }
 
-    /// Writes `line` and a newline to the child. A line holding a newline
-    /// would be two requests, and is refused.
+    /// Hands `line` to the writer thread, which writes it and a newline to
+    /// the child; does not wait for the write. A line holding a newline would
+    /// be two requests, and is refused. `Err` once a write has failed (the
+    /// child closed its input or exited): that line and any after it are not
+    /// written, and the child's close is reported as it comes.
     #[allow(dead_code)] // A hook for the features still to come.
     pub fn send_line(&mut self, line: &str) -> anyhow::Result<()> {
-        use std::io::Write;
         anyhow::ensure!(!line.contains('\n'), "a request line holds a newline");
-        self.stdin.write_all(line.as_bytes())?;
-        self.stdin.write_all(b"\n")?;
-        self.stdin.flush()?;
-        Ok(())
+        self.lines
+            .send(line.to_string())
+            .map_err(|_| anyhow::anyhow!("the child no longer takes lines"))
     }
 
     /// Whether the child is still running.
@@ -2875,6 +2896,41 @@ mod tests {
         assert!(child.is_running());
         drop(child);
         assert_eq!(next(), ChildEvent::Closed);
+    }
+
+    #[test]
+    fn a_line_child_that_does_not_read_does_not_hold_up_the_sender() {
+        // Far more than a pipe holds, to a child that never reads it.
+        let mut child = LineChild::start_with_sink("sleep 30", |_| {}).unwrap();
+        let line = "x".repeat(20_000);
+        let started = Instant::now();
+        for _ in 0..50 {
+            child.send_line(&line).unwrap();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        let dropped = Instant::now();
+        drop(child);
+        assert!(dropped.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_line_child_that_closed_its_input_refuses_lines() {
+        let mut child = LineChild::start_with_sink("exec 0<&-; sleep 30", |_| {}).unwrap();
+        let line = "x".repeat(1000);
+        let started = Instant::now();
+        let mut refused = false;
+        while started.elapsed() < Duration::from_secs(20) {
+            if child.send_line(&line).is_err() {
+                refused = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(refused);
     }
 
     #[test]

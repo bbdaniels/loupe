@@ -6,7 +6,9 @@
 //! and bands out), run by `loupe_trial_voice_light_scorer_command` and kept
 //! as one long-lived child process (`LineChild`).
 //!
-//! The text scored is the prose of the newest reply on screen (`prose`):
+//! The text scored is the prose of the newest reply on screen (`prose`), in
+//! a pane with a Claude session the HUD knows (a shell or an editor is never
+//! read):
 //! the rows after a reply's dot and their indented continuations, without
 //! tool blocks, their output, tables, the status line or the timestamp row.
 //! It is scored once the screen shows the session no longer at work, one
@@ -25,7 +27,7 @@ use config::Config;
 use mux::pane::PaneId;
 use mux::tab::TabId;
 use serde::Deserialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -282,40 +284,76 @@ fn worth_scoring(reading: &Reading) -> bool {
 
 // ------------------------------------------------------------------ Marks
 
-/// The cells of code points `chars` of `reading`, a column range per row.
-fn cell_runs(reading: &Reading, chars: Range<usize>) -> Vec<(usize, Range<usize>)> {
-    let mut runs: Vec<(usize, Range<usize>)> = vec![];
-    let end = chars.end.min(reading.cells.len());
+/// The cells of code points `chars` of a reading whose code points are
+/// `text` and whose cells are `cells`, a column range per row. A space no
+/// later code point of `chars` shares a row with is not filled, so a
+/// sentence that ends a row stops at its last ink. One pass from the end,
+/// so a reply of `MAX_CHARS` costs as little as a short one.
+fn cell_runs(
+    text: &[char],
+    cells: &[Option<(usize, usize)>],
+    chars: Range<usize>,
+) -> Vec<(usize, Range<usize>)> {
+    let end = chars.end.min(cells.len()).min(text.len());
     let start = chars.start.min(end);
-    for (i, cell) in reading.cells[start..end].iter().enumerate() {
-        let Some((row, col)) = *cell else {
+    // Each filled cell, from the last back.
+    let mut filled: Vec<(usize, usize)> = Vec::with_capacity(end - start);
+    let mut rows_after: HashSet<usize> = HashSet::new();
+    for i in (start..end).rev() {
+        let Some((row, col)) = cells[i] else {
             continue;
         };
-        // A trailing space is not filled.
-        if reading.text.chars().nth(start + i) == Some(' ')
-            && reading.cells[start + i + 1..end]
-                .iter()
-                .all(|c| c.map_or(true, |(r, _)| r != row))
-        {
-            continue;
+        if text[i] != ' ' || rows_after.contains(&row) {
+            filled.push((row, col));
         }
+        rows_after.insert(row);
+    }
+    let mut runs: Vec<(usize, Range<usize>)> = vec![];
+    for (row, col) in filled.into_iter().rev() {
         match runs.last_mut() {
-            Some((r, cols)) if *r == row => cols.end = cols.end.max(col + 1),
+            Some((r, cols)) if *r == row => {
+                cols.start = cols.start.min(col);
+                cols.end = cols.end.max(col + 1);
+            }
             _ => runs.push((row, col..col + 1)),
         }
     }
     runs
 }
 
+/// The low half of a mark's id: the sentence's index. The high half is the
+/// reading's `text_key`, so a click on a mark drawn for one reply is not
+/// taken for the sentence of that index in the reply on screen by then.
+fn mark_id(text_key: u32, sentence: usize) -> u64 {
+    (u64::from(text_key) << 32) | (sentence as u64 & 0xffff_ffff)
+}
+
+/// The reading's key in its marks' ids: a hash of its text.
+fn text_key(text: &str) -> u32 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish() as u32
+}
+
+/// The sentence a click on mark `id` names in a reading whose text has the
+/// key `text_key`; `None` when the mark was drawn for another reading.
+fn clicked_sentence(id: u64, text_key: u32) -> Option<usize> {
+    ((id >> 32) as u32 == text_key).then(|| (id & 0xffff_ffff) as usize)
+}
+
 /// The marks of `sentences` over `reading`: a fill per sentence per row,
-/// its id the sentence's index; only flagged sentences take clicks.
+/// its id the reading's key and the sentence's index (`mark_id`); only
+/// flagged sentences take clicks.
 fn marks(reading: &Reading, sentences: &[Sentence]) -> Vec<Mark> {
+    let text: Vec<char> = reading.text.chars().collect();
+    let key = text_key(&reading.text);
     let mut marks = vec![];
     for (i, sentence) in sentences.iter().enumerate() {
         let (rgb, alpha) = sentence.band.fill();
-        for (row, cols) in cell_runs(reading, sentence.chars.clone()) {
+        for (row, cols) in cell_runs(&text, &reading.cells, sentence.chars.clone()) {
             marks.push(Mark {
-                id: i as u64,
+                id: mark_id(key, i),
                 row,
                 cols,
                 rgb,
@@ -749,12 +787,18 @@ impl Feature for VoiceLight {
     }
 
     fn pane_marks(&self, pane: PaneId) -> Vec<Mark> {
+        let state = session(pane).state;
+        if state == SessionState::NoSession {
+            // A shell or an editor is not a reply: nothing is read or scored.
+            book().forget(pane);
+            return vec![];
+        }
         let Some(reading) = READINGS.get(pane, read_screen).flatten() else {
             book().forget(pane);
             return vec![];
         };
         let mut book = book();
-        let busy = session(pane).state == SessionState::Working;
+        let busy = state == SessionState::Working;
         let wanted = (worth_scoring(&reading) && !busy).then_some(reading.text.as_str());
         book.want(pane, wanted);
         match book.scores.get(&reading.text) {
@@ -770,7 +814,11 @@ impl Feature for VoiceLight {
         let Some((reading, sentences)) = scored_of(pane) else {
             return;
         };
-        if let Some(text) = passage(&reading, &sentences, hit.mark as usize) {
+        let Some(index) = clicked_sentence(hit.mark, text_key(&reading.text)) else {
+            log::info!("Loupe voice_light: pane {pane}: the reply changed under the click");
+            return;
+        };
+        if let Some(text) = passage(&reading, &sentences, index) {
             ask_rewrite(pane, &text);
         }
     }
@@ -915,19 +963,103 @@ mod tests {
             sentence(15..35, Band::Generated),
         ];
         let marks = marks(&reading, &sentences);
-        let laid: Vec<(u64, usize, Range<usize>, bool)> = marks
+        let key = text_key(&reading.text);
+        let laid: Vec<(Option<usize>, usize, Range<usize>, bool)> = marks
             .iter()
-            .map(|m| (m.id, m.row, m.cols.clone(), m.clickable))
+            .map(|m| {
+                (
+                    clicked_sentence(m.id, key),
+                    m.row,
+                    m.cols.clone(),
+                    m.clickable,
+                )
+            })
             .collect();
         assert_eq!(
             laid,
             vec![
-                (0, 8, 2..16, false),
-                (1, 8, 17..26, true),
-                (1, 9, 2..12, true)
+                (Some(0), 8, 2..16, false),
+                (Some(1), 8, 17..26, true),
+                (Some(1), 9, 2..12, true)
             ]
         );
         assert_eq!(marks[1].rgb, Band::Generated.fill().0);
+        // A mark drawn for this reply names no sentence of another.
+        let other = text_key("Another reply on screen by the time of the click.");
+        assert_ne!(other, key);
+        assert_eq!(clicked_sentence(marks[1].id, other), None);
+    }
+
+    /// `cell_runs` as it was first written, a scan to the end for each
+    /// space: the reference the one pass must match.
+    fn cell_runs_by_scan(reading: &Reading, chars: Range<usize>) -> Vec<(usize, Range<usize>)> {
+        let mut runs: Vec<(usize, Range<usize>)> = vec![];
+        let end = chars.end.min(reading.cells.len());
+        let start = chars.start.min(end);
+        for (i, cell) in reading.cells[start..end].iter().enumerate() {
+            let Some((row, col)) = *cell else {
+                continue;
+            };
+            if reading.text.chars().nth(start + i) == Some(' ')
+                && reading.cells[start + i + 1..end]
+                    .iter()
+                    .all(|c| c.map_or(true, |(r, _)| r != row))
+            {
+                continue;
+            }
+            match runs.last_mut() {
+                Some((r, cols)) if *r == row => cols.end = cols.end.max(col + 1),
+                _ => runs.push((row, col..col + 1)),
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn a_long_reply_is_filled_in_one_pass_as_by_the_scan() {
+        // A reply of many rows, words of varied length, a paragraph break
+        // now and then, read as prose reads a screen.
+        let words = [
+            "the", "session", "wrote", "a", "fairly", "long", "reply", "here.",
+        ];
+        let mut rows: Vec<Vec<char>> = vec![];
+        let mut row = String::from("● ");
+        for i in 0..1500 {
+            let word = words[i % words.len()];
+            if row.len() + word.len() + 1 > 78 {
+                rows.push(row.chars().collect());
+                row = String::from("  ");
+                if i % 97 == 0 {
+                    rows.push(vec![]);
+                }
+            }
+            row.push_str(word);
+            row.push(' ');
+        }
+        rows.push(row.chars().collect());
+        let reading = prose(&rows, 0..rows.len(), 80);
+        let text: Vec<char> = reading.text.chars().collect();
+        assert!(text.len() > 5000, "{}", text.len());
+        let mut start = 0;
+        let mut checked = 0;
+        for (i, c) in text.iter().enumerate() {
+            if *c == '.' || i + 1 == text.len() {
+                let end = (i + 2).min(text.len());
+                assert_eq!(
+                    cell_runs(&text, &reading.cells, start..end),
+                    cell_runs_by_scan(&reading, start..end),
+                    "sentence {start}..{end}"
+                );
+                start = end;
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "{}", checked);
+        // Ranges past the end are cut to it.
+        assert_eq!(
+            cell_runs(&text, &reading.cells, 0..usize::MAX),
+            cell_runs_by_scan(&reading, 0..usize::MAX)
+        );
     }
 
     #[test]
