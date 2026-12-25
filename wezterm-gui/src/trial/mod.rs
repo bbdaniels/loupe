@@ -1228,6 +1228,20 @@ fn check_send(
     }
 }
 
+/// Whether a key may be pressed in a dialog of a session in `state` whose
+/// screen shows the prompt box `prompt_box`: a session the HUD knows, and
+/// no prompt box on screen. The session may be in any state the HUD gives:
+/// which light a permission prompt or a picker shows is not read here.
+fn check_dialog_key(state: SessionState, prompt_box: &PromptBox) -> Result<(), Refusal> {
+    if state == SessionState::NoSession {
+        return Err(Refusal::NoSession);
+    }
+    match prompt_box {
+        PromptBox::Absent => Ok(()),
+        _ => Err(Refusal::NoPromptBox),
+    }
+}
+
 /// Whether the prompt box, holding `typed` (`prompt_box_typed`), shows
 /// exactly the pasted text, `pasted` as `squash` gives it. Claude Code shows
 /// a long paste collapsed, as `[Pasted text #1 +12 lines]`; the box was
@@ -1347,15 +1361,13 @@ pub fn type_keys(pane: &dyn Pane, backspaces: usize, text: &str) -> anyhow::Resu
 
 /// Presses one key in a dialog that stands in place of the prompt box (a
 /// permission prompt's "1", a picker's Escape), with no text and no Enter
-/// after it. Only when the screen shows no prompt box, so it cannot type
-/// into Ben's message: the one way the trial features answer a dialog.
-/// GUI thread only.
-#[allow(dead_code)] // For the features still to come.
+/// after it. Only to a pane with a Claude session the HUD knows, so a shell
+/// or an editor showing a numbered list never takes the key, and only when
+/// the screen shows no prompt box, so it cannot type into Ben's message: the
+/// one way the trial features answer a dialog. GUI thread only.
 pub fn press_dialog_key(pane_id: PaneId, key: KeyCode) -> Result<(), Refusal> {
     let pane = live_pane(pane_id).ok_or(Refusal::NoPane)?;
-    if Screen::read(&*pane).prompt_box() != PromptBox::Absent {
-        return Err(Refusal::NoPromptBox);
-    }
+    check_dialog_key(session(pane_id).state, &Screen::read(&*pane).prompt_box())?;
     pane.key_down(key, KeyModifiers::NONE).map_err(|err| {
         log::error!("Loupe trial: a key to the dialog in pane {pane_id}: {err:#}");
         Refusal::WriteFailed
@@ -3224,6 +3236,31 @@ mod tests {
             (e4[0].from, e4[0].to),
             (SessionState::Idle, SessionState::NoSession)
         );
+    }
+
+    #[test]
+    fn a_dialog_key_goes_only_to_a_session_with_no_prompt_box() {
+        use PromptBox::*;
+        use SessionState::*;
+        // A shell or an editor: no session, so a numbered list in it never
+        // takes a digit.
+        assert_eq!(
+            check_dialog_key(NoSession, &Absent),
+            Err(Refusal::NoSession)
+        );
+        for state in [Idle, Working, Holding] {
+            assert_eq!(check_dialog_key(state, &Absent), Ok(()), "{state:?}");
+            assert_eq!(
+                check_dialog_key(state, &Empty),
+                Err(Refusal::NoPromptBox),
+                "{state:?}"
+            );
+            assert_eq!(
+                check_dialog_key(state, &Holds("mine".into())),
+                Err(Refusal::NoPromptBox),
+                "{state:?}"
+            );
+        }
     }
 
     #[test]

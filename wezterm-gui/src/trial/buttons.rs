@@ -17,15 +17,14 @@
 //! option by its number or letter from the keyboard.
 
 use super::{
-    press_dialog_key, refresh_windows, send_prompt, ActionContext, ActionSpec, Badge, Feature, Hit,
-    Mark, MarkStyle, PromptBox, Refusal, Screen, ScreenCache, Tick,
+    press_dialog_key, refresh_windows, send_prompt, session, ActionContext, ActionSpec, Badge,
+    Feature, Hit, Mark, MarkStyle, Notices, PromptBox, Refusal, Screen, ScreenCache, SessionState,
+    Tick,
 };
 use config::Config;
 use mux::pane::PaneId;
 use mux::tab::TabId;
-use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use wezterm_term::KeyCode;
 
@@ -326,24 +325,26 @@ fn dialog_choices(rows: &[Vec<char>], from: usize) -> Vec<Choice> {
 }
 
 /// The options on `screen`: a dialog's, when a dialog stands in place of the
-/// prompt box, read below the last turn the classifier finds; else the
+/// prompt box on a screen the classifier reads as Claude Code's, read below
+/// the last turn it finds; else the
 /// newest reply's, when the session is not at work on screen and its prompt
 /// box is empty, so that an answer can be sent; else none.
 pub fn choices(screen: &Screen) -> Vec<Choice> {
     let rows: Vec<Vec<char>> = screen.rows.iter().map(|row| row.text.clone()).collect();
     match screen.prompt_box() {
-        PromptBox::Absent => {
-            let below = screen.layout.as_ref().map_or(0, |layout| {
-                layout
+        PromptBox::Absent => match &screen.layout {
+            Some(layout) => {
+                let below = layout
                     .zones
                     .iter()
                     .filter(|z| z.kind != crate::panels::PanelKind::PromptBox)
                     .map(|z| z.rows.end)
                     .max()
-                    .unwrap_or(0)
-            });
-            dialog_choices(&rows, below)
-        }
+                    .unwrap_or(0);
+                dialog_choices(&rows, below)
+            }
+            None => vec![],
+        },
         PromptBox::Empty if !screen.working() => match screen.last_reply_rows() {
             Some(reply) => reply_choices(&rows, reply),
             None => vec![],
@@ -369,46 +370,34 @@ fn marks(choices: &[Choice]) -> Vec<Mark> {
         .collect()
 }
 
-/// Why an answer was not sent, in a few words for the badge.
-fn refusal_words(refusal: Refusal) -> &'static str {
-    match refusal {
-        Refusal::EmptyText => "nothing to send",
-        Refusal::NoPane => "the pane is gone",
-        Refusal::NoSession => "no session here",
-        Refusal::Busy => "the session is busy",
-        Refusal::NoPromptBox => "a dialog is open",
-        Refusal::PromptBoxHoldsText => "the prompt box holds text",
-        Refusal::WriteFailed => "writing failed",
-        Refusal::NotSubmitted => "pasted but not submitted",
-    }
-}
-
 static CHOICES: ScreenCache<Vec<Choice>> = ScreenCache::new();
 
-lazy_static::lazy_static! {
-    /// Why the last answer in each pane was not sent, and when.
-    static ref NOTICES: Mutex<HashMap<PaneId, (String, Instant)>> = Mutex::new(HashMap::new());
-}
-
-fn notices() -> MutexGuard<'static, HashMap<PaneId, (String, Instant)>> {
-    NOTICES.lock().unwrap_or_else(|e| e.into_inner())
-}
+/// Why the last answer in each pane was not sent.
+static NOTICES: Notices = Notices::new(NOTICE_FOR);
 
 fn notice(pane: PaneId, refusal: Refusal) {
     log::warn!("Loupe buttons: pane {pane}: the answer was not sent: {refusal:?}");
-    notices().insert(
+    NOTICES.show(
         pane,
-        (
-            format!("Not sent: {}", refusal_words(refusal)),
-            Instant::now(),
-        ),
+        format!("Not sent: {}", refusal.words()),
+        Instant::now(),
     );
     refresh_windows();
 }
 
+/// The options on pane `pane`'s screen; none in a pane with no Claude
+/// session the HUD knows, so a shell or an editor showing a numbered list
+/// has no buttons.
+fn pane_choices(pane: PaneId) -> Vec<Choice> {
+    if session(pane).state == SessionState::NoSession {
+        return vec![];
+    }
+    CHOICES.get(pane, choices).unwrap_or_default()
+}
+
 /// Answers `choice` in pane `pane`.
 fn answer(pane: PaneId, choice: &Choice) {
-    notices().remove(&pane);
+    NOTICES.forget(pane);
     let result = match &choice.answer {
         Answer::Key(digit) => press_dialog_key(pane, KeyCode::Char(*digit)),
         Answer::Prompt(text) => send_prompt(pane, text, move |result| {
@@ -454,7 +443,7 @@ impl Feature for Buttons {
         if action != "buttons.pick" {
             return;
         }
-        let choices = CHOICES.get(pane, choices).unwrap_or_default();
+        let choices = pane_choices(pane);
         if choices.is_empty() {
             log::info!("Loupe buttons: pane {pane}: no options on screen");
             return;
@@ -476,9 +465,7 @@ impl Feature for Buttons {
     }
 
     fn pane_marks(&self, pane: PaneId) -> Vec<Mark> {
-        CHOICES
-            .get(pane, choices)
-            .map_or(vec![], |choices| marks(&choices))
+        marks(&pane_choices(pane))
     }
 
     fn on_click(&self, hit: &Hit, _ctx: &mut ActionContext) {
@@ -492,32 +479,21 @@ impl Feature for Buttons {
     }
 
     fn tab_badge(&self, _tab: TabId, panes: &[PaneId]) -> Option<Badge> {
-        let notices = notices();
-        panes
-            .iter()
-            .find_map(|pane| notices.get(pane))
-            .filter(|(_, at)| at.elapsed() < NOTICE_FOR)
-            .map(|(text, _)| Badge {
-                text: text.clone(),
-                color: Some(NOTICE_COLOR.to_string()),
-            })
+        NOTICES.text(panes, Instant::now()).map(|text| Badge {
+            text,
+            color: Some(NOTICE_COLOR.to_string()),
+        })
     }
 
     fn on_tick(&self, tick: &Tick) {
-        let expired = {
-            let mut notices = notices();
-            let before = notices.len();
-            notices.retain(|_, (_, at)| tick.now.saturating_duration_since(*at) < NOTICE_FOR);
-            notices.len() != before
-        };
-        if expired {
+        if NOTICES.expire(tick.now) {
             refresh_windows();
         }
     }
 
     fn on_pane_closed(&self, pane: PaneId) {
         CHOICES.forget(pane);
-        notices().remove(&pane);
+        NOTICES.forget(pane);
     }
 }
 
@@ -603,6 +579,20 @@ mod tests {
         for name in ["one-line", "tool-call", "diff", "cutoff", "shell"] {
             assert_eq!(choices(&fixture(name)), vec![], "fixture {name}");
         }
+    }
+
+    #[test]
+    fn a_numbered_list_in_a_shell_has_no_buttons() {
+        // A shell has no prompt box, as a dialog has none; its numbered
+        // list is not a dialog, so no digit is ever offered for it.
+        let mut rows = screen("shell");
+        rows[3] = RowView::plain("  1. Keep it", 120);
+        rows[4] = RowView::plain("  2. Drop it", 120);
+        rows[5] = RowView::plain("  3. Ask again", 120);
+        let shell = Screen::from_rows(rows, 120, &[]);
+        assert_eq!(shell.prompt_box(), PromptBox::Absent);
+        assert!(shell.layout.is_none());
+        assert_eq!(choices(&shell), vec![]);
     }
 
     #[test]
