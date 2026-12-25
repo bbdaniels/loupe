@@ -803,6 +803,11 @@ pub struct Config {
     /// The verification prompt `loupe_trial_verify_stop` sends.
     #[dynamic(default = "default_loupe_trial_verify_stop_prompt")]
     pub loupe_trial_verify_stop_prompt: String,
+    /// The shortest turn, in seconds of work, that `loupe_trial_verify_stop`
+    /// verifies: a quicker turn (an answer to a question, a greeting) is
+    /// taken not to be a report of work done. The default, 30, is a guess.
+    #[dynamic(default = "default_loupe_trial_verify_stop_min_turn_secs")]
+    pub loupe_trial_verify_stop_min_turn_secs: u64,
     /// Failure feedback: a watcher runs the project's tests
     /// (`loupe_trial_failure_feedback_test_command`) when its files change,
     /// and sends a failure's output to the session.
@@ -2017,6 +2022,10 @@ fn default_loupe_trial_verify_stop_prompt() -> String {
      or commands that show it, read back what you wrote, and report what you \
      checked, what passed and anything not done."
         .to_string()
+}
+
+fn default_loupe_trial_verify_stop_min_turn_secs() -> u64 {
+    30
 }
 
 fn default_loupe_trial_handoff_threshold() -> u64 {
