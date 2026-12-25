@@ -9,7 +9,11 @@ use crate::panels::geometry::Grid;
 use crate::panels::to_linear;
 use crate::quad::TripleLayerQuadAllocator;
 use crate::tabbar::TabBarItem;
-use crate::termwindow::box_model::{ComputedElement, ComputedElementContent};
+use crate::termwindow::box_model::{
+    BorderColor, BoxDimension, ComputedElement, ComputedElementContent, Element, ElementColors,
+    ElementContent, LayoutContext, VerticalAlign,
+};
+use crate::utilsprites::RenderMetrics;
 use crate::termwindow::{TermWindow, UIItem, UIItemType};
 use crate::spawn::SpawnWhere;
 use crate::trial::{
@@ -17,13 +21,17 @@ use crate::trial::{
 };
 use ::window::{CursorIcon, MouseEventKind as WMEK, MousePress, RectF, WindowOps};
 use config::keyassignment::SpawnCommand;
-use config::TermConfig;
+use config::{Dimension, DimensionContext, TermConfig};
 use mux::pane::PaneId;
 use mux::tab::{PositionedPane, TabId};
 use mux::Mux;
 use std::sync::Arc;
 use std::time::Duration;
 use wezterm_term::StableRowIndex;
+
+/// The layer of the trial labels over a pane's text: above the pane's own
+/// layer, 0, and below the palette's, 10, and the pane selection's, 100.
+const LABEL_ZINDEX: i8 = 2;
 
 impl TermWindow {
     /// The window's front pane: the active pane of the active tab, under
@@ -219,9 +227,9 @@ impl TermWindow {
             }
             let x = grid.left + start as f32 * grid.cell_w;
             let y = grid.top + mark.row as f32 * grid.cell_h;
-            let w = (end - start) as f32 * grid.cell_w;
+            let mut w = (end - start) as f32 * grid.cell_w;
             let color = to_linear(mark.rgb).mul_alpha(mark.alpha);
-            match mark.style {
+            match &mark.style {
                 MarkStyle::Fill => {
                     self.filled_rectangle(layers, 0, euclid::rect(x, y, w, grid.cell_h), color)?;
                 }
@@ -232,6 +240,11 @@ impl TermWindow {
                         euclid::rect(x, y + grid.cell_h - bar, w, bar),
                         color,
                     )?;
+                }
+                MarkStyle::Label(text) => {
+                    let drawn =
+                        self.paint_trial_label(text, mark.rgb, mark.alpha, (x, y), w, grid.cell_h)?;
+                    w = drawn.width();
                 }
             }
             if mark.clickable {
@@ -252,8 +265,68 @@ impl TermWindow {
         Ok(())
     }
 
-    /// Draws the trial tab marks of the fancy tab bar `bar`: small squares
-    /// at the top right of each tab, right to left, each clickable.
+    /// Draws label `text` from `origin`, at least `width` wide and `height`
+    /// tall, on a fill of `rgb` at `alpha` (`MarkStyle::Label`), above the
+    /// pane's text; returns the box drawn.
+    fn paint_trial_label(
+        &self,
+        text: &str,
+        rgb: (u8, u8, u8),
+        alpha: f32,
+        origin: (f32, f32),
+        width: f32,
+        height: f32,
+    ) -> anyhow::Result<RectF> {
+        let font = self.fonts.title_font()?;
+        let metrics = RenderMetrics::with_font_metrics(&font.metrics());
+        let element = Element::new(&font, ElementContent::Text(text.to_string()))
+            .colors(ElementColors {
+                border: BorderColor::default(),
+                bg: to_linear(rgb).mul_alpha(alpha).into(),
+                text: to_linear(crate::trial::label_text_rgb(rgb)).into(),
+            })
+            .padding(BoxDimension {
+                left: Dimension::Cells(0.25),
+                right: Dimension::Cells(0.25),
+                top: Dimension::Cells(0.),
+                bottom: Dimension::Cells(0.),
+            })
+            .min_width(Some(Dimension::Pixels(width)))
+            .min_height(Some(Dimension::Pixels(height)))
+            .vertical_align(VerticalAlign::Middle);
+        let dims = self.dimensions;
+        let gl_state = self
+            .render_state
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no render state"))?;
+        let (x, y) = origin;
+        let computed = self.compute_element(
+            &LayoutContext {
+                width: DimensionContext {
+                    dpi: dims.dpi as f32,
+                    pixel_max: dims.pixel_width as f32,
+                    pixel_cell: metrics.cell_size.width as f32,
+                },
+                height: DimensionContext {
+                    dpi: dims.dpi as f32,
+                    pixel_max: dims.pixel_height as f32,
+                    pixel_cell: metrics.cell_size.height as f32,
+                },
+                bounds: euclid::rect(x, y, (dims.pixel_width as f32 - x).max(width), height),
+                metrics: &metrics,
+                gl_state,
+                zindex: LABEL_ZINDEX,
+            },
+            &element,
+        )?;
+        self.render_element(&computed, gl_state, None)?;
+        Ok(computed.bounds)
+    }
+
+    /// Draws the trial tab marks and tab links of the fancy tab bar `bar`,
+    /// each clickable: squares at the top right of each tab, right to left,
+    /// strips on a tab's bottom edge (`crate::trial::tab_mark_box`), and
+    /// links between two tabs (`crate::trial::tab_link_boxes`).
     pub(crate) fn paint_trial_tab_marks(
         &self,
         bar: &ComputedElement,
@@ -279,35 +352,43 @@ impl TermWindow {
         };
         let layer = gl_state.layer_for_zindex(bar.zindex + 3)?;
         let mut layers = layer.quad_allocator();
-        for (tab_id, rect) in tabs {
+        let hit = |feature, mark, tab, rect: RectF| UIItem {
+            x: rect.min_x() as usize,
+            y: rect.min_y() as usize,
+            width: rect.width().ceil() as usize,
+            height: rect.height().ceil() as usize,
+            item_type: UIItemType::Trial(Hit {
+                feature,
+                mark,
+                pane: None,
+                tab,
+            }),
+        };
+        for &(tab_id, rect) in &tabs {
             let panes = crate::trial::panes_of_tab(tab_id);
             let marks = crate::trial::tab_marks(&self.config, tab_id, &panes);
-            let size = (rect.height() / 5.).max(4.);
-            let gap = size / 2.;
-            for (i, (feature, mark)) in marks.into_iter().enumerate() {
-                let x = rect.max_x() - gap - (i + 1) as f32 * (size + gap);
-                let y = rect.min_y() + gap;
-                if x < rect.min_x() {
-                    break;
-                }
-                self.filled_rectangle(
-                    &mut layers,
-                    0,
-                    euclid::rect(x, y, size, size),
-                    to_linear(mark.rgb),
-                )?;
-                ui_items.push(UIItem {
-                    x: x as usize,
-                    y: y as usize,
-                    width: size.ceil() as usize,
-                    height: size.ceil() as usize,
-                    item_type: UIItemType::Trial(Hit {
-                        feature,
-                        mark: mark.id,
-                        pane: None,
-                        tab: Some(tab_id),
-                    }),
-                });
+            let mut corner = 0;
+            for (feature, mark) in marks {
+                let placed = crate::trial::tab_mark_box(mark.along.as_ref(), rect, corner);
+                corner += mark.along.is_none() as usize;
+                let Some((drawn, clicks)) = placed else {
+                    continue;
+                };
+                self.filled_rectangle(&mut layers, 0, drawn, to_linear(mark.rgb))?;
+                ui_items.push(hit(feature, mark.id, Some(tab_id), clicks));
+            }
+        }
+        let rect_of = |id: TabId| tabs.iter().find(|(tab, _)| *tab == id).map(|(_, r)| *r);
+        let mut lane = 0;
+        for (feature, link) in crate::trial::tab_links(&self.config) {
+            let (Some(from), Some(to)) = (rect_of(link.from), rect_of(link.to)) else {
+                continue;
+            };
+            let boxes = crate::trial::tab_link_boxes(from, to, lane);
+            lane += 1;
+            for part in boxes {
+                self.filled_rectangle(&mut layers, 0, part, to_linear(link.rgb))?;
+                ui_items.push(hit(feature, link.id, None, part));
             }
         }
         Ok(())

@@ -1,6 +1,6 @@
 //! Buttons (`loupe_trial_buttons`): the options in a reply are drawn as
-//! clickable marks; a click sends that answer to the session
-//! (`send_prompt`, or `press_dialog_key` for a dialog's option).
+//! clickable marks (`MarkStyle::Label`); a click sends that answer to the
+//! session (`send_prompt`, or `press_dialog_key` for a dialog's option).
 //! A stub: its switch does nothing yet.
 
 use super::Feature;

@@ -14,18 +14,39 @@
 //! - `send_prompt`: the one way to send a prompt into a pane's Claude session
 //!   (its text, a check that the box holds it, then Enter), and
 //!   `send_when_idle`, the outbox on it that sends once when the session next
-//!   settles idle. Both type through `type_keys`, the one function the trial
-//!   code and fn dictation type through; `press_dialog_key` answers a dialog.
+//!   settles idle (`waiting`, `cancel_sends`, `Feature::on_sent`). Both type
+//!   through `type_keys`, the one function the trial code and fn dictation
+//!   type through; `press_dialog_key` answers a dialog.
 //! - `session` and `Feature::on_session`: whether a pane's session is working,
 //!   holding or idle, or has none, read from LoupeHUD's lights file, the source
-//!   of the tab dots (`read_lights`).
+//!   of the tab dots (`read_lights`), with the session's folder
+//!   (`session_cwd`).
 //! - `Screen`: a pane's visible rows, their text, the pop panel zones the
 //!   classifier finds in them, what the prompt box holds, and whether a turn
-//!   is under way.
-//! - `Mark`, `TabMark`, `Badge`, `Hit`: marks over cells or on a tab, a text
-//!   badge after a tab's title, and a click on a mark (`Feature::on_click`).
+//!   is under way; `rows_holding` finds rows by their text.
+//! - `transcript_for`, `Transcript`, `TranscriptFile`: a session's transcript
+//!   on disk, read as it grows, with its replies, tokens (`Usage`), tool
+//!   calls and their durations (`ToolCall`), and prompts.
+//! - `Mark` and `MarkStyle` (a fill, an underline or a text `Label`) over
+//!   cells; `TabMark`, a square at a tab's corner or a strip along its bottom
+//!   edge (`TabMark::along`, placed by `tab_mark_box`); `TabLink`, a bar
+//!   between two tabs (`Feature::tab_links`, placed by `tab_link_boxes`);
+//!   `Badge`, text after a tab's title; and `Hit`, a click on any of them
+//!   (`Feature::on_click`).
 //! - `ActionSpec`, `ActionContext`: actions in the command palette and the key
-//!   map (`KeyAssignment::LoupeTrial`), and a line read from Ben.
+//!   map (`KeyAssignment::LoupeTrial`), and from the context a line read from
+//!   Ben, a new tab (`spawn_tab`, also free with `NewTab` and `OnSpawned`), a
+//!   scroll to a row, the selected text and the tab under the mouse
+//!   (`hovered_tab`); `activate_tab` and `window_and_tab_of_pane` find and
+//!   show a tab.
+//! - `claim_dictation`, `DictationHold`, `DictationClaim`: a feature may take
+//!   a hold of the dictation keys over a pane or the session box
+//!   (`Feature::claim_dictation`) and gets its words (`Feature::on_dictation`)
+//!   in place of the pane or LoupeHUD's box.
+//! - `run_job`, `run_command`, `CommandOutput`: work off the GUI thread and a
+//!   shell command with a time limit; `LineChild`, a long-lived child process
+//!   spoken to a line at a time (`ChildEvent`); `FileWatch` and
+//!   `watch_files`, a settled watch on a folder's files.
 
 pub mod block_cost;
 pub mod buttons;
@@ -64,7 +85,12 @@ use window::Modifiers;
 
 /// One trial feature. Every method but `name` and `enabled` does nothing
 /// unless the feature overrides it, and none is called while the feature's
-/// switch is off. All are called on the GUI thread.
+/// switch is off. All are called on the GUI thread. A feature acts through
+/// the shared hooks of this module (listed in its doc): it sends with
+/// `send_prompt` or `send_when_idle`, draws with marks, tab marks, tab links
+/// and badges, takes clicks in `on_click` and dictation in `on_dictation`,
+/// and does slow work with `run_job`, `LineChild` or `watch_files`, never on
+/// the GUI thread.
 pub trait Feature: Sync {
     /// The feature's name, its file's name: `queue`, `verify_stop`.
     fn name(&self) -> &'static str;
@@ -104,6 +130,11 @@ pub trait Feature: Sync {
 
     /// The marks to draw on tab `tab`, whose panes are `panes`.
     fn tab_marks(&self, _tab: TabId, _panes: &[PaneId]) -> Vec<TabMark> {
+        vec![]
+    }
+
+    /// The links to draw between tabs.
+    fn tab_links(&self) -> Vec<TabLink> {
         vec![]
     }
 
@@ -385,13 +416,18 @@ pub fn refresh_windows() {
 
 // ---------------------------------------------------------------- Marks
 
-/// How a mark is drawn: a fill under the text of its cells, or a bar along
-/// their bottom over the text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a mark is drawn: a fill under the text of its cells, a bar along
+/// their bottom over the text, or a label: its text in the title font, on a
+/// fill of the mark's color, from the mark's first column and as tall as
+/// the row, over the pane's text; the fill is as wide as the mark's columns
+/// or the text, whichever is wider, and the text is black or white,
+/// whichever stands out more (`label_text_rgb`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // For the features still to come.
 pub enum MarkStyle {
     Fill,
     Underline,
+    Label(String),
 }
 
 /// A mark over cells of one visible row of a pane. `row` counts from the top
@@ -412,10 +448,29 @@ pub struct Mark {
     pub clickable: bool,
 }
 
-/// A small square at the top right of a tab, clickable.
+/// A clickable mark on a tab: a small square at the tab's top right, the
+/// squares set right to left, or a strip on the tab's bottom edge
+/// (`tab_mark_box`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabMark {
     pub id: u64,
+    pub rgb: (u8, u8, u8),
+    /// For a strip, where along the tab's bottom edge it lies, as fractions
+    /// of the tab's width from its left end (0.0) to its right end (1.0);
+    /// `None` for a square.
+    pub along: Option<Range<f32>>,
+}
+
+/// A link drawn between two tabs of one window: a bar low in the tab bar
+/// from the middle of tab `from` to the middle of tab `to`, with a square at
+/// each end (`tab_link_boxes`), drawn only when both tabs are in the window.
+/// It is clickable; its `Hit` carries neither pane nor tab, so the feature
+/// knows it by its `id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabLink {
+    pub id: u64,
+    pub from: TabId,
+    pub to: TabId,
     pub rgb: (u8, u8, u8),
 }
 
@@ -427,7 +482,7 @@ pub struct Badge {
 }
 
 /// A click on a mark: the feature that drew it and its id, and the pane or
-/// tab it was on.
+/// tab it was on; neither for a tab link.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub feature: &'static str,
@@ -458,6 +513,87 @@ pub fn tab_marks(config: &Config, tab: TabId, panes: &[PaneId]) -> Vec<(&'static
                 .map(move |m| (f.name(), m))
         })
         .collect()
+}
+
+/// The tab links of every feature that is on.
+pub fn tab_links(config: &Config) -> Vec<(&'static str, TabLink)> {
+    if !any_on(config) {
+        return vec![];
+    }
+    enabled(config)
+        .flat_map(|f| f.tab_links().into_iter().map(move |l| (f.name(), l)))
+        .collect()
+}
+
+/// The least width of a tab mark strip, and the least height of the box
+/// that takes its clicks, in pixels, so that a strip for a moment in a long
+/// run can still be seen and clicked. Guesses, untried on screen.
+const STRIP_LEAST_WIDTH: f32 = 3.;
+const STRIP_LEAST_HIT_HEIGHT: f32 = 6.;
+
+/// The thickness of a tab mark strip or a tab link bar on a tab `height`
+/// pixels high.
+fn tab_line_thickness(height: f32) -> f32 {
+    (height / 8.).max(2.)
+}
+
+/// Where a tab mark goes on a tab whose box is `tab`: the box drawn and the
+/// box that takes its clicks. A square is the `corner`th from the right,
+/// counting from 0, and None when it no longer fits; a strip is None when
+/// its range is empty, reversed or not a number.
+pub fn tab_mark_box(
+    along: Option<&Range<f32>>,
+    tab: window::RectF,
+    corner: usize,
+) -> Option<(window::RectF, window::RectF)> {
+    match along {
+        None => {
+            let size = (tab.height() / 5.).max(4.);
+            let gap = size / 2.;
+            let x = tab.max_x() - gap - (corner + 1) as f32 * (size + gap);
+            let square = euclid::rect(x, tab.min_y() + gap, size, size);
+            (x >= tab.min_x()).then_some((square, square))
+        }
+        Some(along) => {
+            let (start, end) = (along.start.clamp(0., 1.), along.end.clamp(0., 1.));
+            if !(start < end) {
+                return None;
+            }
+            let thick = tab_line_thickness(tab.height());
+            let width = ((end - start) * tab.width()).max(STRIP_LEAST_WIDTH);
+            let x = (tab.min_x() + start * tab.width()).min(tab.max_x() - width);
+            let strip = euclid::rect(x, tab.max_y() - thick, width, thick);
+            let hit_height = thick.max(STRIP_LEAST_HIT_HEIGHT);
+            let hit = euclid::rect(x, tab.max_y() - hit_height, width, hit_height);
+            Some((strip, hit))
+        }
+    }
+}
+
+/// Where a tab link goes between tabs whose boxes are `from` and `to`, the
+/// `lane`th link drawn in the window, counting from 0: its bar, then the
+/// squares at its two ends. The bars sit above the tab mark strips, each
+/// lane above the one before.
+pub fn tab_link_boxes(from: window::RectF, to: window::RectF, lane: usize) -> [window::RectF; 3] {
+    let thick = tab_line_thickness(from.height().min(to.height()));
+    let bottom = from.max_y().min(to.max_y()) - thick - 1. - lane as f32 * (thick * 2. + 1.);
+    let (a, b) = (from.center().x, to.center().x);
+    let (left, right) = (a.min(b), a.max(b));
+    let y = bottom - thick * 2.;
+    let bar = euclid::rect(left, y + thick / 2., right - left, thick);
+    let end = |x: f32| euclid::rect(x - thick, y, thick * 2., thick * 2.);
+    [bar, end(a), end(b)]
+}
+
+/// The color of a label's text on a fill of `rgb`: black on a light fill,
+/// white on a dark one, by the fill's luminance.
+pub fn label_text_rgb(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
+    let (r, g, b) = (rgb.0 as f32, rgb.1 as f32, rgb.2 as f32);
+    if 0.2126 * r + 0.7152 * g + 0.0722 * b > 140. {
+        (0, 0, 0)
+    } else {
+        (255, 255, 255)
+    }
 }
 
 /// The badges of every feature that is on, for tab `tab`.
@@ -2013,6 +2149,74 @@ mod tests {
         assert!(palette_actions(&config).is_empty());
         assert!(pane_marks(&config, 1).is_empty());
         assert!(tab_badges(&config, 1, &[1]).is_empty());
+    }
+
+    fn tab_box(x: f32, width: f32) -> window::RectF {
+        euclid::rect(x, 10., width, 40.)
+    }
+
+    #[test]
+    fn tab_mark_squares_go_right_to_left_until_they_no_longer_fit() {
+        // A tab 40 high has squares of 8 with gaps of 4.
+        let tab = tab_box(100., 50.);
+        let (first, first_hit) = tab_mark_box(None, tab, 0).unwrap();
+        assert_eq!(first, euclid::rect(134., 14., 8., 8.));
+        assert_eq!(first_hit, first);
+        let (second, _) = tab_mark_box(None, tab, 1).unwrap();
+        assert_eq!(second.origin.x, 122.);
+        assert_eq!(tab_mark_box(None, tab, 2).unwrap().0.origin.x, 110.);
+        assert!(tab_mark_box(None, tab, 3).is_none());
+    }
+
+    #[test]
+    fn a_tab_mark_strip_lies_along_the_bottom_edge() {
+        // A tab 40 high has strips 5 thick.
+        let tab = tab_box(100., 200.);
+        let (strip, hit) = tab_mark_box(Some(&(0.25..0.5)), tab, 0).unwrap();
+        assert_eq!(strip, euclid::rect(150., 45., 50., 5.));
+        assert_eq!(hit, euclid::rect(150., 44., 50., 6.));
+        // A moment is still drawn, and kept inside the tab at its end.
+        let (moment, _) = tab_mark_box(Some(&(0.999..1.)), tab, 0).unwrap();
+        assert_eq!(moment.size.width, STRIP_LEAST_WIDTH);
+        assert_eq!(moment.max_x(), tab.max_x());
+        // A range past the tab is cut to it.
+        let (whole, _) = tab_mark_box(Some(&(-1.0..2.0)), tab, 0).unwrap();
+        assert_eq!((whole.min_x(), whole.max_x()), (tab.min_x(), tab.max_x()));
+    }
+
+    #[test]
+    fn an_empty_reversed_or_unnumbered_strip_is_not_drawn() {
+        let tab = tab_box(0., 100.);
+        assert!(tab_mark_box(Some(&(0.5..0.5)), tab, 0).is_none());
+        assert!(tab_mark_box(Some(&(0.6..0.2)), tab, 0).is_none());
+        assert!(tab_mark_box(Some(&(f32::NAN..0.5)), tab, 0).is_none());
+        assert!(tab_mark_box(Some(&(1.5..2.0)), tab, 0).is_none());
+    }
+
+    #[test]
+    fn a_tab_link_joins_the_centers_of_its_tabs_above_the_strips() {
+        let (left, right) = (tab_box(0., 100.), tab_box(300., 100.));
+        let [bar, from_end, to_end] = tab_link_boxes(right, left, 0);
+        assert_eq!((bar.min_x(), bar.max_x()), (50., 350.));
+        assert_eq!(from_end.center().x, 350.);
+        assert_eq!(to_end.center().x, 50.);
+        assert_eq!(from_end.center().y, bar.center().y);
+        let [forward, _, _] = tab_link_boxes(left, right, 0);
+        assert_eq!(forward, bar);
+        // Clear of the strip band at the bottom, 5 thick on these tabs.
+        let strip_top = left.max_y() - 5.;
+        assert!(from_end.max_y() < strip_top);
+        // Each lane lies wholly above the one before.
+        let [_, next_end, _] = tab_link_boxes(left, right, 1);
+        assert!(next_end.max_y() < from_end.min_y());
+    }
+
+    #[test]
+    fn a_label_is_dark_on_a_light_fill_and_light_on_a_dark_one() {
+        assert_eq!(label_text_rgb((255, 220, 80)), (0, 0, 0));
+        assert_eq!(label_text_rgb((240, 240, 240)), (0, 0, 0));
+        assert_eq!(label_text_rgb((30, 60, 200)), (255, 255, 255));
+        assert_eq!(label_text_rgb((200, 40, 40)), (255, 255, 255));
     }
 
     #[test]

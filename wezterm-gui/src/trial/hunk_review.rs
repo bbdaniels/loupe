@@ -1,6 +1,6 @@
 //! Hunk review (`loupe_trial_hunk_review`): each diff hunk in a reply
-//! carries accept and reject marks; the clicks go back to the session as one
-//! reply.
+//! carries accept and reject marks (`MarkStyle::Label`); the clicks go back
+//! to the session as one reply (`send_prompt`).
 //! A stub: its switch does nothing yet.
 
 use super::Feature;

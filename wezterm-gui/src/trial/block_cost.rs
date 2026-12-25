@@ -1,6 +1,7 @@
 //! Block cost (`loupe_trial_block_cost`): each tool block in a reply shows
 //! its duration and its tokens as a small bar. The durations and tokens come
-//! from the session's transcript (`transcript_for`, `Transcript`).
+//! from the session's transcript (`transcript_for`, `Transcript`), and each
+//! bar is a pane mark (`MarkStyle::Label` for its figures).
 //! A stub: its switch does nothing yet.
 
 use super::Feature;

@@ -1,6 +1,6 @@
 //! Wire (`loupe_trial_wire`): one session's result is sent as another
-//! session's prompt, with a link drawn between their tabs (`TabLink`,
-//! `send_when_idle`).
+//! session's prompt, with a link drawn between their tabs (`TabLink` from
+//! `Feature::tab_links`, `send_when_idle`).
 //! A stub: its switch does nothing yet.
 
 use super::Feature;
