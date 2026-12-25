@@ -127,6 +127,11 @@ pub trait Feature: Sync {
     /// A pane went away (its tab or window closed, or it exited).
     fn on_pane_closed(&self, _pane: PaneId) {}
 
+    /// Its switch went off, found at the next poll: it ends what it keeps
+    /// running (a child, a watch), since no other hook is called once it is
+    /// off.
+    fn on_off(&self) {}
+
     /// The marks to draw over the pane's visible cells now.
     fn pane_marks(&self, _pane: PaneId) -> Vec<Mark> {
         vec![]
@@ -191,6 +196,35 @@ pub fn any_on(config: &Config) -> bool {
 
 fn enabled<'a>(config: &'a Config) -> impl Iterator<Item = &'static dyn Feature> + 'a {
     FEATURES.iter().copied().filter(move |f| f.enabled(config))
+}
+
+/// The names in `before` that are not in `now`: the switches that went off.
+fn went_off(before: &[&'static str], now: &[&'static str]) -> Vec<&'static str> {
+    before
+        .iter()
+        .copied()
+        .filter(|name| !now.contains(name))
+        .collect()
+}
+
+lazy_static::lazy_static! {
+    /// The features that were on at the last poll.
+    static ref WERE_ON: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+}
+
+/// Calls `on_off` for each feature whose switch went off since the last
+/// poll, and keeps which are on now.
+fn note_switches(config: &Config) {
+    let now: Vec<&'static str> = enabled(config).map(|f| f.name()).collect();
+    let off = {
+        let mut were = WERE_ON.lock().unwrap_or_else(|e| e.into_inner());
+        let off = went_off(&were, &now);
+        *were = now;
+        off
+    };
+    for feature in FEATURES.iter().filter(|f| off.contains(&f.name())) {
+        feature.on_off();
+    }
 }
 
 // ---------------------------------------------------------------- Actions
@@ -836,6 +870,7 @@ pub fn start(config: &Config) {
         loop {
             smol::Timer::after(POLL_EVERY).await;
             let config = config::configuration();
+            note_switches(&config);
             if !any_on(&config) {
                 *poll_state() = Poll::default();
                 transcripts().clear();
@@ -2653,6 +2688,19 @@ fn watch_files_with_sink(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_switches_that_went_off_are_found() {
+        assert_eq!(
+            went_off(&["queue", "voice_light"], &["queue"]),
+            vec!["voice_light"]
+        );
+        assert_eq!(
+            went_off(&["queue"], &["queue", "voice_light"]),
+            Vec::<&str>::new()
+        );
+        assert_eq!(went_off(&["a", "b"], &[]), vec!["a", "b"]);
+    }
 
     #[test]
     fn every_switch_is_off_by_default() {

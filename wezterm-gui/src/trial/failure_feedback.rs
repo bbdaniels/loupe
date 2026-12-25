@@ -700,6 +700,11 @@ impl Feature for FailureFeedback {
         NOTICES.forget(pane);
     }
 
+    fn on_off(&self) {
+        // The switch is off, so this ends every watch and its waiting sends.
+        still_on();
+    }
+
     fn tab_badge(&self, _tab: TabId, panes: &[PaneId]) -> Option<Badge> {
         if let Some(text) = NOTICES.text(panes, Instant::now()) {
             return Some(Badge {
