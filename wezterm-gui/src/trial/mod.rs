@@ -22,8 +22,11 @@
 //!   of the tab dots (`read_lights`), with the session's folder
 //!   (`session_cwd`).
 //! - `Screen`: a pane's visible rows, their text, the pop panel zones the
-//!   classifier finds in them, what the prompt box holds, and whether a turn
-//!   is under way; `rows_holding` finds rows by their text.
+//!   classifier finds in them, the newest reply's rows (`last_reply_rows`),
+//!   what the prompt box holds, and whether a turn is under way;
+//!   `ScreenCache`, what a feature works out from a pane's screen, kept until
+//!   the pane changes, for marks drawn from the screen; `rows_holding` finds
+//!   rows by their text.
 //! - `transcript_for`, `Transcript`, `TranscriptFile`: a session's transcript
 //!   on disk, read as it grows, with its replies, tokens (`Usage`), tool
 //!   calls and their durations (`ToolCall`), and prompts.
@@ -66,7 +69,7 @@ pub mod wire;
 use crate::panels::classify::{
     classify_sent, prompt_box_typed, session_working, squash, PanelLayout, Zone,
 };
-use crate::panels::RowView;
+use crate::panels::{PanelKind, RowView};
 use config::keyassignment::KeyAssignment;
 use config::Config;
 use mux::pane::{Pane, PaneId};
@@ -79,6 +82,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use termwiz::surface::SequenceNo;
 use wezterm_term::{KeyCode, KeyModifiers, StableRowIndex};
 use window::Modifiers;
 
@@ -960,6 +964,81 @@ impl Screen {
     /// HUD is never lit at all.
     pub fn working(&self) -> bool {
         session_working(&self.rows, self.ncols)
+    }
+
+    /// The rows of the newest reply on screen: the last of Claude's turns
+    /// the classifier finds, when no turn of Ben's comes after it. `None`
+    /// when the classifier finds no turns, or Ben's newest message has no
+    /// reply on screen yet.
+    pub fn last_reply_rows(&self) -> Option<Range<usize>> {
+        let zones = &self.layout.as_ref()?.zones;
+        let last = zones.iter().rposition(|z| z.kind != PanelKind::PromptBox)?;
+        (zones[last].kind == PanelKind::Claude).then(|| zones[last].rows.clone())
+    }
+}
+
+/// What a feature works out from a pane's screen, kept until the pane's
+/// contents change: `get` reads the screen (`Screen::read`) and works it out
+/// again only when the pane's sequence number has moved since the last
+/// time, so that a feature can draw its marks from the screen at every paint
+/// (`Feature::pane_marks`) without reading the screen at every paint, and a
+/// click finds what was drawn (`latest`). One per feature, in a static.
+pub struct ScreenCache<T> {
+    panes: Mutex<Vec<(PaneId, SequenceNo, T)>>,
+}
+
+impl<T: Clone> ScreenCache<T> {
+    pub const fn new() -> Self {
+        Self {
+            panes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<(PaneId, SequenceNo, T)>> {
+        self.panes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What was worked out for pane `pane` at sequence number `seqno`, when
+    /// that is what is kept.
+    fn kept(&self, pane: PaneId, seqno: SequenceNo) -> Option<T> {
+        self.lock()
+            .iter()
+            .find(|(p, s, _)| *p == pane && *s == seqno)
+            .map(|(_, _, value)| value.clone())
+    }
+
+    fn keep(&self, pane: PaneId, seqno: SequenceNo, value: T) {
+        let mut panes = self.lock();
+        panes.retain(|(p, _, _)| *p != pane);
+        panes.push((pane, seqno, value));
+    }
+
+    /// What `work_out` makes of pane `pane`'s screen now, worked out again
+    /// only when the pane changed; `None` when the pane is gone. GUI thread
+    /// only.
+    pub fn get(&self, pane: PaneId, work_out: impl FnOnce(&Screen) -> T) -> Option<T> {
+        let live = live_pane(pane)?;
+        let seqno = live.get_current_seqno();
+        if let Some(value) = self.kept(pane, seqno) {
+            return Some(value);
+        }
+        let value = work_out(&Screen::read(&*live));
+        self.keep(pane, seqno, value.clone());
+        Some(value)
+    }
+
+    /// What was last worked out for pane `pane`, as last drawn, without
+    /// reading its screen.
+    pub fn latest(&self, pane: PaneId) -> Option<T> {
+        self.lock()
+            .iter()
+            .find(|(p, _, _)| *p == pane)
+            .map(|(_, _, value)| value.clone())
+    }
+
+    /// Forgets pane `pane`, which is gone.
+    pub fn forget(&self, pane: PaneId) {
+        self.lock().retain(|(p, _, _)| *p != pane);
     }
 }
 
