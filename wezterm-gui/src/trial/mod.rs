@@ -3,20 +3,25 @@
 //! default. With every switch off nothing here runs: each call into this
 //! module from the window code is gated on `any_on` or on the feature's own
 //! switch, the poller does not start, and no palette entry, key, mark or badge
-//! is added.
+//! is added. The one call not gated is fn dictation's `type_keys`, by design:
+//! dictation types through it whether or not a trial switch is on, exactly as
+//! it typed before the trial code existed.
 //!
 //! What the features share is here, once, and the window code calls in at one
 //! place for each, dispatching to every feature whose switch is on, so a
 //! feature is written in its own file alone:
 //!
 //! - `send_prompt`: the one way to send a prompt into a pane's Claude session
-//!   (its text, then Enter), on `type_keys`, the one function that types into a
-//!   pane, which fn dictation uses too.
+//!   (its text, a check that the box holds it, then Enter), and
+//!   `send_when_idle`, the outbox on it that sends once when the session next
+//!   settles idle. Both type through `type_keys`, the one function the trial
+//!   code and fn dictation type through; `press_dialog_key` answers a dialog.
 //! - `session` and `Feature::on_session`: whether a pane's session is working,
 //!   holding or idle, or has none, read from LoupeHUD's lights file, the source
 //!   of the tab dots (`read_lights`).
 //! - `Screen`: a pane's visible rows, their text, the pop panel zones the
-//!   classifier finds in them, and what the prompt box holds.
+//!   classifier finds in them, what the prompt box holds, and whether a turn
+//!   is under way.
 //! - `Mark`, `TabMark`, `Badge`, `Hit`: marks over cells or on a tab, a text
 //!   badge after a tab's title, and a click on a mark (`Feature::on_click`).
 //! - `ActionSpec`, `ActionContext`: actions in the command palette and the key
@@ -36,7 +41,9 @@ pub mod verify_stop;
 pub mod voice_light;
 pub mod wire;
 
-use crate::panels::classify::{classify_sent, prompt_box_text, PanelLayout, Zone};
+use crate::panels::classify::{
+    classify_sent, prompt_box_typed, session_working, squash, PanelLayout, Zone,
+};
 use crate::panels::RowView;
 use config::keyassignment::KeyAssignment;
 use config::Config;
@@ -44,7 +51,7 @@ use mux::pane::{Pane, PaneId};
 use mux::tab::TabId;
 use mux::Mux;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -101,6 +108,9 @@ pub trait Feature: Sync {
 
     /// Ben clicked one of its clickable marks.
     fn on_click(&self, _hit: &Hit, _ctx: &mut ActionContext) {}
+
+    /// What became of a prompt it gave `send_when_idle`.
+    fn on_sent(&self, _sent: &Sent) {}
 }
 
 /// Every feature, in the order their hooks are called.
@@ -389,6 +399,7 @@ pub struct SessionEvent {
 
 /// One poll.
 pub struct Tick {
+    #[allow(dead_code)] // For the features still to come.
     pub now: Instant,
 }
 
@@ -550,6 +561,7 @@ fn tick(config: &Config) {
         }
         feature.on_tick(&tick);
     }
+    drain_outbox(config, &closed, now);
 }
 
 // ---------------------------------------------------------------- Screen
@@ -561,7 +573,8 @@ pub enum PromptBox {
     /// place, or the pane is not a Claude session.
     Absent,
     Empty,
-    /// Text Ben typed and has not sent, whitespace taken out.
+    /// Text someone typed and has not sent, whitespace taken out; Claude
+    /// Code's dim placeholder or suggestion is not counted.
     Holds(String),
 }
 
@@ -579,19 +592,8 @@ pub struct Screen {
 impl Screen {
     /// The pane's visible screen now (not where it is scrolled to).
     pub fn read(pane: &dyn Pane) -> Screen {
-        let dims = pane.get_dimensions();
-        let top = dims.physical_top;
-        let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as StableRowIndex);
-        let palette = pane.palette();
-        let rows = lines
-            .iter()
-            .map(|line| RowView::from_line(line, &palette))
-            .collect();
-        Self::from_rows(
-            rows,
-            dims.cols,
-            &crate::panels::sent::for_pane(pane.pane_id()),
-        )
+        let (rows, ncols) = crate::panels::visible_rows(pane);
+        Self::from_rows(rows, ncols, &crate::panels::sent::for_pane(pane.pane_id()))
     }
 
     /// `rows` classified with the messages Ben sent, `sent`.
@@ -631,12 +633,23 @@ impl Screen {
             .collect()
     }
 
+    /// What the prompt box holds that someone typed: Claude Code's dim
+    /// placeholder and dim suggestion count as empty
+    /// (`classify::prompt_box_typed`).
     pub fn prompt_box(&self) -> PromptBox {
-        match prompt_box_text(&self.rows, self.ncols) {
+        match prompt_box_typed(&self.rows, self.ncols) {
             None => PromptBox::Absent,
             Some(text) if text.is_empty() => PromptBox::Empty,
             Some(text) => PromptBox::Holds(text),
         }
+    }
+
+    /// Whether the screen shows the session at work on a turn
+    /// (`classify::session_working`), whatever the lights file says: the
+    /// file lags the screen by up to a poll, and a turn too quick for the
+    /// HUD is never lit at all.
+    pub fn working(&self) -> bool {
+        session_working(&self.rows, self.ncols)
     }
 }
 
@@ -660,24 +673,44 @@ pub fn recent_text(pane: &dyn Pane, rows: usize) -> Vec<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     EmptyText,
+    /// The pane is gone.
     NoPane,
     /// The pane has no Claude session the HUD knows.
     NoSession,
-    /// The session is working or holding.
+    /// The session is working or holding, by the lights file or on screen.
     Busy,
     /// A dialog or permission prompt stands where the prompt box was.
     NoPromptBox,
     /// Ben has text in the prompt box that he has not sent.
     PromptBoxHoldsText,
+    /// Writing the text or the Enter to the pane failed; the pane is still
+    /// there, so a prompt waiting for it is kept.
+    WriteFailed,
+    /// The text was pasted, but the prompt box did not come to hold exactly
+    /// it within `CONFIRM_FOR`: it is left in the box, not submitted, for Ben
+    /// to see.
+    NotSubmitted,
 }
 
-/// How long after the text the Enter that submits it is sent, so that Claude
-/// Code takes it as its own key and not as part of the paste.
-const SUBMIT_AFTER: Duration = Duration::from_millis(150);
+/// How often the prompt box is read after the paste, until it holds the
+/// text. The first read is this long after the paste, so the Enter that
+/// follows is taken by Claude Code as its own key and not as part of the
+/// paste (150 ms worked in Ben's use of `send_prompt` before the check).
+const CONFIRM_EVERY: Duration = Duration::from_millis(150);
 
-/// Whether a prompt may be sent to a session in `state` whose prompt box is
-/// `prompt_box`.
-fn check_send(text: &str, state: SessionState, prompt_box: &PromptBox) -> Result<(), Refusal> {
+/// How long the prompt box may take to show the pasted text before the
+/// prompt is left unsubmitted. A guess: a local session echoes a paste in a
+/// frame or two; an ssh session can take most of a second.
+const CONFIRM_FOR: Duration = Duration::from_secs(2);
+
+/// Whether a prompt may be sent to a session in `state` whose screen shows
+/// the prompt box `prompt_box`, and shows it at work when `working`.
+fn check_send(
+    text: &str,
+    state: SessionState,
+    prompt_box: &PromptBox,
+    working: bool,
+) -> Result<(), Refusal> {
     if text.trim().is_empty() {
         return Err(Refusal::EmptyText);
     }
@@ -686,6 +719,9 @@ fn check_send(text: &str, state: SessionState, prompt_box: &PromptBox) -> Result
         SessionState::NoSession => return Err(Refusal::NoSession),
         SessionState::Working | SessionState::Holding => return Err(Refusal::Busy),
     }
+    if working {
+        return Err(Refusal::Busy);
+    }
     match prompt_box {
         PromptBox::Empty => Ok(()),
         PromptBox::Absent => Err(Refusal::NoPromptBox),
@@ -693,34 +729,108 @@ fn check_send(text: &str, state: SessionState, prompt_box: &PromptBox) -> Result
     }
 }
 
-/// Sends `text` to pane `pane`'s Claude session and submits it: pasted, then
-/// Enter. Only to an idle session whose prompt box is on screen and empty, so
-/// nothing lands in a dialog, in a working session or on Ben's own unsent
-/// words. The one way the trial features send a prompt. GUI thread only.
-pub fn send_prompt(pane_id: PaneId, text: &str) -> Result<(), Refusal> {
+/// Whether the prompt box, holding `typed` (`prompt_box_typed`), shows
+/// exactly the pasted text, `pasted` as `squash` gives it. Claude Code shows
+/// a long paste collapsed, as `[Pasted text #1 +12 lines]`; the box was
+/// empty before the paste, so the collapse alone is the paste. The form of
+/// the collapse is a guess from Claude Code 2.1: no fixture has one.
+fn paste_shown(pasted: &str, typed: Option<&str>) -> bool {
+    match typed {
+        Some(typed) => typed == pasted || is_collapsed_paste(typed),
+        None => false,
+    }
+}
+
+/// `[Pastedtext#N]` or `[Pastedtext#N+Mlines]`, whitespace taken out.
+fn is_collapsed_paste(typed: &str) -> bool {
+    let Some(rest) = typed
+        .strip_prefix("[Pastedtext#")
+        .and_then(|r| r.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let (n, lines) = match rest.split_once('+') {
+        Some((n, lines)) => (n, lines.strip_suffix("lines").or(lines.strip_suffix("line"))),
+        None => (rest, Some("1")),
+    };
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    digits(n) && lines.map_or(false, digits)
+}
+
+fn live_pane(pane_id: PaneId) -> Option<std::sync::Arc<dyn Pane>> {
+    Mux::try_get().and_then(|mux| mux.get_pane(pane_id))
+}
+
+/// Sends `text` to pane `pane`'s Claude session and submits it: only to an
+/// idle session, not at work on screen, whose prompt box is on screen and
+/// empty, so nothing lands in a dialog, in a working session or on Ben's own
+/// unsent words. The text is pasted; the box is read again until it holds
+/// exactly that text, and only then is the message noted for the pop panels
+/// (`panels::note_sent`, as Ben's Enter is) and Enter pressed. A box that does
+/// not come to hold it is left as it is, unsubmitted.
+///
+/// `Err` when nothing was typed. `Ok` once the text is pasted; `on_done`
+/// is then called on the GUI thread with `Ok` when the Enter was pressed,
+/// or `NotSubmitted`, `WriteFailed` or `NoPane`. The one way the trial
+/// features send a prompt; most do it through `send_when_idle`. GUI thread
+/// only.
+pub fn send_prompt(
+    pane_id: PaneId,
+    text: &str,
+    on_done: impl FnOnce(Result<(), Refusal>) + Send + 'static,
+) -> Result<(), Refusal> {
     let text = text.trim_end();
-    let pane = Mux::try_get()
-        .and_then(|mux| mux.get_pane(pane_id))
-        .ok_or(Refusal::NoPane)?;
-    let prompt_box = Screen::read(&*pane).prompt_box();
-    check_send(text, session(pane_id).state, &prompt_box)?;
+    let pane = live_pane(pane_id).ok_or(Refusal::NoPane)?;
+    let screen = Screen::read(&*pane);
+    check_send(
+        text,
+        session(pane_id).state,
+        &screen.prompt_box(),
+        screen.working(),
+    )?;
     if let Err(err) = type_keys(&*pane, 0, text) {
         log::error!("Loupe trial: sending a prompt to pane {pane_id}: {err:#}");
-        return Err(Refusal::NoPane);
+        return Err(Refusal::WriteFailed);
     }
+    let pasted = squash(&text.chars().collect::<Vec<_>>());
     promise::spawn::spawn_into_main_thread(async move {
-        smol::Timer::after(SUBMIT_AFTER).await;
-        if let Some(pane) = Mux::try_get().and_then(|mux| mux.get_pane(pane_id)) {
-            pane.key_down(KeyCode::Enter, KeyModifiers::NONE).ok();
+        let result = submit_when_shown(pane_id, &pasted).await;
+        if let Err(refusal) = result {
+            log::warn!("Loupe trial: prompt pasted in pane {pane_id} not submitted: {refusal:?}");
         }
+        on_done(result);
     })
     .detach();
     Ok(())
 }
 
+/// Presses Enter in pane `pane_id` once its prompt box shows `pasted`.
+async fn submit_when_shown(pane_id: PaneId, pasted: &str) -> Result<(), Refusal> {
+    let start = Instant::now();
+    loop {
+        smol::Timer::after(CONFIRM_EVERY).await;
+        let pane = live_pane(pane_id).ok_or(Refusal::NoPane)?;
+        let typed = {
+            let (rows, ncols) = crate::panels::visible_rows(&*pane);
+            prompt_box_typed(&rows, ncols)
+        };
+        if paste_shown(pasted, typed.as_deref()) {
+            crate::panels::note_sent(&*pane, config::configuration().loupe_panels);
+            return pane.key_down(KeyCode::Enter, KeyModifiers::NONE).map_err(|err| {
+                log::error!("Loupe trial: submitting a prompt in pane {pane_id}: {err:#}");
+                Refusal::WriteFailed
+            });
+        }
+        if start.elapsed() >= CONFIRM_FOR {
+            return Err(Refusal::NotSubmitted);
+        }
+    }
+}
+
 /// Types into a pane as keys: `backspaces` Backspaces, then `text` as a
-/// paste. The one function that types into a pane, for fn dictation's edits
-/// and `send_prompt`. GUI thread only.
+/// paste. The one function the trial features and fn dictation type through
+/// (Ben's own keys and Loupe's other key handling go their own way).
+/// GUI thread only.
 pub fn type_keys(pane: &dyn Pane, backspaces: usize, text: &str) -> anyhow::Result<()> {
     for _ in 0..backspaces {
         pane.key_down(KeyCode::Backspace, KeyModifiers::NONE).ok();
@@ -729,6 +839,298 @@ pub fn type_keys(pane: &dyn Pane, backspaces: usize, text: &str) -> anyhow::Resu
         pane.send_paste(text)?;
     }
     Ok(())
+}
+
+/// Presses one key in a dialog that stands in place of the prompt box (a
+/// permission prompt's "1", a picker's Escape), with no text and no Enter
+/// after it. Only when the screen shows no prompt box, so it cannot type
+/// into Ben's message: the one way the trial features answer a dialog.
+/// GUI thread only.
+#[allow(dead_code)] // For the features still to come.
+pub fn press_dialog_key(pane_id: PaneId, key: KeyCode) -> Result<(), Refusal> {
+    let pane = live_pane(pane_id).ok_or(Refusal::NoPane)?;
+    if Screen::read(&*pane).prompt_box() != PromptBox::Absent {
+        return Err(Refusal::NoPromptBox);
+    }
+    pane.key_down(key, KeyModifiers::NONE).map_err(|err| {
+        log::error!("Loupe trial: a key to the dialog in pane {pane_id}: {err:#}");
+        Refusal::WriteFailed
+    })
+}
+
+// ---------------------------------------------------------------- Outbox
+
+/// How long a session must have been idle before a prompt goes from the
+/// outbox: the HUD's light can lag a submit by a poll or two, so a session
+/// Ben has just sent to himself may still read idle for a moment.
+const SETTLE: Duration = Duration::from_secs(4);
+
+/// A session still idle this long after a prompt was sent is taken to have
+/// finished a turn too quick for the HUD to light it running.
+const RESEND_AFTER: Duration = Duration::from_secs(45);
+
+/// Where a prompt goes among those already waiting for its pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Before every prompt waiting, as a check on a finished turn must.
+    First,
+    /// After every prompt waiting, as a queued prompt does.
+    Last,
+}
+
+/// A prompt waiting for its pane's session to settle idle: the feature that
+/// asked for it, and that feature's own tag for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outgoing {
+    pub feature: &'static str,
+    pub tag: u64,
+    pub text: String,
+}
+
+/// What became of a prompt from the outbox, handed to its feature's
+/// `on_sent`: `Ok` when it was submitted, or the refusal that ended it
+/// (`NoPane` when its pane went away, `NotSubmitted` when it was pasted but
+/// left unsubmitted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sent {
+    pub pane: PaneId,
+    pub prompt: Outgoing,
+    pub result: Result<(), Refusal>,
+}
+
+#[derive(Default)]
+struct PaneOutbox {
+    waiting: VecDeque<Outgoing>,
+    /// When the last prompt from the outbox went to this pane, by any
+    /// feature: one prompt per idle spell across all of them.
+    sent_at: Option<Instant>,
+}
+
+/// The prompts waiting for each pane. Pure: the poller feeds it the session
+/// states and the time.
+#[derive(Default)]
+struct Outbox {
+    panes: HashMap<PaneId, PaneOutbox>,
+}
+
+impl Outbox {
+    /// Puts `prompt` in pane `pane`'s outbox at `place`; empty text is not
+    /// put.
+    fn push(&mut self, pane: PaneId, mut prompt: Outgoing, place: Place) -> bool {
+        prompt.text = prompt.text.trim().to_string();
+        if prompt.text.is_empty() {
+            return false;
+        }
+        let q = &mut self.panes.entry(pane).or_default().waiting;
+        match place {
+            Place::First => q.push_front(prompt),
+            Place::Last => q.push_back(prompt),
+        }
+        true
+    }
+
+    /// Takes out pane `pane`'s prompts from `feature`, those tagged `tag`
+    /// or all; how many.
+    fn cancel(&mut self, pane: PaneId, feature: &str, tag: Option<u64>) -> usize {
+        let Some(q) = self.panes.get_mut(&pane) else {
+            return 0;
+        };
+        let before = q.waiting.len();
+        q.waiting
+            .retain(|p| !(p.feature == feature && tag.map_or(true, |t| t == p.tag)));
+        before - q.waiting.len()
+    }
+
+    /// Takes out the prompts of features not in `on`; what was taken.
+    fn keep_features(&mut self, on: &HashSet<&str>) -> Vec<(PaneId, Outgoing)> {
+        let mut dropped = vec![];
+        for (pane, q) in self.panes.iter_mut() {
+            let (keep, drop): (VecDeque<_>, VecDeque<_>) =
+                q.waiting.drain(..).partition(|p| on.contains(p.feature));
+            q.waiting = keep;
+            dropped.extend(drop.into_iter().map(|p| (*pane, p)));
+        }
+        dropped
+    }
+
+    /// Pane `pane`'s prompts from `feature`, first to go first.
+    fn waiting(&self, pane: PaneId, feature: &str) -> Vec<Outgoing> {
+        self.panes.get(&pane).map_or(vec![], |q| {
+            q.waiting
+                .iter()
+                .filter(|p| p.feature == feature)
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// The panes with prompts waiting.
+    fn panes(&self) -> Vec<PaneId> {
+        let mut panes: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|(_, q)| !q.waiting.is_empty())
+            .map(|(p, _)| *p)
+            .collect();
+        panes.sort();
+        panes
+    }
+
+    /// The prompt to send to pane `pane` now, its session as `obs`: the
+    /// first waiting, when the session has settled idle and nothing went to
+    /// it in this idle spell, or long enough ago that the turn it began is
+    /// over.
+    fn ready(&self, pane: PaneId, obs: Observed, now: Instant) -> Option<Outgoing> {
+        let q = self.panes.get(&pane)?;
+        let next = q.waiting.front()?;
+        if obs.state != SessionState::Idle || now.saturating_duration_since(obs.since) < SETTLE {
+            return None;
+        }
+        match q.sent_at {
+            None => Some(next.clone()),
+            Some(sent) if sent < obs.since => Some(next.clone()),
+            Some(sent) if now.saturating_duration_since(sent) >= RESEND_AFTER => Some(next.clone()),
+            Some(_) => None,
+        }
+    }
+
+    /// The first prompt of pane `pane` went at `now`.
+    fn mark_sent(&mut self, pane: PaneId, now: Instant) {
+        if let Some(q) = self.panes.get_mut(&pane) {
+            q.waiting.pop_front();
+            q.sent_at = Some(now);
+        }
+    }
+
+    /// Forgets pane `pane`, which is gone; the prompts it held.
+    fn drop_pane(&mut self, pane: PaneId) -> Vec<Outgoing> {
+        self.panes
+            .remove(&pane)
+            .map_or(vec![], |q| q.waiting.into_iter().collect())
+    }
+}
+
+lazy_static::lazy_static! {
+    static ref OUTBOX: Mutex<Outbox> = Mutex::new(Outbox::default());
+}
+
+fn outbox() -> MutexGuard<'static, Outbox> {
+    OUTBOX.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sends `text` to pane `pane` once, through `send_prompt`, when its session
+/// next settles idle (`SETTLE`), at most one prompt per idle spell across all
+/// features; `feature` is told what became of it (`Feature::on_sent`), with
+/// `tag`. Tried at once and then at each poll. False for empty text. GUI
+/// thread only.
+pub fn send_when_idle(
+    feature: &'static str,
+    pane: PaneId,
+    tag: u64,
+    text: &str,
+    place: Place,
+) -> bool {
+    let prompt = Outgoing {
+        feature,
+        tag,
+        text: text.to_string(),
+    };
+    if !outbox().push(pane, prompt, place) {
+        return false;
+    }
+    deliver(pane, Instant::now());
+    true
+}
+
+/// Pane `pane`'s prompts from `feature` still waiting, first to go first.
+pub fn waiting(feature: &str, pane: PaneId) -> Vec<Outgoing> {
+    outbox().waiting(pane, feature)
+}
+
+/// Takes out pane `pane`'s waiting prompts from `feature`, those tagged
+/// `tag` or all; how many. Its feature is not told.
+pub fn cancel_sends(feature: &str, pane: PaneId, tag: Option<u64>) -> usize {
+    outbox().cancel(pane, feature, tag)
+}
+
+/// Hands `sent` to its feature, when that is on. GUI thread only.
+fn report_sent(sent: Sent) {
+    let config = config::configuration();
+    let feature = FEATURES
+        .iter()
+        .copied()
+        .find(|f| f.name() == sent.prompt.feature && f.enabled(&config));
+    if let Some(feature) = feature {
+        feature.on_sent(&sent);
+    }
+}
+
+/// Sends pane `pane`'s first waiting prompt if it is ready; whether the
+/// outbox changed.
+fn deliver(pane: PaneId, now: Instant) -> bool {
+    let Some(prompt) = outbox().ready(pane, session(pane), now) else {
+        return false;
+    };
+    let reported = prompt.clone();
+    let on_done = move |result| {
+        report_sent(Sent {
+            pane,
+            prompt: reported,
+            result,
+        });
+        refresh_windows();
+    };
+    match send_prompt(pane, &prompt.text, on_done) {
+        Ok(()) => {
+            outbox().mark_sent(pane, now);
+            true
+        }
+        Err(Refusal::NoPane) => {
+            let dropped = outbox().drop_pane(pane);
+            for prompt in dropped {
+                report_sent(Sent {
+                    pane,
+                    prompt,
+                    result: Err(Refusal::NoPane),
+                });
+            }
+            true
+        }
+        Err(Refusal::WriteFailed) => {
+            log::warn!("Loupe trial: pane {pane}: writing failed; the prompt waits");
+            false
+        }
+        Err(refusal) => {
+            log::debug!("Loupe trial: pane {pane} not sent to yet: {refusal:?}");
+            false
+        }
+    }
+}
+
+/// At each poll, after the feature hooks: the outbox drops the prompts of
+/// panes that closed and of features switched off, and sends what is ready.
+fn drain_outbox(config: &Config, closed: &[PaneId], now: Instant) {
+    let on: HashSet<&str> = enabled(config).map(|f| f.name()).collect();
+    let mut changed = false;
+    for pane in closed {
+        let dropped = outbox().drop_pane(*pane);
+        changed |= !dropped.is_empty();
+        for prompt in dropped {
+            report_sent(Sent {
+                pane: *pane,
+                prompt,
+                result: Err(Refusal::NoPane),
+            });
+        }
+    }
+    changed |= !outbox().keep_features(&on).is_empty();
+    let panes = outbox().panes();
+    for pane in panes {
+        changed |= deliver(pane, now);
+    }
+    if changed {
+        refresh_windows();
+    }
 }
 
 #[cfg(test)]
@@ -822,34 +1224,172 @@ mod tests {
     fn a_prompt_goes_only_to_an_idle_session_with_an_empty_box() {
         use PromptBox::*;
         use SessionState::*;
-        assert_eq!(check_send("go on", Idle, &Empty), Ok(()));
-        assert_eq!(check_send("  ", Idle, &Empty), Err(Refusal::EmptyText));
+        assert_eq!(check_send("go on", Idle, &Empty, false), Ok(()));
+        assert_eq!(check_send("  ", Idle, &Empty, false), Err(Refusal::EmptyText));
         assert_eq!(
-            check_send("go on", NoSession, &Empty),
+            check_send("go on", NoSession, &Empty, false),
             Err(Refusal::NoSession)
         );
-        assert_eq!(check_send("go on", Working, &Empty), Err(Refusal::Busy));
-        assert_eq!(check_send("go on", Holding, &Empty), Err(Refusal::Busy));
+        assert_eq!(check_send("go on", Working, &Empty, false), Err(Refusal::Busy));
+        assert_eq!(check_send("go on", Holding, &Empty, false), Err(Refusal::Busy));
+        // Lit idle, but at work on screen: the light lags.
+        assert_eq!(check_send("go on", Idle, &Empty, true), Err(Refusal::Busy));
         assert_eq!(
-            check_send("go on", Idle, &Absent),
+            check_send("go on", Idle, &Absent, false),
             Err(Refusal::NoPromptBox)
         );
         assert_eq!(
-            check_send("go on", Idle, &Holds("mine".into())),
+            check_send("go on", Idle, &Holds("mine".into()), false),
             Err(Refusal::PromptBoxHoldsText)
         );
     }
 
     #[test]
+    fn enter_waits_for_exactly_the_pasted_text() {
+        assert!(paste_shown("goon", Some("goon")));
+        assert!(!paste_shown("goon", Some("go")));
+        assert!(!paste_shown("goon", Some("")));
+        assert!(!paste_shown("goon", Some("goonmine")));
+        assert!(!paste_shown("goon", None));
+        assert!(paste_shown("long", Some("[Pastedtext#1+12lines]")));
+        assert!(paste_shown("long", Some("[Pastedtext#3]")));
+        assert!(!paste_shown("long", Some("[Pastedtext#1+12lines]mine")));
+        assert!(!paste_shown("long", Some("[Pastedtext#]")));
+    }
+
+    /// The fixtures' screens as `send_prompt` reads them: a placeholder or
+    /// a suggestion is an empty box; a turn under way is busy.
+    #[test]
+    fn the_fixture_screens_read_as_sending_needs() {
+        use crate::panels::fixtures::{screen, screen_at};
+        let read = |rows: Vec<RowView>| Screen::from_rows(rows, 120, &[]);
+        for name in ["one-line", "tmux-truecolor", "multiline-paste", "picker"] {
+            let s = read(screen_at(name, "Try \""));
+            assert_eq!(s.prompt_box(), PromptBox::Empty, "{}", name);
+            assert!(!s.working(), "{}", name);
+            assert_eq!(
+                check_send("go on", SessionState::Idle, &s.prompt_box(), s.working()),
+                Ok(()),
+                "{}: a first send", name
+            );
+        }
+        let s = read(screen("tool-call"));
+        assert_eq!(s.prompt_box(), PromptBox::Empty);
+        for name in ["one-line", "tool-call", "dialog", "diff", "tmux"] {
+            let s = read(screen_at(name, "esc to interrupt"));
+            assert!(s.working(), "{}", name);
+        }
+        assert_eq!(read(screen("dialog")).prompt_box(), PromptBox::Absent);
+        assert_eq!(read(screen("picker")).prompt_box(), PromptBox::Absent);
+        assert!(matches!(
+            read(screen("multiline-paste-dec16")).prompt_box(),
+            PromptBox::Holds(_)
+        ));
+    }
+
+    fn obs(state: SessionState, since: Instant) -> Observed {
+        Observed { state, since }
+    }
+
+    fn out(feature: &'static str, tag: u64, text: &str) -> Outgoing {
+        Outgoing {
+            feature,
+            tag,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_outbox_keeps_order_and_puts_first_ahead() {
+        let mut o = Outbox::default();
+        assert!(o.push(1, out("queue", 0, "first"), Place::Last));
+        assert!(o.push(1, out("queue", 0, "  second \n"), Place::Last));
+        assert!(!o.push(1, out("queue", 0, "   "), Place::Last));
+        assert!(o.push(1, out("verify_stop", 7, "check"), Place::First));
+        assert_eq!(o.waiting(1, "queue").len(), 2);
+        assert_eq!(o.waiting(2, "queue").len(), 0);
+        let t0 = Instant::now();
+        let idle = obs(SessionState::Idle, t0);
+        assert_eq!(o.ready(1, idle, t0 + SETTLE).map(|p| p.text).as_deref(), Some("check"));
+        o.mark_sent(1, t0 + SETTLE);
+        let later = obs(SessionState::Idle, t0 + SETTLE * 3);
+        assert_eq!(
+            o.ready(1, later, t0 + SETTLE * 4).map(|p| p.text).as_deref(),
+            Some("first")
+        );
+    }
+
+    #[test]
+    fn nothing_goes_to_a_working_or_absent_session() {
+        let mut o = Outbox::default();
+        o.push(1, out("queue", 0, "go on"), Place::Last);
+        let t0 = Instant::now();
+        let then = t0 + SETTLE * 10;
+        assert_eq!(o.ready(1, obs(SessionState::Working, t0), then), None);
+        assert_eq!(o.ready(1, obs(SessionState::Holding, t0), then), None);
+        assert_eq!(o.ready(1, obs(SessionState::NoSession, t0), then), None);
+        assert_eq!(o.ready(2, obs(SessionState::Idle, t0), then), None);
+    }
+
+    #[test]
+    fn an_idle_session_must_settle_first() {
+        let mut o = Outbox::default();
+        o.push(1, out("queue", 0, "go on"), Place::Last);
+        let t0 = Instant::now();
+        let idle = obs(SessionState::Idle, t0);
+        assert_eq!(o.ready(1, idle, t0), None);
+        assert_eq!(o.ready(1, idle, t0 + SETTLE - Duration::from_millis(1)), None);
+        assert!(o.ready(1, idle, t0 + SETTLE).is_some());
+    }
+
+    /// One prompt per idle spell, whichever features they come from, and
+    /// the gate holds when the outbox has run empty in between.
+    #[test]
+    fn one_prompt_per_idle_spell_across_features() {
+        let mut o = Outbox::default();
+        o.push(1, out("queue", 0, "one"), Place::Last);
+        let t0 = Instant::now();
+        let idle = obs(SessionState::Idle, t0);
+        let sent = t0 + SETTLE;
+        o.mark_sent(1, sent);
+        o.push(1, out("wire", 3, "two"), Place::Last);
+        assert_eq!(o.ready(1, idle, sent + Duration::from_secs(1)), None);
+        assert_eq!(o.ready(1, idle, sent + RESEND_AFTER - Duration::from_secs(1)), None);
+        let again = obs(SessionState::Idle, sent + Duration::from_secs(20));
+        assert_eq!(
+            o.ready(1, again, sent + Duration::from_secs(20) + SETTLE)
+                .map(|p| p.text)
+                .as_deref(),
+            Some("two")
+        );
+        // A turn too quick for the HUD to light running: the next goes
+        // after RESEND_AFTER.
+        assert_eq!(
+            o.ready(1, idle, sent + RESEND_AFTER).map(|p| p.text).as_deref(),
+            Some("two")
+        );
+    }
+
+    #[test]
+    fn cancelling_closing_and_switching_off_drop_prompts() {
+        let mut o = Outbox::default();
+        o.push(1, out("queue", 0, "one"), Place::Last);
+        o.push(1, out("queue", 0, "two"), Place::Last);
+        o.push(1, out("wire", 5, "three"), Place::Last);
+        o.push(2, out("wire", 6, "four"), Place::Last);
+        assert_eq!(o.cancel(1, "wire", Some(9)), 0);
+        assert_eq!(o.cancel(1, "queue", None), 2);
+        assert_eq!(o.waiting(1, "wire").len(), 1);
+        assert_eq!(o.drop_pane(1).len(), 1);
+        assert_eq!(o.panes(), vec![2]);
+        let dropped = o.keep_features(&HashSet::from(["queue"]));
+        assert_eq!(dropped, vec![(2, out("wire", 6, "four"))]);
+        assert!(o.panes().is_empty());
+    }
+
+    #[test]
     fn the_screen_reads_the_prompt_box() {
-        let row = |s: &str, n: usize| {
-            let mut text: Vec<char> = s.chars().collect();
-            text.resize(n, ' ');
-            RowView {
-                bg: vec![None; n],
-                text,
-            }
-        };
+        let row = RowView::plain;
         let rule = |n: usize| row(&"─".repeat(n), n);
         let screen = Screen::from_rows(vec![rule(30), row("❯ ", 30), rule(30)], 30, &[]);
         assert_eq!(screen.prompt_box(), PromptBox::Empty);

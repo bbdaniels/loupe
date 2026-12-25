@@ -39,6 +39,29 @@ fn log_bytes(name: &str) -> Vec<u8> {
 
 /// The visible rows of fixture `name` after replaying its log.
 pub fn screen(name: &str) -> Vec<RowView> {
+    replay(name, &log_bytes(name))
+}
+
+/// The visible rows of fixture `name` partway through its log: replayed to
+/// the end of the frame in which `needle` first appears, the next point
+/// where Claude Code shows the cursor again (`ESC [ ? 25 h`), or the log's
+/// end. A screen Claude Code drew and then drew over, such as a brand new
+/// session's placeholder or a turn still working.
+pub fn screen_at(name: &str, needle: &str) -> Vec<RowView> {
+    let bytes = log_bytes(name);
+    let find = |hay: &[u8], what: &[u8], from: usize| {
+        hay[from..]
+            .windows(what.len())
+            .position(|w| w == what)
+            .map(|i| from + i)
+    };
+    let at = find(&bytes, needle.as_bytes(), 0)
+        .unwrap_or_else(|| panic!("fixture {}: no {:?}", name, needle));
+    let end = find(&bytes, b"\x1b[?25h", at).map_or(bytes.len(), |i| i + 6);
+    replay(name, &bytes[..end])
+}
+
+fn replay(name: &str, bytes: &[u8]) -> Vec<RowView> {
     let rows = rows_of(name);
     let mut term = Terminal::new(
         TerminalSize {
@@ -53,7 +76,7 @@ pub fn screen(name: &str) -> Vec<RowView> {
         "fixture",
         Box::new(Vec::new()),
     );
-    term.advance_bytes(log_bytes(name));
+    term.advance_bytes(bytes);
     let palette = ColorPalette::default();
     let screen = term.screen();
     let lines = screen.lines_in_phys_range(screen.phys_row(0)..screen.phys_row(rows as i64));
@@ -64,20 +87,27 @@ pub fn screen(name: &str) -> Vec<RowView> {
             // The terminal model keeps a row as short as what was written to it.
             row.text.resize(COLUMNS, ' ');
             row.bg.resize(COLUMNS, None);
+            row.dim.resize(COLUMNS, false);
             row
         })
         .collect()
 }
 
 /// Prints one fixture's screen: row index, whether the row carries Claude
-/// Code's message background, and the trimmed text. Run with
+/// Code's message background, the trimmed text, and its dim cells. Run with
 /// `cargo test -p wezterm-gui dump_fixture -- --ignored --nocapture`, with the
-/// fixture name in the environment variable `FIXTURE`.
+/// fixture name in the environment variable `FIXTURE`, and to see the screen
+/// partway through, the text that first appears there in `FIXTURE_AT`
+/// (`screen_at`).
 #[test]
 #[ignore]
 fn dump_fixture() {
     let name = std::env::var("FIXTURE").expect("set FIXTURE to a fixture name");
-    for (i, row) in screen(&name).iter().enumerate() {
+    let rows = match std::env::var("FIXTURE_AT") {
+        Ok(needle) => screen_at(&name, &needle),
+        Err(_) => screen(&name),
+    };
+    for (i, row) in rows.iter().enumerate() {
         let ben = row.bg.iter().any(|b| *b == Some((55, 55, 55)));
         let text: String = row.text.iter().collect();
         let mut others: Vec<_> = row
@@ -93,12 +123,25 @@ fn dump_fixture() {
         } else {
             format!(" [other backgrounds {:?}]", others)
         };
+        let dim: String = row
+            .text
+            .iter()
+            .zip(&row.dim)
+            .filter(|(_, d)| **d)
+            .map(|(c, _)| *c)
+            .collect();
+        let dim = if dim.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" [dim {:?}]", dim.trim())
+        };
         println!(
-            "{:2} {} {}{}",
+            "{:2} {} {}{}{}",
             i,
             if ben { "B" } else { "." },
             text.trim_end(),
-            others
+            others,
+            dim
         );
     }
 }

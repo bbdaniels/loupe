@@ -274,17 +274,79 @@ pub fn prompt_input(rows: &[RowView], ncols: usize) -> Option<String> {
 /// `Some("")` for an empty prompt box, `None` with no prompt box or a dialog
 /// in its place.
 pub fn prompt_box_text(rows: &[RowView], ncols: usize) -> Option<String> {
+    read_prompt_box(rows, ncols, false)
+}
+
+/// What the prompt box's input holds that was typed: as `prompt_box_text`,
+/// with the dim cells left out (`RowView::dim`), so Claude Code's
+/// placeholder in an empty box (`Try "write a test for <filepath>"`) and the
+/// dim suggestion it offers after a turn read as the empty box they are.
+/// For a prompt sent by Loupe, which must not land on Ben's own words but
+/// must not take a suggestion for them either.
+pub fn prompt_box_typed(rows: &[RowView], ncols: usize) -> Option<String> {
+    read_prompt_box(rows, ncols, true)
+}
+
+/// Whether the screen shows Claude Code at work on a turn: "esc to
+/// interrupt" in the footer under the prompt box, or the spinner row above
+/// it, a glyph and a word ending in `…` ("· Prestidigitating… (running
+/// UserPromptSubmit hook · 0s)", "✽ Pouncing…"). A finished turn's row,
+/// "✻ Worked for 8s · done 1:40 PM", has no `…`, and its footer no "esc to
+/// interrupt". Both patterns are read from Claude Code 2.1 in the fixtures;
+/// a later version may word them otherwise. With no prompt box, the last
+/// three rows are searched for the footer.
+pub fn session_working(rows: &[RowView], ncols: usize) -> bool {
+    let blank: Vec<bool> = rows.iter().map(RowView::is_blank).collect();
+    let text = |r: usize| rows[r].text.iter().collect::<String>();
+    let footer = |from: usize| (from..rows.len()).any(|r| text(r).contains("esc to interrupt"));
+    let Some((pb, _)) = find_prompt_box(rows, ncols, &blank) else {
+        return footer(rows.len().saturating_sub(3));
+    };
+    let spinner = (0..pb.start)
+        .rev()
+        .filter(|&r| !blank[r])
+        .take(3)
+        .any(|r| is_spinner_row(&text(r)));
+    footer(pb.end) || spinner
+}
+
+/// Claude Code's spinner row while it works: one glyph, a space, and a word
+/// ending in `…`.
+fn is_spinner_row(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    let glyph = words.next().unwrap_or("");
+    let word = words.next().unwrap_or("");
+    glyph.chars().count() == 1
+        && glyph.chars().all(|c| "·✢✳✶✻✽*".contains(c))
+        && word.ends_with('…')
+        && word.chars().count() > 1
+}
+
+/// The prompt box's input, whitespace taken out, with or without its dim
+/// cells: the one reading behind `prompt_box_text` and `prompt_box_typed`.
+fn read_prompt_box(rows: &[RowView], ncols: usize, typed_only: bool) -> Option<String> {
     let blank: Vec<bool> = rows.iter().map(RowView::is_blank).collect();
     let (pb, _) = find_prompt_box(rows, ncols, &blank)?;
     let mut inside = pb.filter(|&r| !is_rule_row(&rows[r], ncols));
-    let first = &rows[inside.next()?];
+    let first_row = inside.next()?;
+    let first = &rows[first_row];
     let start = first.text.iter().position(|c| *c != ' ')?;
     if !is_marker(first.text[start]) {
         return None;
     }
-    let mut text = squash(&first.text[start + 1..]);
+    let cells = |row: &RowView, from: usize| -> String {
+        let kept = row
+            .text
+            .iter()
+            .enumerate()
+            .skip(from)
+            .filter(|(col, _)| !(typed_only && row.is_dim(*col)))
+            .map(|(_, c)| c);
+        squash(kept)
+    };
+    let mut text = cells(first, start + 1);
     for r in inside {
-        text.push_str(&squash(&rows[r].text));
+        text.push_str(&cells(&rows[r], 0));
     }
     Some(text)
 }
@@ -639,6 +701,7 @@ mod tests {
                 .take(ncols)
                 .collect(),
             bg: vec![bg; ncols],
+            dim: vec![false; ncols],
         }
     }
 
@@ -1009,6 +1072,7 @@ mod tests {
                 .take(40)
                 .collect(),
             bg: vec![Some((55, 55, 55)); 40],
+            dim: vec![false; 40],
         };
         assert!(classify(&[plain_row("", 40), row]).is_none());
     }
@@ -1166,6 +1230,66 @@ mod tests {
         assert_eq!(prompt_box_text(&held, ncols).as_deref(), Some("hello"));
         assert_eq!(prompt_box_text(&[plain_row("● Done.", ncols)], ncols), None);
         assert_eq!(prompt_box_text(&screen("dialog"), 120), None);
+    }
+
+    /// A working session is told from an idle one on screen: the footer's
+    /// "esc to interrupt" and the spinner while a turn runs, neither once it
+    /// is done.
+    #[test]
+    fn a_working_session_is_told_from_an_idle_one() {
+        use crate::panels::fixtures::screen_at;
+        for name in ["one-line", "tool-call", "dialog", "diff", "tmux"] {
+            let rows = screen_at(name, "esc to interrupt");
+            assert!(session_working(&rows, 120), "{}: working not seen", name);
+        }
+        for name in ["one-line", "tool-call", "diff", "tmux-truecolor", "multiline-paste"] {
+            assert!(!session_working(&screen(name), 120), "{}: idle read as working", name);
+        }
+        // The spinner alone, footer cut off.
+        let ncols = 30;
+        let rows = vec![
+            plain_row("✽ Pouncing…", ncols),
+            plain_row("", ncols),
+            rule_row(ncols),
+            plain_row("❯ ", ncols),
+            rule_row(ncols),
+        ];
+        assert!(session_working(&rows, ncols));
+        let mut done = rows.clone();
+        done[0] = plain_row("✻ Churned for 2s · done 1:30 PM", ncols);
+        assert!(!session_working(&done, ncols));
+    }
+
+    /// Claude Code's dim placeholder in an empty box and its dim suggestion
+    /// after a turn are no one's words: `prompt_box_typed` leaves them out,
+    /// while `prompt_box_text`, which Enter reads, still sees them.
+    #[test]
+    fn dim_placeholder_text_is_not_typed() {
+        use crate::panels::fixtures::screen_at;
+        // The placeholder on the first screen of a session.
+        for name in ["one-line", "tmux-truecolor", "multiline-paste", "picker"] {
+            let rows = screen_at(name, "Try \"");
+            assert_eq!(
+                prompt_box_typed(&rows, 120).as_deref(),
+                Some(""),
+                "{}: the placeholder reads as typed", name
+            );
+            assert!(
+                prompt_box_text(&rows, 120).map_or(false, |t| t.starts_with("Try")),
+                "{}: no placeholder on the screen read", name
+            );
+        }
+        // The suggestion after a turn, all of it dim.
+        let rows = screen("tool-call");
+        assert_eq!(
+            prompt_box_text(&rows, 120).as_deref(),
+            Some("showmewhat'sinnotes.txt")
+        );
+        assert_eq!(prompt_box_typed(&rows, 120).as_deref(), Some(""));
+        // Typed text is read whole.
+        let rows = screen("multiline-paste-dec16");
+        assert_eq!(prompt_box_typed(&rows, 120), prompt_box_text(&rows, 120));
+        assert_eq!(prompt_box_typed(&screen("dialog"), 120), None);
     }
 
     /// With no painted background at all, a message Ben sent is found by its

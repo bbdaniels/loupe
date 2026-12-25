@@ -16,7 +16,7 @@ use wezterm_term::Line;
 pub mod classify;
 pub mod colors;
 #[cfg(test)]
-mod fixtures;
+pub(crate) mod fixtures;
 pub mod geometry;
 pub mod sent;
 
@@ -147,14 +147,20 @@ pub struct RowView {
     pub text: Vec<char>,
     /// The resolved background of each cell, `None` for the default background.
     pub bg: Vec<Option<Rgb>>,
+    /// Whether each cell is drawn at half intensity (SGR 2): Claude Code's
+    /// placeholder in an empty prompt box, such as `Try "write a test for
+    /// <filepath>"`, is the dim text on screen that nobody typed.
+    pub dim: Vec<bool>,
 }
 
 impl RowView {
     pub fn from_line(line: &Line, palette: &ColorPalette) -> RowView {
         let mut text = vec![' '; line.len()];
         let mut bg = vec![None; line.len()];
+        let mut dim = vec![false; line.len()];
         for cell in line.visible_cells() {
             let color = resolve_bg(cell.attrs().background(), palette);
+            let half = cell.attrs().intensity() == wezterm_term::Intensity::Half;
             // One cell, one entry: the first character of the cell's
             // grapheme stands for it, so a combining mark, variation selector
             // or joined sequence never moves the columns after it. A wide
@@ -167,9 +173,30 @@ impl RowView {
                 if let Some(slot) = bg.get_mut(column + offset) {
                     *slot = color;
                 }
+                if let Some(slot) = dim.get_mut(column + offset) {
+                    *slot = half;
+                }
             }
         }
-        RowView { text, bg }
+        RowView { text, bg, dim }
+    }
+
+    /// A row of `text` on the default background, padded with spaces to
+    /// `ncols`, no cell dim: for tests and for rows built from plain text.
+    pub fn plain(text: &str, ncols: usize) -> RowView {
+        let mut chars: Vec<char> = text.chars().collect();
+        chars.resize(ncols.max(chars.len()), ' ');
+        let n = chars.len();
+        RowView {
+            text: chars,
+            bg: vec![None; n],
+            dim: vec![false; n],
+        }
+    }
+
+    /// Whether cell `col` is drawn at half intensity.
+    pub fn is_dim(&self, col: usize) -> bool {
+        self.dim.get(col).copied().unwrap_or(false)
     }
 
     /// True when every cell is a space.
@@ -198,6 +225,36 @@ pub fn resolve_bg(attr: ColorAttribute, palette: &ColorPalette) -> Option<Rgb> {
 /// Converts points to pixels at the given dots per inch.
 pub fn pt_to_px(pt: f32, dpi: usize) -> f32 {
     pt * dpi as f32 / 72.0
+}
+
+/// A pane's visible rows now (not where it is scrolled to), as the
+/// classifier reads them, and its width in cells. The one reading of a live
+/// pane's rows, for the message Ben sends (`note_sent`) and the trial
+/// features' `trial::Screen`; painting reads the lines it is drawing.
+pub fn visible_rows(pane: &dyn mux::pane::Pane) -> (Vec<RowView>, usize) {
+    let dims = pane.get_dimensions();
+    let top = dims.physical_top;
+    let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as isize);
+    let palette = pane.palette();
+    let rows = lines
+        .iter()
+        .map(|line| RowView::from_line(line, &palette))
+        .collect();
+    (rows, dims.cols)
+}
+
+/// A message is being sent from `pane`'s prompt box, by Ben's Enter or by a
+/// trial feature's (`trial::send_prompt`): in a Claude session with pop
+/// panels (`switch` is `loupe_panels`), the box's text is the message, which
+/// the panels then find by its text (`sent`). Read just before the Enter.
+pub fn note_sent(pane: &dyn mux::pane::Pane, switch: bool) {
+    if !panels_enabled(switch, || pane.copy_user_vars()) {
+        return;
+    }
+    let (rows, ncols) = visible_rows(pane);
+    if let Some(text) = classify::prompt_input(&rows, ncols) {
+        sent::record(pane.pane_id(), text);
+    }
 }
 
 /// Panels are drawn when the configuration switch is on and Lua has marked

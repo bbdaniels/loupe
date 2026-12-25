@@ -601,22 +601,9 @@ impl super::TermWindow {
 
     /// Ben pressed Enter in `pane`: in a Claude session with pop panels,
     /// the prompt box's text is the message he is sending, which the panels
-    /// then find by its text (`panels::sent`).
+    /// then find by its text (`panels::note_sent`).
     fn note_sent_message(&self, pane: &Arc<dyn Pane>) {
-        if !crate::panels::panels_enabled(self.config.loupe_panels, || pane.copy_user_vars()) {
-            return;
-        }
-        let dims = pane.get_dimensions();
-        let top = dims.physical_top;
-        let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as isize);
-        let palette = pane.palette();
-        let rows: Vec<crate::panels::RowView> = lines
-            .iter()
-            .map(|line| crate::panels::RowView::from_line(line, &palette))
-            .collect();
-        if let Some(text) = crate::panels::classify::prompt_input(&rows, dims.cols) {
-            crate::panels::sent::record(pane.pane_id(), text);
-        }
+        crate::panels::note_sent(&**pane, self.config.loupe_panels);
     }
 
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
