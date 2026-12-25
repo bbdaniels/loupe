@@ -1517,6 +1517,8 @@ pub struct Reply {
     pub id: String,
     pub at: Option<chrono::DateTime<chrono::Utc>>,
     pub usage: Usage,
+    /// Its text blocks, in order, a blank line between two.
+    pub text: String,
 }
 
 /// One tool call: `started` is when it began to run (its `call-started`
@@ -1603,6 +1605,19 @@ impl Transcript {
         self.replies.last().map(|r| r.usage.context())
     }
 
+    /// The result of the last turn: its last reply with text, when that
+    /// came after the last prompt (wire sends it on). A turn whose replies
+    /// after its prompt hold no text has none; a reply or prompt with no
+    /// time is taken to be in order.
+    pub fn last_result(&self) -> Option<&Reply> {
+        let reply = self.replies.iter().rev().find(|r| !r.text.is_empty())?;
+        let prompt_at = self.prompts.last().and_then(|p| p.at);
+        match (prompt_at, reply.at) {
+            (Some(prompt), Some(reply_at)) if reply_at < prompt => None,
+            _ => Some(reply),
+        }
+    }
+
     /// Adds one transcript line.
     pub fn add_line(&mut self, line: &str) {
         let Ok(line) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -1647,11 +1662,24 @@ impl Transcript {
                     id: id.to_string(),
                     at,
                     usage,
+                    text: String::new(),
                 });
             }
         }
+        let reply = self.reply_at[id];
         let blocks = message.get("content").and_then(|v| v.as_array());
         for block in blocks.into_iter().flatten() {
+            if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+                let text = block.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let held = &mut self.replies[reply].text;
+                if !text.trim().is_empty() {
+                    if !held.is_empty() {
+                        held.push_str("\n\n");
+                    }
+                    held.push_str(text.trim());
+                }
+                continue;
+            }
             if block.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
                 continue;
             }
@@ -2391,6 +2419,35 @@ mod tests {
         assert!(tool.is_error);
         assert_eq!(tool.duration(), Some(Duration::from_millis(2500)));
         assert_eq!(t.stops.len(), 1);
+        // The text of a reply is kept; a reply of thinking and tools has none.
+        assert_eq!(t.replies[0].text, "");
+        assert_eq!(t.replies[1].text, "Two tests fail.");
+        // The last prompt came after the last text: that turn has no result.
+        assert_eq!(t.last_result(), None);
+    }
+
+    #[test]
+    fn the_last_result_is_the_last_text_after_the_last_prompt() {
+        let lines: Vec<&str> = TRANSCRIPT.lines().collect();
+        let t = Transcript::parse(&lines[..9].join("\n"));
+        let result = t.last_result().unwrap();
+        assert_eq!(
+            (result.id.as_str(), result.text.as_str()),
+            ("msg_2", "Two tests fail.")
+        );
+        // A reply's text blocks over several lines join, a blank line apart.
+        let mut t = t;
+        t.add_line(r#"{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"  One is flaky.\n"}]},"timestamp":"2026-12-20T17:25:01.100Z"}"#);
+        t.add_line(r#"{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":" "}]}}"#);
+        assert_eq!(
+            t.last_result().unwrap().text,
+            "Two tests fail.\n\nOne is flaky."
+        );
+        assert_eq!(t.replies.len(), 2);
+        // A later reply of tools alone leaves the last text the result.
+        t.add_line(r#"{"type":"assistant","message":{"id":"msg_4","content":[{"type":"tool_use","id":"toolu_c","name":"Read","input":{}}]},"timestamp":"2026-12-20T17:25:02.000Z"}"#);
+        assert_eq!(t.last_result().unwrap().id, "msg_2");
+        assert_eq!(Transcript::default().last_result(), None);
     }
 
     #[test]

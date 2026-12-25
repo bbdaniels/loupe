@@ -859,6 +859,14 @@ pub struct Config {
     /// with a link drawn between their tabs.
     #[dynamic(default)]
     pub loupe_trial_wire: bool,
+    /// The words `loupe_trial_wire` sends before a result; `{folder}` is
+    /// replaced by the folder of the session the result came from.
+    #[dynamic(default = "default_loupe_trial_wire_prompt")]
+    pub loupe_trial_wire_prompt: String,
+    /// The most characters of a result `loupe_trial_wire` sends; a longer
+    /// result is cut there, and the prompt says so.
+    #[dynamic(default = "default_loupe_trial_wire_max_chars")]
+    pub loupe_trial_wire_max_chars: usize,
     /// Buttons: the options in a reply are drawn as clickable marks; a
     /// click sends that answer.
     #[dynamic(default)]
@@ -2095,6 +2103,16 @@ fn default_loupe_trial_morning_open_prompt() -> String {
     "Open a work session on the {project} project, then do this card from \
      the Ready column of its board:"
         .to_string()
+}
+
+fn default_loupe_trial_wire_prompt() -> String {
+    "Ben wired the session in {folder} to you: it finished a turn, and its \
+     result follows. Take it up in your own work."
+        .to_string()
+}
+
+fn default_loupe_trial_wire_max_chars() -> usize {
+    8000
 }
 
 fn default_loupe_trial_voice_light_scorer_command() -> String {
