@@ -1083,6 +1083,73 @@ pub enum Refusal {
 
 /// How often the prompt box is read after the paste, until it holds the
 /// text. The first read is this long after the paste, so the Enter that
+impl Refusal {
+    /// Why a prompt was not sent, in a few words for a badge.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::EmptyText => "nothing to send",
+            Self::NoPane => "the pane is gone",
+            Self::NoSession => "no session here",
+            Self::Busy => "the session is busy",
+            Self::NoPromptBox => "a dialog is open",
+            Self::PromptBoxHoldsText => "the prompt box holds text",
+            Self::WriteFailed => "writing failed",
+            Self::NotSubmitted => "pasted but not submitted",
+        }
+    }
+}
+
+/// Short notices, one per pane, shown after a tab's title for `lasts` and
+/// then dropped: what became of a send Ben made without looking at its
+/// pane. One per feature, in a static; the feature draws `badge` in its
+/// `tab_badge` and calls `expire` in its `on_tick`.
+pub struct Notices {
+    lasts: Duration,
+    notes: Mutex<Vec<(PaneId, String, Instant)>>,
+}
+
+impl Notices {
+    pub const fn new(lasts: Duration) -> Self {
+        Self {
+            lasts,
+            notes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<(PaneId, String, Instant)>> {
+        self.notes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Shows `text` for pane `pane` from `at`, in place of its notice before.
+    pub fn show(&self, pane: PaneId, text: String, at: Instant) {
+        let mut notes = self.lock();
+        notes.retain(|(p, _, _)| *p != pane);
+        notes.push((pane, text, at));
+    }
+
+    /// The newest notice still showing at `now` for any of `panes`.
+    pub fn text(&self, panes: &[PaneId], now: Instant) -> Option<String> {
+        self.lock()
+            .iter()
+            .rev()
+            .find(|(p, _, at)| panes.contains(p) && now.saturating_duration_since(*at) < self.lasts)
+            .map(|(_, text, _)| text.clone())
+    }
+
+    /// Drops the notices shown longer than `lasts` by `now`; whether any was.
+    pub fn expire(&self, now: Instant) -> bool {
+        let mut notes = self.lock();
+        let before = notes.len();
+        notes.retain(|(_, _, at)| now.saturating_duration_since(*at) < self.lasts);
+        notes.len() != before
+    }
+
+    /// Forgets pane `pane`, which is gone.
+    pub fn forget(&self, pane: PaneId) {
+        self.lock().retain(|(p, _, _)| *p != pane);
+    }
+}
+
 /// follows is taken by Claude Code as its own key and not as part of the
 /// paste (150 ms worked in Ben's use of `send_prompt` before the check).
 const CONFIRM_EVERY: Duration = Duration::from_millis(150);
@@ -2315,6 +2382,28 @@ mod tests {
         // A tab 40 high has strips 5 thick.
         let tab = tab_box(100., 200.);
         let (strip, hit) = tab_mark_box(Some(&(0.25..0.5)), tab, 0).unwrap();
+    #[test]
+    fn a_notice_shows_for_its_pane_until_it_expires() {
+        let notices = Notices::new(Duration::from_secs(5));
+        let t0 = Instant::now();
+        notices.show(1, "first".to_string(), t0);
+        notices.show(2, "other pane".to_string(), t0);
+        notices.show(1, "second".to_string(), t0 + Duration::from_secs(1));
+        assert_eq!(
+            notices.text(&[1], t0 + Duration::from_secs(2)).as_deref(),
+            Some("second")
+        );
+        assert_eq!(notices.text(&[3], t0), None);
+        // Pane 2's notice is past its time; pane 1's is not yet.
+        let later = t0 + Duration::from_millis(5500);
+        assert_eq!(notices.text(&[2], later), None);
+        assert!(notices.expire(later));
+        assert!(!notices.expire(later));
+        assert_eq!(notices.text(&[1, 2], later).as_deref(), Some("second"));
+        notices.forget(1);
+        assert_eq!(notices.text(&[1], later), None);
+    }
+
         assert_eq!(strip, euclid::rect(150., 45., 50., 5.));
         assert_eq!(hit, euclid::rect(150., 44., 50., 6.));
         // A moment is still drawn, and kept inside the tab at its end.
