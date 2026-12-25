@@ -178,7 +178,11 @@ impl Handoffs {
     /// Matches pane `pane` to transcript `path`; false when another pane
     /// has it.
     fn adopt(&mut self, pane: PaneId, path: &Path) -> bool {
-        if self.paths.iter().any(|(p, held)| *p != pane && held == path) {
+        if self
+            .paths
+            .iter()
+            .any(|(p, held)| *p != pane && held == path)
+        {
             return false;
         }
         self.paths.insert(pane, path.to_path_buf());
@@ -258,7 +262,8 @@ impl Handoffs {
             return None;
         };
         if brief_exists {
-            self.phases.insert(pane, Phase::Starting { path: path.clone() });
+            self.phases
+                .insert(pane, Phase::Starting { path: path.clone() });
             Some(path)
         } else {
             self.phases.insert(pane, Phase::NoBrief { path });
@@ -270,10 +275,9 @@ impl Handoffs {
     /// handoff whose request went.
     fn start_now(&mut self, pane: PaneId) -> Option<PathBuf> {
         match self.phase(pane) {
-            Phase::Writing { path, .. }
-            | Phase::NoBrief { path }
-            | Phase::NoSuccessor { path } => {
-                self.phases.insert(pane, Phase::Starting { path: path.clone() });
+            Phase::Writing { path, .. } | Phase::NoBrief { path } | Phase::NoSuccessor { path } => {
+                self.phases
+                    .insert(pane, Phase::Starting { path: path.clone() });
                 Some(path)
             }
             _ => None,
@@ -426,7 +430,10 @@ fn read_context(pane: PaneId, file: Option<TranscriptFile>, first_seen: SystemTi
 fn ask(pane: PaneId, tokens: Option<u64>) {
     let path = brief_path(pane, SystemTime::now());
     if let Err(err) = std::fs::create_dir_all(brief_folder()) {
-        log::warn!("Loupe handoff: making {}: {err:#}", brief_folder().display());
+        log::warn!(
+            "Loupe handoff: making {}: {err:#}",
+            brief_folder().display()
+        );
     }
     send_when_idle(
         NAME,
@@ -564,9 +571,10 @@ impl Feature for Handoff {
             if let Phase::Writing { path, .. } = &phase {
                 let observed = session(pane);
                 let idle_since = (observed.state == SessionState::Idle).then_some(observed.since);
-                let over = state()
-                    .handoffs
-                    .quick_turn_over(pane, idle_since, path.exists(), tick.now);
+                let over =
+                    state()
+                        .handoffs
+                        .quick_turn_over(pane, idle_since, path.exists(), tick.now);
                 if over {
                     let path = state().handoffs.brief_turn_over(pane, true);
                     if let Some(path) = path {
@@ -578,19 +586,15 @@ impl Feature for Handoff {
             }
             let job = {
                 let mut state = state();
-                let due = state
-                    .read_at
-                    .get(&pane)
-                    .map_or(true, |at| tick.now.saturating_duration_since(*at) >= READ_EVERY);
+                let due = state.read_at.get(&pane).map_or(true, |at| {
+                    tick.now.saturating_duration_since(*at) >= READ_EVERY
+                });
                 if !state.handoffs.watching(pane) || !due || state.reading.contains(&pane) {
                     continue;
                 }
                 state.reading.insert(pane);
                 state.read_at.insert(pane, tick.now);
-                let first_seen = *state
-                    .first_seen
-                    .entry(pane)
-                    .or_insert_with(SystemTime::now);
+                let first_seen = *state.first_seen.entry(pane).or_insert_with(SystemTime::now);
                 (state.files.remove(&pane), first_seen)
             };
             let (file, first_seen) = job;
@@ -608,7 +612,10 @@ impl Feature for Handoff {
                                 tokens = None;
                             }
                         }
-                        state.handoffs.context(pane, tokens, threshold).then_some(tokens)
+                        state
+                            .handoffs
+                            .context(pane, tokens, threshold)
+                            .then_some(tokens)
                     };
                     if let Some(tokens) = ask_now {
                         log::info!(
@@ -860,7 +867,10 @@ mod tests {
     #[test]
     fn the_prompts_name_the_brief_and_are_one_line() {
         let path = brief_path(3, UNIX_EPOCH + Duration::from_secs(1_766_000_000));
-        assert_eq!(path, PathBuf::from("/tmp/loupe-handoff/pane3-1766000000.md"));
+        assert_eq!(
+            path,
+            PathBuf::from("/tmp/loupe-handoff/pane3-1766000000.md")
+        );
         let request = request_prompt(&path, Some(161_000));
         assert!(request.contains("161000 tokens"));
         assert!(request.contains("/tmp/loupe-handoff/pane3-1766000000.md"));

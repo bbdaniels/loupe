@@ -262,7 +262,9 @@ fn verifier() -> MutexGuard<'static, Verifier> {
 }
 
 fn send(pane: PaneId) {
-    let prompt = config::configuration().loupe_trial_verify_stop_prompt.clone();
+    let prompt = config::configuration()
+        .loupe_trial_verify_stop_prompt
+        .clone();
     if !send_when_idle(NAME, pane, 0, &prompt, Place::First) {
         // An empty prompt in the configuration: nothing to send.
         log::warn!("Loupe verify_stop: loupe_trial_verify_stop_prompt is empty");
@@ -377,8 +379,16 @@ mod tests {
     fn turn(v: &mut Verifier, t0: Instant, start: u64, secs: u64, interrupted: bool) -> Command {
         let s = t0 + Duration::from_secs(start);
         let e = s + Duration::from_secs(secs);
-        v.on_session(&event(1, SessionState::Idle, SessionState::Working, s), false, MIN);
-        v.on_session(&event(1, SessionState::Working, SessionState::Idle, e), interrupted, MIN)
+        v.on_session(
+            &event(1, SessionState::Idle, SessionState::Working, s),
+            false,
+            MIN,
+        );
+        v.on_session(
+            &event(1, SessionState::Working, SessionState::Idle, e),
+            interrupted,
+            MIN,
+        )
     }
 
     #[test]
@@ -395,10 +405,18 @@ mod tests {
         assert_eq!(v.phase(1), Phase::Checked);
         // Ben's next turn clears the mark as it starts and is verified.
         let s = t0 + Duration::from_secs(400);
-        v.on_session(&event(1, SessionState::Idle, SessionState::Working, s), false, MIN);
+        v.on_session(
+            &event(1, SessionState::Idle, SessionState::Working, s),
+            false,
+            MIN,
+        );
         assert_eq!(v.phase(1), Phase::None);
         let e = s + Duration::from_secs(60);
-        let end = v.on_session(&event(1, SessionState::Working, SessionState::Idle, e), false, MIN);
+        let end = v.on_session(
+            &event(1, SessionState::Working, SessionState::Idle, e),
+            false,
+            MIN,
+        );
         assert_eq!(end, Command::Send);
     }
 
@@ -480,7 +498,11 @@ mod tests {
         let t0 = Instant::now();
         let mut v = Verifier::default();
         turn(&mut v, t0, 0, 60, false);
-        v.on_session(&event(1, SessionState::Idle, SessionState::NoSession, t0), false, MIN);
+        v.on_session(
+            &event(1, SessionState::Idle, SessionState::NoSession, t0),
+            false,
+            MIN,
+        );
         assert_eq!(v.phase(1), Phase::None);
         assert!(v.panes.is_empty());
     }
@@ -493,7 +515,9 @@ mod tests {
             "  ⎿  Interrupted · What should Claude do instead?",
             "",
         ])));
-        assert!(!shows_interrupted(&lines(&["● Interrupted the build, as asked."])));
+        assert!(!shows_interrupted(&lines(&[
+            "● Interrupted the build, as asked."
+        ])));
         assert!(!shows_interrupted(&[]));
     }
 
