@@ -9,7 +9,9 @@
 //! `loupe_trial_wire_prompt` and cut to `loupe_trial_wire_max_chars`, to the
 //! second session through `send_when_idle`. A link is drawn from the first
 //! tab to the second (`TabLink`); a click on it shows the second tab.
-//! `wire.cut` takes away every wire to or from the front tab.
+//! `wire.cut` takes away every wire to or from the front tab. A wire not
+//! made (no such tab, the same tab, one wired already, or a loop) is said
+//! for a few seconds on the tab it was asked from.
 //!
 //! One session may be wired to several, and several to one; a wire that
 //! would close a loop (A to B and B to A, or longer) is refused, so results
@@ -24,7 +26,8 @@
 use super::{
     activate_tab, cancel_sends, panes_of_tab, refresh_windows, run_job, send_when_idle,
     session_cwd, transcript_for, waiting, window_and_tab_of_pane, ActionContext, ActionSpec, Badge,
-    Feature, Hit, Place, Refusal, Sent, SessionEvent, SessionState, TabLink, Transcript,
+    Feature, Hit, Notices, Place, Refusal, Sent, SessionEvent, SessionState, TabLink, Tick,
+    Transcript,
 };
 use chrono::{DateTime, Utc};
 use config::Config;
@@ -33,7 +36,7 @@ use mux::tab::TabId;
 use mux::Mux;
 use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Wire;
 pub static FEATURE: Wire = Wire;
@@ -101,6 +104,15 @@ enum Refused {
 }
 
 impl Refused {
+    /// The refusal in a few words, for the tab's badge.
+    fn words(self) -> &'static str {
+        match self {
+            Refused::SamePane => "that is this tab",
+            Refused::Exists => "wired already",
+            Refused::Loop => "would close a loop",
+        }
+    }
+
     fn text(self) -> &'static str {
         match self {
             Refused::SamePane => "That is this tab.",
@@ -304,6 +316,9 @@ fn read_result(pane: PaneId) -> Option<Result_> {
     }
 }
 
+/// How long a wire not made is said on its tab.
+static NOTICES: Notices = Notices::new(Duration::from_secs(8));
+
 lazy_static::lazy_static! {
     static ref WIRES: Mutex<Wires> = Mutex::new(Wires::default());
 }
@@ -360,11 +375,17 @@ fn connect(from: PaneId, ctx: &mut ActionContext) {
         };
         let Some(to) = tab_index(&answer, tabs.len()).and_then(|i| tabs[i].1) else {
             log::warn!("Loupe wire: no tab numbered {answer:?}");
+            NOTICES.show(from, "no such tab".to_string(), Instant::now());
+            refresh_windows();
             return;
         };
-        match wires().connect(from, to, Utc::now()) {
+        let made = wires().connect(from, to, Utc::now());
+        match made {
             Ok(_) => log::info!("Loupe wire: pane {from} wired to pane {to}"),
-            Err(refused) => log::warn!("Loupe wire: {}", refused.text()),
+            Err(refused) => {
+                log::warn!("Loupe wire: {}", refused.text());
+                NOTICES.show(from, refused.words().to_string(), Instant::now());
+            }
         }
         refresh_windows();
     });
@@ -432,7 +453,14 @@ impl Feature for Wire {
         );
     }
 
+    fn on_tick(&self, tick: &Tick) {
+        if NOTICES.expire(tick.now) {
+            refresh_windows();
+        }
+    }
+
     fn on_pane_closed(&self, pane: PaneId) {
+        NOTICES.forget(pane);
         let cut = wires().cut(&[pane]);
         drop_links(cut);
     }
@@ -452,6 +480,12 @@ impl Feature for Wire {
             .iter()
             .flat_map(|p| waiting(NAME, *p).into_iter().map(move |o| (*p, o.tag)))
             .collect();
+        if let Some(text) = NOTICES.text(panes, Instant::now()) {
+            return Some(Badge {
+                text: format!("Wire: {text}"),
+                color: Some(STUCK_COLOR.to_string()),
+            });
+        }
         wires().badge(panes, |pane, id| waiting_tags.contains(&(pane, id)))
     }
 
@@ -521,6 +555,24 @@ mod tests {
         // Two paths to one pane are no loop.
         assert!(w.connect(1, 3, at(MADE)).is_ok());
         assert!(Refused::Loop.text().contains("loop"));
+    }
+
+    #[test]
+    fn a_wire_not_made_is_said_in_a_few_words_on_its_tab() {
+        let mut w = Wires::default();
+        assert_eq!(w.connect(1, 1, at(MADE)), Err(Refused::SamePane));
+        for refused in [Refused::SamePane, Refused::Exists, Refused::Loop] {
+            let words = refused.words();
+            assert!(words.len() <= 24 && !words.ends_with('.'), "{}", words);
+        }
+        let t0 = Instant::now();
+        NOTICES.show(41, Refused::Loop.words().to_string(), t0);
+        assert_eq!(
+            NOTICES.text(&[40, 41], t0).as_deref(),
+            Some("would close a loop")
+        );
+        assert_eq!(NOTICES.text(&[40, 41], t0 + Duration::from_secs(9)), None);
+        NOTICES.forget(41);
     }
 
     #[test]
