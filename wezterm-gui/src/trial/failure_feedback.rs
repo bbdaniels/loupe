@@ -31,18 +31,24 @@
 //! pass`, `Tests: fail, sent`). `failure_feedback.run` runs them now and
 //! sends a failure; `failure_feedback.stop` ends the watch. Several tabs in
 //! one folder share one watch, and a failure goes to each of them. With the
-//! switch turned off, a watch ends at its next change or result.
+//! switch turned off, every watch ends. A watch that ends (the last of its
+//! tabs stops it or closes, or the switch goes off) kills its run under way,
+//! and a result or a file watch that comes in for a watch or a run no longer
+//! there is dropped, so it never lands on a new watch of the same folder.
+//! The watch on the files is set up off the GUI thread too, for a large
+//! folder takes a while to watch.
 
 use super::{
-    cancel_sends, refresh_windows, run_command, run_job, send_when_idle, session_cwd, waiting,
-    watch_files, ActionContext, ActionSpec, Badge, CommandOutput, Feature, FileWatch, Notices,
-    Place, Refusal, Sent, Tick,
+    cancel_sends, refresh_windows, run_command_until, run_job, send_when_idle, session_cwd,
+    waiting, watch_files, ActionContext, ActionSpec, Badge, Cancel, CommandOutput, Feature,
+    FileWatch, Notices, Place, Refusal, Sent, Tick,
 };
 use config::Config;
 use mux::pane::PaneId;
 use mux::tab::TabId;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -357,12 +363,66 @@ fn tag_of(key: &str) -> u64 {
 
 // ---------------------------------------------------------------- Watches
 
+/// Ids for watches and runs, so that what comes in for one that has ended
+/// is not taken by the one in its place.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// One watched folder.
 struct Watch {
+    id: u64,
     command: String,
     panes: Vec<PaneId>,
     runs: Runs,
-    _files: Option<FileWatch>,
+    /// The run under way: its id, and the way to end it.
+    run: Option<(u64, Cancel)>,
+    /// The watch on the files, once it is set up (`files_set_up`).
+    files: Option<FileWatch>,
+}
+
+impl Watch {
+    fn new(command: String, pane: PaneId) -> Self {
+        Self {
+            id: next_id(),
+            command,
+            panes: vec![pane],
+            runs: Runs::new(),
+            run: None,
+            files: None,
+        }
+    }
+
+    /// A new run under way, in place of any before it, which is ended.
+    fn begin_run(&mut self) -> (u64, Cancel) {
+        let run = (next_id(), Cancel::new());
+        if let Some((_, before)) = self.run.replace(run.clone()) {
+            before.cancel();
+        }
+        run
+    }
+
+    /// Run `run` ended; whether it is the run under way, whose result counts.
+    fn end_run(&mut self, run: u64) -> bool {
+        match &self.run {
+            Some((id, _)) if *id == run => {
+                self.run = None;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Drop for Watch {
+    /// A watch that ends kills its run under way.
+    fn drop(&mut self) {
+        if let Some((_, cancel)) = &self.run {
+            cancel.cancel();
+        }
+    }
 }
 
 lazy_static::lazy_static! {
@@ -414,36 +474,67 @@ fn watch(pane: PaneId, root: PathBuf, command: String) {
         refresh_windows();
         return;
     }
+    let watch = Watch::new(command, pane);
+    let id = watch.id;
+    all.insert(root.clone(), watch);
+    let start = all.get_mut(&root).map_or(false, |w| w.runs.ask(false));
+    drop(all);
+    set_up_files(id, root.clone());
+    if start {
+        launch(root);
+    }
+}
+
+/// Sets up the watch on the files under `root` for watch `id`, off the GUI
+/// thread.
+fn set_up_files(id: u64, root: PathBuf) {
     let on_change = {
         let root = root.clone();
-        move |_paths: Vec<PathBuf>| changed(&root)
+        move |_paths: Vec<PathBuf>| changed(&root, id)
     };
-    let files = match watch_files(&root, on_change) {
-        Ok(files) => files,
-        Err(err) => {
+    let job_root = root.clone();
+    run_job(
+        move || watch_files(&job_root, on_change),
+        move |result| files_set_up(id, root, result),
+    );
+}
+
+/// The watch on the files under `root` for watch `id` is set up, or could
+/// not be. Dropped when that watch has ended; a watch whose files cannot be
+/// watched ends.
+fn files_set_up(id: u64, root: PathBuf, result: anyhow::Result<FileWatch>) {
+    if !still_on() {
+        return;
+    }
+    let mut all = watches();
+    let ours = all.get(&root).map_or(false, |w| w.id == id);
+    match result {
+        Ok(files) if ours => {
+            if let Some(watch) = all.get_mut(&root) {
+                watch.files = Some(files);
+            }
+        }
+        Ok(files) => {
             drop(all);
+            // It ends as it drops, outside the lock.
+            drop(files);
+        }
+        Err(err) => {
             log::warn!(
                 "Loupe failure feedback: watching {}: {err:#}",
                 root.display()
             );
-            NOTICES.show(pane, "Tests: cannot watch".to_string(), Instant::now());
+            let ended = if ours { all.remove(&root) } else { None };
+            drop(all);
+            if let Some(watch) = &ended {
+                for pane in &watch.panes {
+                    cancel_sends(NAME, *pane, None);
+                    NOTICES.show(*pane, "Tests: cannot watch".to_string(), Instant::now());
+                }
+            }
+            drop(ended);
             refresh_windows();
-            return;
         }
-    };
-    all.insert(
-        root.clone(),
-        Watch {
-            command,
-            panes: vec![pane],
-            runs: Runs::new(),
-            _files: Some(files),
-        },
-    );
-    let start = all.get_mut(&root).map_or(false, |w| w.runs.ask(false));
-    drop(all);
-    if start {
-        launch(root);
     }
 }
 
@@ -469,13 +560,14 @@ fn stop(pane: PaneId) {
     drop(ended);
 }
 
-/// The files under `root` changed.
-fn changed(root: &Path) {
+/// The files under `root`, watched for watch `id`, changed.
+fn changed(root: &Path, id: u64) {
     if !still_on() {
         return;
     }
     let start = watches()
         .get_mut(root)
+        .filter(|watch| watch.id == id)
         .map_or(false, |watch| watch.runs.ask(true));
     if start {
         launch(root.to_path_buf());
@@ -486,9 +578,9 @@ fn changed(root: &Path) {
 fn launch(root: PathBuf) {
     let config = config::configuration();
     let limit = Duration::from_secs(config.loupe_trial_failure_feedback_timeout_secs.max(1));
-    let Some((command, panes)) = watches()
-        .get(&root)
-        .map(|w| (w.command.clone(), w.panes.clone()))
+    let Some((command, panes, (run, cancel))) = watches()
+        .get_mut(&root)
+        .map(|w| (w.command.clone(), w.panes.clone(), w.begin_run()))
     else {
         return;
     };
@@ -500,19 +592,31 @@ fn launch(root: PathBuf) {
     let job_root = root.clone();
     let job_command = command.clone();
     run_job(
-        move || run_command(&job_command, Some(job_root.as_path()), limit),
-        move |result| finished(root, command, limit, result),
+        move || run_command_until(&job_command, Some(job_root.as_path()), limit, &cancel),
+        move |result| finished(root, run, command, limit, result),
     );
 }
 
-/// A run of `command` in `root` ended.
+/// Run `run` of `command` in `root` ended. Dropped when it is not the run
+/// under way of the watch on `root` (that watch ended, or it is a new one).
 fn finished(
     root: PathBuf,
+    run: u64,
     command: String,
     limit: Duration,
     result: anyhow::Result<CommandOutput>,
 ) {
     if !still_on() {
+        return;
+    }
+    let current = watches()
+        .get_mut(&root)
+        .map_or(false, |watch| watch.end_run(run));
+    if !current {
+        log::debug!(
+            "Loupe failure feedback: a run in {} ended after its watch",
+            root.display()
+        );
         return;
     }
     let config = config::configuration();
@@ -743,6 +847,32 @@ mod tests {
             stderr: stderr.to_string(),
             timed_out: false,
         }
+    }
+
+    #[test]
+    fn a_new_run_ends_the_one_before_and_only_the_run_under_way_counts() {
+        let mut watch = Watch::new("cargo test".to_string(), 1);
+        let (first, first_cancel) = watch.begin_run();
+        let (second, second_cancel) = watch.begin_run();
+        assert_ne!(first, second);
+        assert!(first_cancel.is_cancelled());
+        assert!(!second_cancel.is_cancelled());
+        assert!(!watch.end_run(first));
+        assert!(watch.end_run(second));
+        // Its result is taken once.
+        assert!(!watch.end_run(second));
+        // A new watch of the same folder takes nothing of the old one's.
+        let mut again = Watch::new("cargo test".to_string(), 1);
+        assert_ne!(again.id, watch.id);
+        assert!(!again.end_run(second));
+    }
+
+    #[test]
+    fn a_watch_that_ends_kills_its_run() {
+        let mut watch = Watch::new("cargo test".to_string(), 1);
+        let (_, cancel) = watch.begin_run();
+        drop(watch);
+        assert!(cancel.is_cancelled());
     }
 
     #[test]

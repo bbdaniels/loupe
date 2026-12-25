@@ -52,7 +52,8 @@
 //!   in place of the pane or LoupeHUD's box.
 //! - `run_job`, `run_command`, `CommandOutput`: work off the GUI thread and a
 //!   shell command with a time limit (`login_shell_args`, the same shell for
-//!   a tab opened on a command); `LineChild`, a long-lived child process
+//!   a tab opened on a command), which `run_command_until` also ends on a
+//!   `Cancel`; `LineChild`, a long-lived child process
 //!   spoken to a line at a time (`ChildEvent`); `FileWatch` and
 //!   `watch_files`, a settled watch on a folder's files.
 
@@ -2436,6 +2437,39 @@ pub fn run_command(
     cwd: Option<&std::path::Path>,
     limit: Duration,
 ) -> anyhow::Result<CommandOutput> {
+    run_command_until(command, cwd, limit, &Cancel::new())
+}
+
+/// A way to end a `run_command_until` from another thread: a run whose
+/// result no one wants any more (its watch ended, its switch went off).
+/// Clones share one flag.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(std::sync::Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// `run_command`, which also kills the command and all it started once
+/// `cancel` is cancelled, and is then `Err`. Blocks: a feature calls it
+/// inside `run_job`.
+pub fn run_command_until(
+    command: &str,
+    cwd: Option<&std::path::Path>,
+    limit: Duration,
+    cancel: &Cancel,
+) -> anyhow::Result<CommandOutput> {
+    anyhow::ensure!(!cancel.is_cancelled(), "cancelled before it started");
     use std::io::Read;
     use std::process::Stdio;
     let mut cmd = shell_command(command);
@@ -2469,9 +2503,15 @@ pub fn run_command(
     );
     let started = Instant::now();
     let mut timed_out = false;
+    let mut cancelled = false;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
+        }
+        if cancel.is_cancelled() {
+            cancelled = true;
+            kill_group(&mut child);
+            break child.wait()?;
         }
         if started.elapsed() >= limit {
             timed_out = true;
@@ -2483,6 +2523,11 @@ pub fn run_command(
     // The shell may have exited before what it started: end those too, so
     // that the pipes close.
     kill_group(&mut child);
+    if cancelled {
+        stdout.join().ok();
+        stderr.join().ok();
+        anyhow::bail!("cancelled");
+    }
     Ok(CommandOutput {
         status: if timed_out { None } else { status.code() },
         stdout: stdout.join().unwrap_or_default(),
@@ -2653,7 +2698,9 @@ fn watched_change(root: &std::path::Path, path: &std::path::Path) -> bool {
 /// Watches every file under folder `root`, and once a burst of changes there
 /// has settled (`WATCH_SETTLE`) calls `on_change` on the GUI thread with the
 /// changed paths, sorted, leaving out hidden and build output folders
-/// (`watched_change`). Dropping the watch stops it.
+/// (`watched_change`). Dropping the watch stops it. Blocks while it sets the
+/// watch on every folder under `root`, which in a large tree takes a while:
+/// a feature calls it inside `run_job`.
 #[allow(dead_code)] // A hook for the features still to come.
 pub fn watch_files(
     root: &std::path::Path,
@@ -2875,6 +2922,30 @@ mod tests {
         assert!(out.timed_out);
         assert_eq!(out.status, None);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_cancelled_command_is_killed_with_what_it_started() {
+        let cancel = Cancel::new();
+        let later = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            later.cancel();
+        });
+        let started = Instant::now();
+        let out = run_command_until(
+            "sleep 30 & sleep 30",
+            None,
+            Duration::from_secs(60),
+            &cancel,
+        );
+        assert!(out.is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // Cancelled before it starts, it does not start.
+        assert!(run_command_until("true", None, Duration::from_secs(20), &cancel).is_err());
+        // Not cancelled, it runs as `run_command` does.
+        let out = run_command_until("exit 4", None, Duration::from_secs(20), &Cancel::new());
+        assert_eq!(out.unwrap().status, Some(4));
     }
 
     #[test]
