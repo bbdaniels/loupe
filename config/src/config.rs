@@ -887,6 +887,10 @@ pub struct Config {
     /// calls, errors and stops; a click jumps there.
     #[dynamic(default)]
     pub loupe_trial_timeline: bool,
+    /// How many of the session's latest turns `loupe_trial_timeline` lays
+    /// along the tab, with their tool calls, errors and stops.
+    #[dynamic(default = "default_loupe_trial_timeline_turns")]
+    pub loupe_trial_timeline_turns: usize,
     /// Block cost: each tool block shows its duration and tokens as a small
     /// bar.
     #[dynamic(default)]
@@ -2113,6 +2117,10 @@ fn default_loupe_trial_wire_prompt() -> String {
 
 fn default_loupe_trial_wire_max_chars() -> usize {
     8000
+}
+
+fn default_loupe_trial_timeline_turns() -> usize {
+    10
 }
 
 fn default_loupe_trial_voice_light_scorer_command() -> String {

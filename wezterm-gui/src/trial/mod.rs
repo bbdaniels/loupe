@@ -16,7 +16,8 @@
 //!   `send_when_idle`, the outbox on it that sends once when the session next
 //!   settles idle (`waiting`, `cancel_sends`, `Feature::on_sent`). Both type
 //!   through `type_keys`, the one function the trial code and fn dictation
-//!   type through; `press_dialog_key` answers a dialog.
+//!   type through; `press_dialog_key` answers a dialog; `scroll_session`
+//!   turns the mouse wheel over a session to move its own view.
 //! - `session` and `Feature::on_session`: whether a pane's session is working,
 //!   holding or idle, or has none, read from LoupeHUD's lights file, the source
 //!   of the tab dots (`read_lights`), with the session's folder
@@ -29,7 +30,10 @@
 //!   rows by their text.
 //! - `transcript_for`, `Transcript`, `TranscriptFile`: a session's transcript
 //!   on disk, read as it grows, with its replies, tokens (`Usage`), tool
-//!   calls and their durations (`ToolCall`), and prompts.
+//!   calls and their durations (`ToolCall`), and prompts; `pane_transcript`,
+//!   a pane's transcript kept read off the GUI thread for features that draw
+//!   from it at every paint; `tool_header` and `ToolCall::shown_by`, a tool
+//!   block's header row on screen matched to its call.
 //! - `Mark` and `MarkStyle` (a fill, an underline or a text `Label`) over
 //!   cells; `TabMark`, a square at a tab's corner or a strip along its bottom
 //!   edge (`TabMark::along`, placed by `tab_mark_box`); `TabLink`, a bar
@@ -834,6 +838,7 @@ pub fn start(config: &Config) {
             let config = config::configuration();
             if !any_on(&config) {
                 *poll_state() = Poll::default();
+                transcripts().clear();
                 POLLING.store(false, Ordering::SeqCst);
                 break;
             }
@@ -846,8 +851,10 @@ pub fn start(config: &Config) {
 fn tick(config: &Config) {
     let now = Instant::now();
     let lights = read_lights();
-    let read: HashMap<PaneId, SessionState> =
-        lights.iter().map(|(pane, (state, _))| (*pane, *state)).collect();
+    let read: HashMap<PaneId, SessionState> = lights
+        .iter()
+        .map(|(pane, (state, _))| (*pane, *state))
+        .collect();
     let live: HashSet<PaneId> = Mux::try_get()
         .map(|mux| mux.iter_panes().iter().map(|p| p.pane_id()).collect())
         .unwrap_or_default();
@@ -876,6 +883,7 @@ fn tick(config: &Config) {
         feature.on_tick(&tick);
     }
     drain_outbox(config, &closed, now);
+    read_transcripts(&closed, now);
 }
 
 // ---------------------------------------------------------------- Screen
@@ -1206,7 +1214,10 @@ fn is_collapsed_paste(typed: &str) -> bool {
         return false;
     };
     let (n, lines) = match rest.split_once('+') {
-        Some((n, lines)) => (n, lines.strip_suffix("lines").or(lines.strip_suffix("line"))),
+        Some((n, lines)) => (
+            n,
+            lines.strip_suffix("lines").or(lines.strip_suffix("line")),
+        ),
         None => (rest, Some("1")),
     };
     let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
@@ -1272,10 +1283,12 @@ async fn submit_when_shown(pane_id: PaneId, pasted: &str) -> Result<(), Refusal>
         };
         if paste_shown(pasted, typed.as_deref()) {
             crate::panels::note_sent(&*pane, config::configuration().loupe_panels);
-            return pane.key_down(KeyCode::Enter, KeyModifiers::NONE).map_err(|err| {
-                log::error!("Loupe trial: submitting a prompt in pane {pane_id}: {err:#}");
-                Refusal::WriteFailed
-            });
+            return pane
+                .key_down(KeyCode::Enter, KeyModifiers::NONE)
+                .map_err(|err| {
+                    log::error!("Loupe trial: submitting a prompt in pane {pane_id}: {err:#}");
+                    Refusal::WriteFailed
+                });
         }
         if start.elapsed() >= CONFIRM_FOR {
             return Err(Refusal::NotSubmitted);
@@ -1312,6 +1325,44 @@ pub fn press_dialog_key(pane_id: PaneId, key: KeyCode) -> Result<(), Refusal> {
         log::error!("Loupe trial: a key to the dialog in pane {pane_id}: {err:#}");
         Refusal::WriteFailed
     })
+}
+
+/// Turns the mouse wheel over the middle of pane `pane_id` `notches` times,
+/// up or down, as a mouse report to the program in it: Claude Code draws in
+/// the alternate screen with no terminal scrollback and scrolls its own view
+/// on the wheel, so this is how a feature moves a session's view to an
+/// earlier turn (timeline). Only when the program has taken the mouse in the
+/// alternate screen, for the terminal turns a wheel into arrow keys
+/// otherwise, and an arrow in Claude Code's prompt box recalls history; the
+/// one way the trial features scroll a session. GUI thread only.
+#[allow(dead_code)] // For the features still to come.
+pub fn scroll_session(pane_id: PaneId, up: bool, notches: usize) -> Result<(), Refusal> {
+    use wezterm_term::input::{MouseButton, MouseEvent, MouseEventKind};
+    let pane = live_pane(pane_id).ok_or(Refusal::NoPane)?;
+    if !(pane.is_alt_screen_active() && pane.is_mouse_grabbed()) {
+        return Err(Refusal::NoSession);
+    }
+    let dims = pane.get_dimensions();
+    let event = MouseEvent {
+        kind: MouseEventKind::Press,
+        x: dims.cols / 2,
+        y: (dims.viewport_rows / 2) as wezterm_term::VisibleRowIndex,
+        x_pixel_offset: 0,
+        y_pixel_offset: 0,
+        button: if up {
+            MouseButton::WheelUp(1)
+        } else {
+            MouseButton::WheelDown(1)
+        },
+        modifiers: KeyModifiers::NONE,
+    };
+    for _ in 0..notches {
+        pane.mouse_event(event).map_err(|err| {
+            log::error!("Loupe trial: the wheel in pane {pane_id}: {err:#}");
+            Refusal::WriteFailed
+        })?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- Outbox
@@ -1680,13 +1731,114 @@ pub struct ToolCall {
     pub started: Option<chrono::DateTime<chrono::Utc>>,
     pub ended: Option<chrono::DateTime<chrono::Utc>>,
     pub is_error: bool,
+    /// The input the model gave it, as the transcript holds it.
+    pub input: serde_json::Value,
 }
+
+/// The input fields Claude Code shows in a tool block's header, in the order
+/// they are looked for: a command, a file, a pattern, an address, a query,
+/// a subagent's description. Read from Claude Code 2.1 screens for Bash,
+/// Read and Update (`panels/fixtures/diff.log`); the rest are guesses.
+const TOOL_KEY_FIELDS: [&str; 8] = [
+    "command",
+    "file_path",
+    "notebook_path",
+    "pattern",
+    "url",
+    "query",
+    "description",
+    "prompt",
+];
+
+/// The names Claude Code shows in a tool block's header for a tool whose
+/// name differs there: `Update` for Edit is read from a fixture
+/// (`diff.log`); the rest are guesses.
+const TOOL_SHOWN_NAMES: [(&str, &str); 5] = [
+    ("Edit", "Update"),
+    ("MultiEdit", "Update"),
+    ("Write", "Create"),
+    ("Grep", "Search"),
+    ("Glob", "Search"),
+];
 
 impl ToolCall {
     #[allow(dead_code)] // A hook for the features still to come.
     pub fn duration(&self) -> Option<Duration> {
         (self.ended? - self.started?).to_std().ok()
     }
+
+    /// The input field Claude Code shows in the block's header, its first
+    /// line only: the command, the file, the pattern (`TOOL_KEY_FIELDS`),
+    /// else the first text field; empty when the input has none.
+    pub fn key_argument(&self) -> String {
+        let text = TOOL_KEY_FIELDS
+            .iter()
+            .find_map(|key| self.input.get(*key).and_then(|v| v.as_str()))
+            .or_else(|| {
+                self.input
+                    .as_object()
+                    .and_then(|fields| fields.values().find_map(|v| v.as_str()))
+            })
+            .unwrap_or("");
+        text.lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    }
+
+    /// Whether the tool block whose header is `header` shows this call: the
+    /// names agree (or are a known pair, `TOOL_SHOWN_NAMES`) and one of the
+    /// header's arguments and the call's key argument holds the other,
+    /// whitespace taken out, so that a header cut short with `…`, a relative
+    /// path or a `pattern: "x"` form still matches. A text shorter than
+    /// three characters must match exactly.
+    pub fn shown_by(&self, header: &ToolHeader) -> bool {
+        let names = header.name == self.name
+            || TOOL_SHOWN_NAMES.contains(&(self.name.as_str(), header.name.as_str()));
+        if !names {
+            return false;
+        }
+        let squash_str = |s: &str| squash(&s.chars().collect::<Vec<_>>());
+        let (shown, key) = (squash_str(&header.args), squash_str(&self.key_argument()));
+        if shown.chars().count() < 3 || key.chars().count() < 3 {
+            return shown == key;
+        }
+        key.contains(&shown) || shown.contains(&key)
+    }
+}
+
+/// The header row of a tool block as Claude Code draws it: `● Bash(ls -la)`,
+/// `⏺ Read(notes.txt)` (`⏺` on macOS, `●` elsewhere), its name and the text
+/// between the parentheses, cut short where the row ends or at a `…`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolHeader {
+    pub name: String,
+    pub args: String,
+}
+
+/// The tool block header row `text` is, if it is one: the block's dot, a
+/// name that starts with a capital letter, and an opening parenthesis right
+/// after it. A reply's text after the dot is not a header unless it looks
+/// just so, so a caller matches the header against the transcript
+/// (`ToolCall::shown_by`). An MCP tool's header, which starts with the
+/// server's name in lower case, is not read.
+pub fn tool_header(text: &str) -> Option<ToolHeader> {
+    let rest = text.trim_start().strip_prefix(['●', '⏺'])?.trim_start();
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return None;
+    }
+    let args = rest[name.len()..].strip_prefix('(')?.trim_end();
+    let args = args.strip_suffix(')').unwrap_or(args);
+    let args = args.split('…').next().unwrap_or("").trim();
+    Some(ToolHeader {
+        name,
+        args: args.to_string(),
+    })
 }
 
 /// A user message of the session, and when it was written.
@@ -1847,6 +1999,7 @@ impl Transcript {
                 started: at,
                 ended: None,
                 is_error: false,
+                input: block.get("input").cloned().unwrap_or_default(),
             });
         }
     }
@@ -1940,6 +2093,141 @@ impl TranscriptFile {
         self.read_to += end as u64 + 1;
         Ok(true)
     }
+}
+
+/// How often a watched pane's transcript is read further, and how long a
+/// pane no feature has asked about stays watched.
+const TRANSCRIPT_READ_EVERY: Duration = Duration::from_secs(2);
+const TRANSCRIPT_KEPT_FOR: Duration = Duration::from_secs(60);
+
+/// A pane's transcript as `pane_transcript` keeps it.
+struct WatchedTranscript {
+    file: Option<TranscriptFile>,
+    latest: Option<std::sync::Arc<Transcript>>,
+    asked_at: Instant,
+    read_at: Option<Instant>,
+    reading: bool,
+    /// When it was first asked for: a transcript last written before then
+    /// is taken to be an older session's in the same folder, not this one's.
+    first_seen: SystemTime,
+}
+
+lazy_static::lazy_static! {
+    static ref TRANSCRIPTS: Mutex<HashMap<PaneId, WatchedTranscript>> = Mutex::new(HashMap::new());
+}
+
+fn transcripts() -> MutexGuard<'static, HashMap<PaneId, WatchedTranscript>> {
+    TRANSCRIPTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Pane `pane`'s transcript as last read, for the features that draw from
+/// it at every paint (timeline, block_cost): asking starts the watch, and
+/// the poller reads the file further off the GUI thread every
+/// `TRANSCRIPT_READ_EVERY` while some feature keeps asking, redrawing the
+/// windows when it grew. `None` until a first read finds a transcript of
+/// this session (`transcript_for`, whose limits hold here too): a session
+/// that has not written since it was first asked for is not read, so a
+/// session older than the switch shows nothing until its next turn, and is
+/// then read whole.
+pub fn pane_transcript(pane: PaneId) -> Option<std::sync::Arc<Transcript>> {
+    let now = Instant::now();
+    let mut watched = transcripts();
+    let entry = watched.entry(pane).or_insert_with(|| WatchedTranscript {
+        file: None,
+        latest: None,
+        asked_at: now,
+        read_at: None,
+        reading: false,
+        first_seen: SystemTime::now(),
+    });
+    entry.asked_at = now;
+    entry.latest.clone()
+}
+
+/// Whether watched transcript `w` is due a read at `now`.
+fn transcript_due(w: &WatchedTranscript, now: Instant) -> bool {
+    !w.reading
+        && w.read_at.map_or(true, |at| {
+            now.saturating_duration_since(at) >= TRANSCRIPT_READ_EVERY
+        })
+}
+
+/// Each poll: forgets the transcripts of closed panes and of panes no
+/// feature asked about for `TRANSCRIPT_KEPT_FOR`, and reads the others
+/// further when due.
+fn read_transcripts(closed: &[PaneId], now: Instant) {
+    let due: Vec<(PaneId, Option<TranscriptFile>, SystemTime)> = {
+        let mut watched = transcripts();
+        watched.retain(|pane, w| {
+            !closed.contains(pane)
+                && now.saturating_duration_since(w.asked_at) < TRANSCRIPT_KEPT_FOR
+        });
+        watched
+            .iter_mut()
+            .filter(|(_, w)| transcript_due(w, now))
+            .map(|(pane, w)| {
+                w.reading = true;
+                (*pane, w.file.take(), w.first_seen)
+            })
+            .collect()
+    };
+    for (pane, file, first_seen) in due {
+        run_job(
+            move || read_transcript(pane, file, first_seen),
+            move |(file, grown)| {
+                let changed = {
+                    let mut watched = transcripts();
+                    let Some(w) = watched.get_mut(&pane) else {
+                        return;
+                    };
+                    w.reading = false;
+                    w.read_at = Some(Instant::now());
+                    w.file = file;
+                    match grown {
+                        Some(latest) => {
+                            w.latest = Some(latest);
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if changed {
+                    refresh_windows();
+                }
+            },
+        );
+    }
+}
+
+/// Reads pane `pane`'s transcript further, off the GUI thread: the file,
+/// and the transcript when it grew or is a new file.
+fn read_transcript(
+    pane: PaneId,
+    file: Option<TranscriptFile>,
+    first_seen: SystemTime,
+) -> (Option<TranscriptFile>, Option<std::sync::Arc<Transcript>>) {
+    let Some(path) = transcript_for(pane) else {
+        return (file, None);
+    };
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .map_or(false, |modified| modified >= first_seen);
+    if !fresh {
+        return (file, None);
+    }
+    let (mut file, new) = match file {
+        Some(file) if file.path == path => (file, false),
+        _ => (TranscriptFile::new(path), true),
+    };
+    let grew = match file.update() {
+        Ok(grew) => grew,
+        Err(err) => {
+            log::debug!("Loupe trial: reading {}: {err:#}", file.path.display());
+            false
+        }
+    };
+    let latest = (grew || new).then(|| std::sync::Arc::new(file.transcript.clone()));
+    (Some(file), latest)
 }
 
 // ---------------------------------------------------------------- Dictation
@@ -2075,7 +2363,12 @@ pub fn login_shell_args(command: &str) -> Vec<String> {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/bin/sh".to_string());
-    vec![shell, "-l".to_string(), "-c".to_string(), command.to_string()]
+    vec![
+        shell,
+        "-l".to_string(),
+        "-c".to_string(),
+        command.to_string(),
+    ]
 }
 
 /// Kills the process group that `shell_command` started `child` in.
@@ -2115,8 +2408,18 @@ pub fn run_command(
             String::from_utf8_lossy(&bytes).into_owned()
         })
     };
-    let stdout = read_all(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let stderr = read_all(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let stdout = read_all(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = read_all(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
     let started = Instant::now();
     let mut timed_out = false;
     let status = loop {
@@ -2503,7 +2806,10 @@ mod tests {
         let next = || rx.recv_timeout(Duration::from_secs(20)).unwrap();
         child.send_line(r#"{"id":1,"text":"one"}"#).unwrap();
         child.send_line("two").unwrap();
-        assert_eq!(next(), ChildEvent::Line(r#"{"id":1,"text":"one"}"#.to_string()));
+        assert_eq!(
+            next(),
+            ChildEvent::Line(r#"{"id":1,"text":"one"}"#.to_string())
+        );
         assert_eq!(next(), ChildEvent::Line("two".to_string()));
         assert!(child.send_line("three\nfour").is_err());
         assert!(child.is_running());
@@ -2541,7 +2847,12 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let names: Vec<String> = paths
             .iter()
-            .map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().into_owned())
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect();
         assert!(names.contains(&"src/a.rs".to_string()), "{:?}", names);
         assert!(names.contains(&"src/b.rs".to_string()), "{:?}", names);
@@ -2574,7 +2885,10 @@ mod tests {
             .collect();
         assert_eq!(
             texts,
-            vec![("run the tests", true), ("This session is being continued", false)]
+            vec![
+                ("run the tests", true),
+                ("This session is being continued", false)
+            ]
         );
         // One reply split over two lines counts once, with its last usage.
         let ids: Vec<&str> = t.replies.iter().map(|r| r.id.as_str()).collect();
@@ -2592,6 +2906,89 @@ mod tests {
         assert_eq!(t.replies[1].text, "Two tests fail.");
         // The last prompt came after the last text: that turn has no result.
         assert_eq!(t.last_result(), None);
+    }
+
+    fn tool(name: &str, input: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: "toolu".into(),
+            name: name.into(),
+            reply: "msg".into(),
+            started: None,
+            ended: None,
+            is_error: false,
+            input,
+        }
+    }
+
+    #[test]
+    fn a_tool_call_keeps_its_input_and_names_its_key_argument() {
+        let t = Transcript::parse(TRANSCRIPT);
+        assert_eq!(t.tools[0].key_argument(), "cargo test");
+        let multi = tool(
+            "Bash",
+            serde_json::json!({"command": "\n  cd x &&\n  make"}),
+        );
+        assert_eq!(multi.key_argument(), "cd x &&");
+        let read = tool(
+            "Read",
+            serde_json::json!({"limit": 3, "file_path": "/a/b.rs"}),
+        );
+        assert_eq!(read.key_argument(), "/a/b.rs");
+        let other = tool("Odd", serde_json::json!({"n": 1, "what": "this"}));
+        assert_eq!(other.key_argument(), "this");
+        assert_eq!(tool("Odd", serde_json::Value::Null).key_argument(), "");
+    }
+
+    #[test]
+    fn tool_headers_are_read_from_the_fixture_screens() {
+        let rows = crate::panels::fixtures::screen("diff");
+        let headers: Vec<ToolHeader> = rows
+            .iter()
+            .filter_map(|row| tool_header(&row.text.iter().collect::<String>()))
+            .collect();
+        let names: Vec<&str> = headers.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, vec!["Bash", "Bash", "Read", "Update"]);
+        assert_eq!(headers[2].args, "/data/loupe-fixtures/work/notes.txt");
+        // A reply's text after the dot is not a header.
+        for name in ["one-line", "tool-call", "tmux-dec16", "cutoff"] {
+            for row in crate::panels::fixtures::screen(name) {
+                assert_eq!(tool_header(&row.text.iter().collect::<String>()), None);
+            }
+        }
+        assert_eq!(
+            tool_header("⏺ Bash(cargo test -p wezterm-gui…"),
+            Some(ToolHeader {
+                name: "Bash".into(),
+                args: "cargo test -p wezterm-gui".into()
+            })
+        );
+        assert_eq!(tool_header("● Done (with notes)"), None);
+        assert_eq!(tool_header("● obsidian - read (MCP)(x)"), None);
+    }
+
+    #[test]
+    fn a_header_shows_the_call_whose_name_and_argument_it_holds() {
+        let header = |text: &str| tool_header(text).unwrap();
+        let edit = tool(
+            "Edit",
+            serde_json::json!({"file_path": "/data/w/notes.txt"}),
+        );
+        assert!(edit.shown_by(&header("● Update(/data/w/notes.txt)")));
+        // A path shown relative to the folder.
+        assert!(edit.shown_by(&header("● Update(notes.txt)")));
+        assert!(!edit.shown_by(&header("● Read(/data/w/notes.txt)")));
+        let bash = tool(
+            "Bash",
+            serde_json::json!({"command": "cargo test -p config"}),
+        );
+        assert!(bash.shown_by(&header("● Bash(cargo test…")));
+        assert!(!bash.shown_by(&header("● Bash(ls -la)")));
+        let grep = tool("Grep", serde_json::json!({"pattern": "fn main"}));
+        assert!(grep.shown_by(&header(r#"● Search(pattern: "fn main", path: "src")"#)));
+        // Short texts match only exactly.
+        let ls = tool("Bash", serde_json::json!({"command": "ls"}));
+        assert!(ls.shown_by(&header("● Bash(ls)")));
+        assert!(!ls.shown_by(&header("● Bash(ls -la)")));
     }
 
     #[test]
@@ -2636,11 +3033,17 @@ mod tests {
         let at = |text: &str| Some(chrono::DateTime::parse_from_rfc3339(text).unwrap().into());
         assert!(reader.update().unwrap());
         // Until its call-started line is read, the call started with its reply.
-        assert_eq!(reader.transcript.tools[0].started, at("2026-12-20T17:24:55.900Z"));
+        assert_eq!(
+            reader.transcript.tools[0].started,
+            at("2026-12-20T17:24:55.900Z")
+        );
         writeln!(file, "{}", &lines[5][20..]).unwrap();
         file.flush().unwrap();
         assert!(reader.update().unwrap());
-        assert_eq!(reader.transcript.tools[0].started, at("2026-12-20T17:24:56.800Z"));
+        assert_eq!(
+            reader.transcript.tools[0].started,
+            at("2026-12-20T17:24:56.800Z")
+        );
         assert!(!reader.update().unwrap());
         // Rewritten shorter: read again from the start.
         std::fs::write(&path, format!("{}\n", lines[1])).unwrap();
@@ -2780,13 +3183,22 @@ mod tests {
         use PromptBox::*;
         use SessionState::*;
         assert_eq!(check_send("go on", Idle, &Empty, false), Ok(()));
-        assert_eq!(check_send("  ", Idle, &Empty, false), Err(Refusal::EmptyText));
+        assert_eq!(
+            check_send("  ", Idle, &Empty, false),
+            Err(Refusal::EmptyText)
+        );
         assert_eq!(
             check_send("go on", NoSession, &Empty, false),
             Err(Refusal::NoSession)
         );
-        assert_eq!(check_send("go on", Working, &Empty, false), Err(Refusal::Busy));
-        assert_eq!(check_send("go on", Holding, &Empty, false), Err(Refusal::Busy));
+        assert_eq!(
+            check_send("go on", Working, &Empty, false),
+            Err(Refusal::Busy)
+        );
+        assert_eq!(
+            check_send("go on", Holding, &Empty, false),
+            Err(Refusal::Busy)
+        );
         // Lit idle, but at work on screen: the light lags.
         assert_eq!(check_send("go on", Idle, &Empty, true), Err(Refusal::Busy));
         assert_eq!(
@@ -2825,7 +3237,8 @@ mod tests {
             assert_eq!(
                 check_send("go on", SessionState::Idle, &s.prompt_box(), s.working()),
                 Ok(()),
-                "{}: a first send", name
+                "{}: a first send",
+                name
             );
         }
         let s = read(screen("tool-call"));
@@ -2865,11 +3278,16 @@ mod tests {
         assert_eq!(o.waiting(2, "queue").len(), 0);
         let t0 = Instant::now();
         let idle = obs(SessionState::Idle, t0);
-        assert_eq!(o.ready(1, idle, t0 + SETTLE).map(|p| p.text).as_deref(), Some("check"));
+        assert_eq!(
+            o.ready(1, idle, t0 + SETTLE).map(|p| p.text).as_deref(),
+            Some("check")
+        );
         o.mark_sent(1, t0 + SETTLE);
         let later = obs(SessionState::Idle, t0 + SETTLE * 3);
         assert_eq!(
-            o.ready(1, later, t0 + SETTLE * 4).map(|p| p.text).as_deref(),
+            o.ready(1, later, t0 + SETTLE * 4)
+                .map(|p| p.text)
+                .as_deref(),
             Some("first")
         );
     }
@@ -2893,7 +3311,10 @@ mod tests {
         let t0 = Instant::now();
         let idle = obs(SessionState::Idle, t0);
         assert_eq!(o.ready(1, idle, t0), None);
-        assert_eq!(o.ready(1, idle, t0 + SETTLE - Duration::from_millis(1)), None);
+        assert_eq!(
+            o.ready(1, idle, t0 + SETTLE - Duration::from_millis(1)),
+            None
+        );
         assert!(o.ready(1, idle, t0 + SETTLE).is_some());
     }
 
@@ -2909,7 +3330,10 @@ mod tests {
         o.mark_sent(1, sent);
         o.push(1, out("wire", 3, "two"), Place::Last);
         assert_eq!(o.ready(1, idle, sent + Duration::from_secs(1)), None);
-        assert_eq!(o.ready(1, idle, sent + RESEND_AFTER - Duration::from_secs(1)), None);
+        assert_eq!(
+            o.ready(1, idle, sent + RESEND_AFTER - Duration::from_secs(1)),
+            None
+        );
         let again = obs(SessionState::Idle, sent + Duration::from_secs(20));
         assert_eq!(
             o.ready(1, again, sent + Duration::from_secs(20) + SETTLE)
@@ -2920,7 +3344,9 @@ mod tests {
         // A turn too quick for the HUD to light running: the next goes
         // after RESEND_AFTER.
         assert_eq!(
-            o.ready(1, idle, sent + RESEND_AFTER).map(|p| p.text).as_deref(),
+            o.ready(1, idle, sent + RESEND_AFTER)
+                .map(|p| p.text)
+                .as_deref(),
             Some("two")
         );
     }
