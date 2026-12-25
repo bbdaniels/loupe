@@ -267,6 +267,13 @@ fn find_prompt_box(rows: &[RowView], ncols: usize, blank: &[bool]) -> Option<(Ra
 /// out (`squash`): read when he presses Enter, the moment he sends. `None`
 /// with no prompt box, an empty one, or a dialog in its place.
 pub fn prompt_input(rows: &[RowView], ncols: usize) -> Option<String> {
+    prompt_box_text(rows, ncols).filter(|text| !text.is_empty())
+}
+
+/// What the prompt box's input holds, read as `prompt_input` reads it:
+/// `Some("")` for an empty prompt box, `None` with no prompt box or a dialog
+/// in its place.
+pub fn prompt_box_text(rows: &[RowView], ncols: usize) -> Option<String> {
     let blank: Vec<bool> = rows.iter().map(RowView::is_blank).collect();
     let (pb, _) = find_prompt_box(rows, ncols, &blank)?;
     let mut inside = pb.filter(|&r| !is_rule_row(&rows[r], ncols));
@@ -279,7 +286,7 @@ pub fn prompt_input(rows: &[RowView], ncols: usize) -> Option<String> {
     for r in inside {
         text.push_str(&squash(&rows[r].text));
     }
-    (!text.is_empty()).then(|| text)
+    Some(text)
 }
 
 /// How far a message whose marker row is `i` runs, read from the messages Ben
@@ -1146,6 +1153,19 @@ mod tests {
         let ncols = 30;
         let empty = vec![rule_row(ncols), plain_row("❯ ", ncols), rule_row(ncols)];
         assert_eq!(prompt_input(&empty, ncols), None);
+    }
+
+    /// An empty prompt box is told from a missing one, so that nothing is
+    /// sent while a dialog stands in its place.
+    #[test]
+    fn an_empty_prompt_box_is_told_from_none() {
+        let ncols = 30;
+        let empty = vec![rule_row(ncols), plain_row("❯ ", ncols), rule_row(ncols)];
+        assert_eq!(prompt_box_text(&empty, ncols).as_deref(), Some(""));
+        let held = vec![rule_row(ncols), plain_row("❯ hello", ncols), rule_row(ncols)];
+        assert_eq!(prompt_box_text(&held, ncols).as_deref(), Some("hello"));
+        assert_eq!(prompt_box_text(&[plain_row("● Done.", ncols)], ncols), None);
+        assert_eq!(prompt_box_text(&screen("dialog"), 120), None);
     }
 
     /// With no painted background at all, a message Ben sent is found by its

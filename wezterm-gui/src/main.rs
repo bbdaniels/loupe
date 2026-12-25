@@ -46,6 +46,7 @@ mod helpers;
 mod inputmap;
 mod overlay;
 mod panels;
+mod trial;
 mod quad;
 mod renderstate;
 mod resize_increment_calculator;

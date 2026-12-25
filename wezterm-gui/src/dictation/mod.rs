@@ -45,7 +45,6 @@ use tungstenite::http::HeaderValue;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 use typing::{edit_between, keyterms_header, newest_version, Heard, Resampler, Transcript};
-use wezterm_term::{KeyCode, KeyModifiers};
 
 /// The service's tuning, as Claude Code sends it. The speed probe found the
 /// server ignores endpointing_ms and utterance_end_ms (100 to 3000 ms all
@@ -662,7 +661,8 @@ fn send_audio(socket: &mut Socket, pcm: &mut Vec<i16>, all: bool) -> anyhow::Res
 }
 
 /// Type an edit into the pane on the GUI thread, unless the session was
-/// cancelled by then.
+/// cancelled by then, with the one function that types into a pane
+/// (`crate::trial::type_keys`, which also sends the trial features' prompts).
 fn type_into_pane(
     pane_id: PaneId,
     cancelled: &Arc<AtomicBool>,
@@ -687,13 +687,8 @@ fn type_into_pane(
                 timing.ms_at(queued)
             ));
         }
-        for _ in 0..edit.backspaces {
-            pane.key_down(KeyCode::Backspace, KeyModifiers::NONE).ok();
-        }
-        if !edit.text.is_empty() {
-            if let Err(err) = pane.send_paste(&edit.text) {
-                log::error!("fn dictation: typing into pane {pane_id}: {err:#}");
-            }
+        if let Err(err) = crate::trial::type_keys(&*pane, edit.backspaces, &edit.text) {
+            log::error!("fn dictation: typing into pane {pane_id}: {err:#}");
         }
     })
     .detach();

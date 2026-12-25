@@ -648,6 +648,10 @@ pub enum KeyAssignment {
     PromptInputLine(PromptInputLine),
     InputSelector(InputSelector),
     Confirmation(Confirmation),
+    /// Loupe: an action of a trial feature (wezterm-gui/src/trial), named
+    /// as the feature offers it, such as `queue.add`; it does nothing while
+    /// that feature's switch is off.
+    LoupeTrial(String),
 }
 impl_lua_conversion_dynamic!(KeyAssignment);
 

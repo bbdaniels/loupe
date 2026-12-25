@@ -198,6 +198,13 @@ impl CommandDef {
             }
         }
 
+        // Loupe: the actions of the trial features whose switches are on.
+        for action in crate::trial::palette_actions(config) {
+            if let Some(command) = Self::expand_action(action, config, true) {
+                result.push(command);
+            }
+        }
+
         result
     }
 
@@ -1063,6 +1070,21 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             menubar: &[],
             icon: None,
         },
+        LoupeTrial(name) => {
+            let spec = crate::trial::action_spec(name)?;
+            CommandDef {
+                brief: spec.brief.into(),
+                doc: spec.doc.into(),
+                keys: spec
+                    .keys
+                    .iter()
+                    .map(|(mods, key)| (*mods, key.to_string()))
+                    .collect(),
+                args: &[ArgType::ActivePane],
+                menubar: &[],
+                icon: None,
+            }
+        }
         CloseCurrentTab { confirm: true } => CommandDef {
             brief: "Close current Tab".into(),
             doc: "Closes the current tab, terminating all the \

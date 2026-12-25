@@ -675,6 +675,12 @@ impl crate::TermWindow {
             }
         }
 
+        // Loupe: the marks of the trial features that are on.
+        if crate::trial::any_on(&config) {
+            self.paint_trial_marks(pos, &panel_grid, layers)
+                .context("paint_trial_marks")?;
+        }
+
         /*
         if let Some(zone) = zone {
             // TODO: render a thingy to jump to prior prompt

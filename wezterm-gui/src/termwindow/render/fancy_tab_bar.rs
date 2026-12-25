@@ -550,12 +550,16 @@ impl crate::TermWindow {
         let computed = self.fancy_tab_bar.as_ref().ok_or_else(|| {
             anyhow::anyhow!("paint_fancy_tab_bar called but fancy_tab_bar is None")
         })?;
-        let ui_items = computed.ui_items();
+        let mut ui_items = computed.ui_items();
 
         let gl_state = self.render_state.as_ref().unwrap();
         self.render_element(&computed, gl_state, None)?;
         if self.config.loupe_panels {
             self.paint_tab_plates(computed, gl_state)?;
+        }
+        // Loupe: the tab marks of the trial features that are on.
+        if crate::trial::any_on(&self.config) {
+            self.paint_trial_tab_marks(computed, gl_state, &mut ui_items)?;
         }
 
         Ok(ui_items)

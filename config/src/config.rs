@@ -789,6 +789,50 @@ pub struct Config {
     #[dynamic(default)]
     pub loupe_panels: bool,
 
+    /// Loupe trial features (wezterm-gui/src/trial). Each is off by
+    /// default; with all of them off Loupe behaves as it did before.
+    /// The prompt queue: queue lines for a pane's Claude session and
+    /// send the next one each time the session goes idle.
+    #[dynamic(default)]
+    pub loupe_trial_queue: bool,
+    /// Check, when a session stops, that it did what it said it would.
+    #[dynamic(default)]
+    pub loupe_trial_verify_stop: bool,
+    /// Feed a failing command's output back to the session.
+    #[dynamic(default)]
+    pub loupe_trial_failure_feedback: bool,
+    /// Hand a session's work to a new session.
+    #[dynamic(default)]
+    pub loupe_trial_handoff: bool,
+    /// Open the morning's sessions and panes.
+    #[dynamic(default)]
+    pub loupe_trial_morning_open: bool,
+    /// Wire one session's output into another session.
+    #[dynamic(default)]
+    pub loupe_trial_wire: bool,
+    /// Clickable buttons over the choices a session offers.
+    #[dynamic(default)]
+    pub loupe_trial_buttons: bool,
+    /// Speak a passage of a session's output aloud.
+    #[dynamic(default)]
+    pub loupe_trial_speak_passage: bool,
+    /// Review a diff hunk by hunk.
+    #[dynamic(default)]
+    pub loupe_trial_hunk_review: bool,
+    /// Dictate a prompt to a tab's session.
+    #[dynamic(default)]
+    pub loupe_trial_talk_to_tab: bool,
+    /// A timeline of a session's turns.
+    #[dynamic(default)]
+    pub loupe_trial_timeline: bool,
+    /// The cost of each block of a session's output.
+    #[dynamic(default)]
+    pub loupe_trial_block_cost: bool,
+    /// Light passages of a session's output by how far they are from
+    /// Ben's voice, and rewrite them into it.
+    #[dynamic(default)]
+    pub loupe_trial_voice_light: bool,
+
     /// When true, watch the config file and reload it automatically
     /// when it is detected as changing.
     #[dynamic(default = "default_true")]

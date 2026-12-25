@@ -87,6 +87,7 @@ pub mod render;
 pub mod resize;
 mod selection;
 pub mod spawn;
+mod trial;
 pub mod webgpu;
 use crate::spawn::SpawnWhere;
 use prevcursor::PrevCursorPos;
@@ -164,6 +165,8 @@ pub enum UIItemType {
     ScrollThumb,
     BelowScrollThumb,
     Split(PositionedSplit),
+    /// Loupe: a mark a trial feature drew (crate::trial).
+    Trial(crate::trial::Hit),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -612,6 +615,7 @@ impl TermWindow {
 impl TermWindow {
     pub async fn new_window(mux_window_id: MuxWindowId) -> anyhow::Result<()> {
         let config = configuration();
+        crate::trial::start(&config);
         let dpi = config.dpi.unwrap_or_else(|| ::window::default_dpi()) as usize;
         let fontconfig = Rc::new(FontConfiguration::new(Some(config.clone()), dpi)?);
 
@@ -1785,6 +1789,7 @@ impl TermWindow {
         };
         self.config = config.clone();
         self.palette.take();
+        crate::trial::start(&config);
 
         let mux = Mux::get();
         let window = match mux.get_window(self.mux_window_id) {
@@ -3204,6 +3209,7 @@ impl TermWindow {
             PromptInputLine(args) => self.show_prompt_input_line(args),
             InputSelector(args) => self.show_input_selector(args),
             Confirmation(args) => self.show_confirmation(args),
+            LoupeTrial(name) => self.perform_trial_action(name),
         };
         Ok(PerformAssignmentResult::Handled)
     }

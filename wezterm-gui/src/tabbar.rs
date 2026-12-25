@@ -210,7 +210,7 @@ fn compute_tab_title(
 ) -> TitleText {
     let title = call_format_tab_title(tab, tab_info, pane_info, config, hover, tab_max_width);
 
-    match title {
+    let mut text = match title {
         Some(title) => title,
         None => {
             let mut items = vec![];
@@ -294,7 +294,31 @@ fn compute_tab_title(
                 has_indeterminate,
             }
         }
+    };
+
+    // Loupe: the badges of the trial features that are on, after the title.
+    if crate::trial::any_on(config) {
+        let panes = crate::trial::panes_of_tab(tab.tab_id);
+        for badge in crate::trial::tab_badges(config, tab.tab_id, &panes) {
+            let ends_in_space = text.items.iter().rev().find_map(|item| match item {
+                FormatItem::Text(t) if !t.is_empty() => Some(t.ends_with(' ')),
+                _ => None,
+            });
+            let badge_text = if ends_in_space == Some(true) {
+                format!("{} ", badge.text)
+            } else {
+                format!(" {}", badge.text)
+            };
+            if let Some(color) = badge.color {
+                text.items
+                    .push(FormatItem::Foreground(FormatColor::Color(color)));
+            }
+            text.len += unicode_column_width(&badge_text, None);
+            text.items.push(FormatItem::Text(badge_text));
+        }
     }
+
+    text
 }
 
 fn is_tab_hover(mouse_x: Option<usize>, x: usize, tab_title_len: usize) -> bool {
