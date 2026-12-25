@@ -195,6 +195,26 @@ pub fn any_on(config: &Config) -> bool {
     FEATURES.iter().any(|f| f.enabled(config))
 }
 
+/// When Ben last pressed a key or a mouse button, or turned the wheel, in
+/// any Loupe window. Loupe's own typing and wheel turns go straight to the
+/// pane and are not counted.
+static ACTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Ben pressed a key or a mouse button, or turned the wheel; from the
+/// window code, on the GUI thread. Nothing is kept with every switch off.
+pub fn acted(config: &Config) {
+    if any_on(config) {
+        *ACTED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+}
+
+/// Whether Ben has acted since `at`: work Loupe does on his behalf over
+/// several ticks (a seek by the wheel) stops when he takes over.
+pub fn acted_since(at: Instant) -> bool {
+    let acted_at = *ACTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    acted_at.map_or(false, |acted_at| acted_at > at)
+}
+
 fn enabled<'a>(config: &'a Config) -> impl Iterator<Item = &'static dyn Feature> + 'a {
     FEATURES.iter().copied().filter(move |f| f.enabled(config))
 }
@@ -2789,6 +2809,20 @@ mod tests {
         assert!(palette_actions(&config).is_empty());
         assert!(pane_marks(&config, 1).is_empty());
         assert!(tab_badges(&config, 1, &[1]).is_empty());
+    }
+
+    #[test]
+    fn bens_input_is_kept_only_with_a_switch_on() {
+        let before = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        acted(&Config::default_config());
+        assert!(!acted_since(before), "every switch off keeps nothing");
+        let mut config = Config::default_config();
+        config.loupe_trial_timeline = true;
+        acted(&config);
+        assert!(acted_since(before));
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(!acted_since(Instant::now()));
     }
 
     #[test]

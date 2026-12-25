@@ -430,6 +430,7 @@ impl super::TermWindow {
     pub fn raw_key_event_impl(&mut self, key: RawKeyEvent, context: &dyn WindowOps) {
         if key.key_is_down {
             self.cancel_dictation();
+            crate::trial::acted(&self.config);
         }
         // The leader key is a kind of modal modifier key.
         // It is allowed to be active for up to the leader timeout duration,
@@ -609,6 +610,7 @@ impl super::TermWindow {
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
         if window_key.key_is_down {
             self.cancel_dictation();
+            crate::trial::acted(&self.config);
         }
         let pane = match self.get_active_pane_or_overlay() {
             Some(pane) => pane,

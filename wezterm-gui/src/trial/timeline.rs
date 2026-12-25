@@ -23,9 +23,9 @@
 //! says so.
 
 use super::{
-    activate_tab, live_pane, pane_transcript, refresh_windows, rows_holding, scroll_session,
-    session, squash, tool_header, ActionContext, ActionSpec, Badge, Feature, Hit, Notices, Screen,
-    SessionState, TabMark, Tick, ToolCall, Transcript,
+    acted_since, activate_tab, live_pane, pane_transcript, refresh_windows, rows_holding,
+    scroll_session, session, squash, tool_header, ActionContext, ActionSpec, Badge, Feature, Hit,
+    Notices, Screen, SessionState, TabMark, Tick, ToolCall, Transcript,
 };
 use crate::panels::PanelKind;
 use chrono::{DateTime, Utc};
@@ -399,8 +399,11 @@ fn not_found(pane: PaneId) {
     refresh_windows();
 }
 
-/// Turns the wheel over pane `pane` until its screen shows `target`.
+/// Turns the wheel over pane `pane` until its screen shows `target`. The
+/// search stops when a newer one starts, when the pane closes or the switch
+/// goes off, and when Ben presses a key or a button or turns the wheel.
 fn seek(pane: PaneId, target: Target) {
+    let started = Instant::now();
     let number = {
         let mut state = state();
         state.next_seek += 1;
@@ -413,6 +416,10 @@ fn seek(pane: PaneId, target: Target) {
         loop {
             if state().seeking.get(&pane) != Some(&number) {
                 return;
+            }
+            if acted_since(started) {
+                log::debug!("Loupe timeline: pane {pane}: Ben took over; the search stops");
+                break;
             }
             let Some(live) = live_pane(pane) else {
                 return;
@@ -494,6 +501,10 @@ impl Feature for Timeline {
         if NOTICES.expire(tick.now) {
             refresh_windows();
         }
+    }
+
+    fn on_off(&self) {
+        state().seeking.clear();
     }
 
     fn on_pane_closed(&self, pane: PaneId) {
