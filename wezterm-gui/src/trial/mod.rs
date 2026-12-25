@@ -537,11 +537,14 @@ struct LightsFile {
 struct LightRow {
     pane: PaneId,
     light: String,
+    /// The folder the session runs in, as the HUD knows it.
+    #[serde(default)]
+    cwd: String,
 }
 
-/// The session state of each pane the lights file names, read at `now`
-/// (seconds since 1970); empty when the file is stale or unreadable.
-fn parse_lights(json: &str, now: i64) -> HashMap<PaneId, SessionState> {
+/// The session state and folder of each pane the lights file names, read at
+/// `now` (seconds since 1970); empty when the file is stale or unreadable.
+fn parse_lights(json: &str, now: i64) -> HashMap<PaneId, (SessionState, String)> {
     let file: LightsFile = match serde_json::from_str(json) {
         Ok(file) => file,
         Err(_) => return HashMap::new(),
@@ -551,14 +554,14 @@ fn parse_lights(json: &str, now: i64) -> HashMap<PaneId, SessionState> {
     }
     file.tabs
         .into_iter()
-        .map(|row| (row.pane, SessionState::from_light(&row.light)))
-        .filter(|(_, state)| *state != SessionState::NoSession)
+        .map(|row| (row.pane, (SessionState::from_light(&row.light), row.cwd)))
+        .filter(|(_, (state, _))| *state != SessionState::NoSession)
         .collect()
 }
 
 /// The session states in the lights file now. The file exists only where
 /// LoupeHUD runs (the Mac); elsewhere every pane has no session.
-fn read_lights() -> HashMap<PaneId, SessionState> {
+fn read_lights() -> HashMap<PaneId, (SessionState, String)> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
@@ -604,6 +607,8 @@ fn update_sessions(
 #[derive(Default)]
 struct Poll {
     sessions: HashMap<PaneId, Observed>,
+    /// The folder of each session, as the lights file gives it.
+    cwds: HashMap<PaneId, String>,
     live: HashSet<PaneId>,
 }
 
@@ -654,7 +659,9 @@ pub fn start(config: &Config) {
 
 fn tick(config: &Config) {
     let now = Instant::now();
-    let read = read_lights();
+    let lights = read_lights();
+    let read: HashMap<PaneId, SessionState> =
+        lights.iter().map(|(pane, (state, _))| (*pane, *state)).collect();
     let live: HashSet<PaneId> = Mux::try_get()
         .map(|mux| mux.iter_panes().iter().map(|p| p.pane_id()).collect())
         .unwrap_or_default();
@@ -662,6 +669,11 @@ fn tick(config: &Config) {
         let mut poll = poll_state();
         let (sessions, events) = update_sessions(&poll.sessions, &read, now);
         poll.sessions = sessions;
+        poll.cwds = lights
+            .into_iter()
+            .filter(|(_, (_, cwd))| !cwd.is_empty())
+            .map(|(pane, (_, cwd))| (pane, cwd))
+            .collect();
         let mut closed: Vec<PaneId> = poll.live.difference(&live).copied().collect();
         closed.sort();
         poll.live = live;
@@ -1250,6 +1262,330 @@ fn drain_outbox(config: &Config, closed: &[PaneId], now: Instant) {
     }
 }
 
+// ---------------------------------------------------------------- Transcripts
+
+/// The folder pane `pane`'s session runs in: the one the lights file gives
+/// for it, else the pane's own working directory as its shell reports it.
+pub fn session_cwd(pane: PaneId) -> Option<std::path::PathBuf> {
+    if let Some(cwd) = poll_state().cwds.get(&pane) {
+        return Some(cwd.into());
+    }
+    live_pane(pane)?
+        .get_current_working_dir(mux::pane::CachePolicy::AllowStale)
+        .and_then(|url| url.to_file_path().ok())
+}
+
+/// The folder Claude Code keeps the transcripts of sessions run in `cwd`:
+/// `~/.claude/projects/` and the path with every character but an ASCII
+/// letter or digit made `-`. Checked against the 17 folders on the iMac
+/// whose transcripts name their cwd, all matching; how it treats a letter
+/// outside ASCII, or a path too long for one file name, is not known.
+fn transcript_dir(cwd: &std::path::Path) -> std::path::PathBuf {
+    let name: String = cwd
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    config::HOME_DIR.join(".claude/projects").join(name)
+}
+
+/// The transcript of pane `pane`'s session: the most recently written
+/// `.jsonl` file in the transcript folder of its working folder
+/// (`session_cwd`). Its limits: two sessions in one folder cannot be told
+/// apart, so the one that wrote last is taken; a session run on another
+/// machine (over ssh, or in a tmux there) has its transcript there, and none
+/// is found or a wrong local one is; a CLAUDE_CONFIG_DIR other than
+/// `~/.claude` is not followed. Reads the folder: call it inside `run_job`
+/// or no more than once a poll.
+#[allow(dead_code)] // A hook for the features still to come.
+pub fn transcript_for(pane: PaneId) -> Option<std::path::PathBuf> {
+    newest_jsonl(&transcript_dir(&session_cwd(pane)?))
+}
+
+fn newest_jsonl(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().extension().map_or(false, |e| e == "jsonl"))
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .max()
+        .map(|(_, path)| path)
+}
+
+/// The tokens of one model reply, as the API counted them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_creation: u64,
+}
+
+impl Usage {
+    /// The size of the context after this reply: all it read and wrote.
+    pub fn context(&self) -> u64 {
+        self.input + self.cache_read + self.cache_creation + self.output
+    }
+}
+
+/// One model reply: Claude Code writes one transcript line per content block
+/// of it, each carrying the reply's id and its usage; they count once here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub id: String,
+    pub at: Option<chrono::DateTime<chrono::Utc>>,
+    pub usage: Usage,
+}
+
+/// One tool call: `started` is when it began to run (its `call-started`
+/// line, else the line of the reply that asked for it), `ended` when its
+/// result was written, `is_error` whether the result was an error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// The reply that asked for it, whose output tokens it shares with that
+    /// reply's other blocks.
+    pub reply: String,
+    pub started: Option<chrono::DateTime<chrono::Utc>>,
+    pub ended: Option<chrono::DateTime<chrono::Utc>>,
+    pub is_error: bool,
+}
+
+impl ToolCall {
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn duration(&self) -> Option<Duration> {
+        (self.ended? - self.started?).to_std().ok()
+    }
+}
+
+/// A user message of the session, and when it was written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prompt {
+    pub text: String,
+    pub at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Whether it came through the prompt box (its `origin.kind` is
+    /// `human`), rather than from Claude Code itself, as a compaction's
+    /// summary or a skill's text does. A prompt `send_prompt` typed into the
+    /// box should count as `human` too; that is untested.
+    pub human: bool,
+}
+
+/// A session's transcript as the trial features need it: the prompts, the
+/// model's replies with their tokens, the tool calls with their times, and
+/// the ends of turns. A subagent's lines (`isSidechain`) and lines of a kind
+/// not needed are skipped; a line that is not JSON is skipped too, so a file
+/// read while it is being written loses nothing but its unfinished line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Transcript {
+    pub prompts: Vec<Prompt>,
+    pub replies: Vec<Reply>,
+    pub tools: Vec<ToolCall>,
+    /// When each turn ended (Claude Code's `turn_duration` line).
+    pub stops: Vec<chrono::DateTime<chrono::Utc>>,
+    reply_at: HashMap<String, usize>,
+    tool_at: HashMap<String, usize>,
+}
+
+fn timestamp(line: &serde_json::Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    let text = line.get("timestamp")?.as_str()?;
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Utc))
+}
+
+fn usage_of(usage: &serde_json::Value) -> Usage {
+    let n = |key: &str| usage.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    Usage {
+        input: n("input_tokens"),
+        output: n("output_tokens"),
+        cache_read: n("cache_read_input_tokens"),
+        cache_creation: n("cache_creation_input_tokens"),
+    }
+}
+
+impl Transcript {
+    /// The transcript in `text`, a whole file's worth of lines.
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn parse(text: &str) -> Self {
+        let mut transcript = Self::default();
+        for line in text.lines() {
+            transcript.add_line(line);
+        }
+        transcript
+    }
+
+    /// The context's size after the last reply, the measure handoff reads.
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn context_tokens(&self) -> Option<u64> {
+        self.replies.last().map(|r| r.usage.context())
+    }
+
+    /// Adds one transcript line.
+    pub fn add_line(&mut self, line: &str) {
+        let Ok(line) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        if line.get("isSidechain").and_then(|v| v.as_bool()) == Some(true) {
+            return;
+        }
+        let at = timestamp(&line);
+        match line.get("type").and_then(|v| v.as_str()) {
+            Some("assistant") => self.add_reply(&line, at),
+            Some("user") => self.add_user(&line, at),
+            Some("call-started") => {
+                let id = line.get("toolUseId").and_then(|v| v.as_str());
+                if let Some(&i) = id.and_then(|id| self.tool_at.get(id)) {
+                    self.tools[i].started = at.or(self.tools[i].started);
+                }
+            }
+            Some("system") => {
+                if line.get("subtype").and_then(|v| v.as_str()) == Some("turn_duration") {
+                    self.stops.extend(at);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn add_reply(&mut self, line: &serde_json::Value, at: Option<chrono::DateTime<chrono::Utc>>) {
+        let Some(message) = line.get("message") else {
+            return;
+        };
+        let Some(id) = message.get("id").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let usage = message.get("usage").map(usage_of).unwrap_or_default();
+        match self.reply_at.get(id) {
+            // A later line of one reply carries its usage as of then.
+            Some(&i) => self.replies[i].usage = usage,
+            None => {
+                self.reply_at.insert(id.to_string(), self.replies.len());
+                self.replies.push(Reply {
+                    id: id.to_string(),
+                    at,
+                    usage,
+                });
+            }
+        }
+        let blocks = message.get("content").and_then(|v| v.as_array());
+        for block in blocks.into_iter().flatten() {
+            if block.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
+                continue;
+            }
+            let Some(tool) = block.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if self.tool_at.contains_key(tool) {
+                continue;
+            }
+            self.tool_at.insert(tool.to_string(), self.tools.len());
+            self.tools.push(ToolCall {
+                id: tool.to_string(),
+                name: block
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                reply: id.to_string(),
+                started: at,
+                ended: None,
+                is_error: false,
+            });
+        }
+    }
+
+    fn add_user(&mut self, line: &serde_json::Value, at: Option<chrono::DateTime<chrono::Utc>>) {
+        let content = line.get("message").and_then(|m| m.get("content"));
+        let is_meta = line.get("isMeta").and_then(|v| v.as_bool()) == Some(true);
+        let human = line
+            .get("origin")
+            .and_then(|o| o.get("kind"))
+            .and_then(|v| v.as_str())
+            == Some("human");
+        match content {
+            Some(serde_json::Value::String(text)) if !is_meta => self.prompts.push(Prompt {
+                text: text.clone(),
+                at,
+                human,
+            }),
+            Some(serde_json::Value::Array(blocks)) => {
+                let mut text = String::new();
+                for block in blocks {
+                    match block.get("type").and_then(|v| v.as_str()) {
+                        Some("tool_result") => {
+                            let id = block.get("tool_use_id").and_then(|v| v.as_str());
+                            if let Some(&i) = id.and_then(|id| self.tool_at.get(id)) {
+                                self.tools[i].ended = at;
+                                self.tools[i].is_error = block
+                                    .get("is_error")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                            }
+                        }
+                        Some("text") => {
+                            text.push_str(block.get("text").and_then(|v| v.as_str()).unwrap_or(""))
+                        }
+                        _ => {}
+                    }
+                }
+                if !text.is_empty() && !is_meta {
+                    self.prompts.push(Prompt { text, at, human });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A transcript file read as it grows: each `update` reads only what was
+/// added since the last, whole lines only.
+#[derive(Debug)]
+pub struct TranscriptFile {
+    pub path: std::path::PathBuf,
+    pub transcript: Transcript,
+    read_to: u64,
+}
+
+impl TranscriptFile {
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            transcript: Transcript::default(),
+            read_to: 0,
+        }
+    }
+
+    /// Reads what was added to the file; whether anything was. A file that
+    /// shrank was rewritten, and is read again from its start.
+    #[allow(dead_code)] // A hook for the features still to come.
+    pub fn update(&mut self) -> std::io::Result<bool> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&self.path)?;
+        let len = file.metadata()?.len();
+        if len < self.read_to {
+            self.transcript = Transcript::default();
+            self.read_to = 0;
+        }
+        if len == self.read_to {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(self.read_to))?;
+        let mut bytes = vec![];
+        file.take(len - self.read_to).read_to_end(&mut bytes)?;
+        let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+            return Ok(false);
+        };
+        let text = String::from_utf8_lossy(&bytes[..=end]);
+        for line in text.lines() {
+            self.transcript.add_line(line);
+        }
+        self.read_to += end as u64 + 1;
+        Ok(true)
+    }
+}
+
 // ---------------------------------------------------------------- Jobs
 
 /// Runs `job` on a thread of its own and then calls `on_done` with what it
@@ -1688,6 +2024,99 @@ mod tests {
         drop(watch);
     }
 
+    /// Lines cut down from a real transcript (Claude Code 2.1.353), with the
+    /// fields the parser reads.
+    const TRANSCRIPT: &str = r#"{"type":"mode","mode":"normal","sessionId":"s"}
+{"type":"user","isSidechain":false,"message":{"role":"user","content":"run the tests"},"timestamp":"2026-12-20T17:24:54.313Z","origin":{"kind":"human"}}
+{"type":"user","isSidechain":false,"isMeta":true,"message":{"role":"user","content":[{"type":"text","text":"Base directory for this skill"}]},"timestamp":"2026-12-20T17:24:54.400Z"}
+{"type":"assistant","isSidechain":false,"message":{"id":"msg_1","content":[{"type":"thinking","thinking":""}],"usage":{"input_tokens":2,"cache_creation_input_tokens":33496,"cache_read_input_tokens":19917,"output_tokens":10}},"timestamp":"2026-12-20T17:24:55.469Z"}
+{"type":"assistant","isSidechain":false,"message":{"id":"msg_1","content":[{"type":"tool_use","id":"toolu_a","name":"Bash","input":{"command":"cargo test"}}],"usage":{"input_tokens":2,"cache_creation_input_tokens":33496,"cache_read_input_tokens":19917,"output_tokens":203}},"timestamp":"2026-12-20T17:24:55.900Z"}
+{"type":"call-started","sessionId":"s","timestamp":"2026-12-20T17:24:56.800Z","toolUseId":"toolu_a","name":"Bash"}
+{"type":"user","isSidechain":false,"message":{"role":"user","content":[{"tool_use_id":"toolu_a","type":"tool_result","content":"2 failed","is_error":true}]},"timestamp":"2026-12-20T17:24:59.300Z"}
+{"type":"assistant","isSidechain":true,"message":{"id":"msg_sub","content":[],"usage":{"input_tokens":9,"output_tokens":9}},"timestamp":"2026-12-20T17:25:00.000Z"}
+{"type":"assistant","isSidechain":false,"message":{"id":"msg_2","content":[{"type":"text","text":"Two tests fail."}],"usage":{"input_tokens":1,"cache_creation_input_tokens":300,"cache_read_input_tokens":53413,"output_tokens":50}},"timestamp":"2026-12-20T17:25:01.000Z"}
+{"type":"system","subtype":"turn_duration","durationMs":8116,"isSidechain":false,"timestamp":"2026-12-20T17:25:01.846Z"}
+{"type":"user","isSidechain":false,"message":{"role":"user","content":"This session is being continued"},"timestamp":"2026-12-20T18:00:00.000Z"}
+{"type":"assistant","isSidechain":false,"message":{"id":"msg_3","content":[{"type":"tool_use","id":"toolu_b","name":"Read","input":{}}"#;
+
+    #[test]
+    fn a_transcript_gives_prompts_replies_tools_and_stops() {
+        let t = Transcript::parse(TRANSCRIPT);
+        let texts: Vec<(&str, bool)> = t
+            .prompts
+            .iter()
+            .map(|p| (p.text.as_str(), p.human))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![("run the tests", true), ("This session is being continued", false)]
+        );
+        // One reply split over two lines counts once, with its last usage.
+        let ids: Vec<&str> = t.replies.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["msg_1", "msg_2"]);
+        assert_eq!(t.replies[0].usage.output, 203);
+        assert_eq!(t.context_tokens(), Some(1 + 300 + 53413 + 50));
+        assert_eq!(t.tools.len(), 1);
+        let tool = &t.tools[0];
+        assert_eq!((tool.name.as_str(), tool.reply.as_str()), ("Bash", "msg_1"));
+        assert!(tool.is_error);
+        assert_eq!(tool.duration(), Some(Duration::from_millis(2500)));
+        assert_eq!(t.stops.len(), 1);
+    }
+
+    #[test]
+    fn a_growing_transcript_is_read_a_whole_line_at_a_time() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let lines: Vec<&str> = TRANSCRIPT.lines().collect();
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut reader = TranscriptFile::new(path.clone());
+        assert!(!reader.update().unwrap());
+        for line in &lines[..5] {
+            writeln!(file, "{}", line).unwrap();
+        }
+        // Half of the sixth line, as a file caught being written.
+        write!(file, "{}", &lines[5][..20]).unwrap();
+        file.flush().unwrap();
+        let at = |text: &str| Some(chrono::DateTime::parse_from_rfc3339(text).unwrap().into());
+        assert!(reader.update().unwrap());
+        // Until its call-started line is read, the call started with its reply.
+        assert_eq!(reader.transcript.tools[0].started, at("2026-12-20T17:24:55.900Z"));
+        writeln!(file, "{}", &lines[5][20..]).unwrap();
+        file.flush().unwrap();
+        assert!(reader.update().unwrap());
+        assert_eq!(reader.transcript.tools[0].started, at("2026-12-20T17:24:56.800Z"));
+        assert!(!reader.update().unwrap());
+        // Rewritten shorter: read again from the start.
+        std::fs::write(&path, format!("{}\n", lines[1])).unwrap();
+        assert!(reader.update().unwrap());
+        assert_eq!(reader.transcript.prompts.len(), 1);
+        assert!(reader.transcript.replies.is_empty());
+    }
+
+    #[test]
+    fn transcripts_are_kept_by_the_folder_name_claude_code_gives() {
+        let dir = transcript_dir(std::path::Path::new("/Users/b/Documents/Career - CV"));
+        assert!(dir.ends_with(".claude/projects/-Users-b-Documents-Career---CV"));
+        let dir = transcript_dir(std::path::Path::new("/home/b/Projects/nemesis-tv"));
+        assert!(dir.ends_with(".claude/projects/-home-b-Projects-nemesis-tv"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(newest_jsonl(tmp.path()), None);
+        std::fs::write(tmp.path().join("old.jsonl"), "").unwrap();
+        std::fs::write(tmp.path().join("notes.txt"), "").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(tmp.path().join("old.jsonl"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::write(tmp.path().join("new.jsonl"), "").unwrap();
+        assert_eq!(newest_jsonl(tmp.path()), Some(tmp.path().join("new.jsonl")));
+    }
+
     /// The trial settings have their defaults: the ones that name a
     /// project's own command are empty, so nothing runs until Ben sets them.
     #[test]
@@ -1740,10 +2169,12 @@ mod tests {
             {"cwd": "/c", "light": "holding", "pane": 9, "tab": "c"},
             {"cwd": "/d", "light": "no-tab", "pane": 11, "tab": "d"}]}"#;
         let read = parse_lights(json, 1010);
-        assert_eq!(read.get(&3), Some(&SessionState::Working));
-        assert_eq!(read.get(&7), Some(&SessionState::Idle));
-        assert_eq!(read.get(&9), Some(&SessionState::Holding));
-        assert_eq!(read.get(&11), None);
+        let state = |pane| read.get(&pane).map(|(state, _)| *state);
+        assert_eq!(state(3), Some(SessionState::Working));
+        assert_eq!(state(7), Some(SessionState::Idle));
+        assert_eq!(state(9), Some(SessionState::Holding));
+        assert_eq!(state(11), None);
+        assert_eq!(read.get(&7).map(|(_, cwd)| cwd.as_str()), Some("/b"));
         assert!(parse_lights(json, 1000 + LIGHTS_STALE_AFTER_SECS + 1).is_empty());
         assert!(parse_lights("not json", 1000).is_empty());
     }
