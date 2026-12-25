@@ -1081,8 +1081,6 @@ pub enum Refusal {
     NotSubmitted,
 }
 
-/// How often the prompt box is read after the paste, until it holds the
-/// text. The first read is this long after the paste, so the Enter that
 impl Refusal {
     /// Why a prompt was not sent, in a few words for a badge.
     pub fn words(self) -> &'static str {
@@ -1101,7 +1099,7 @@ impl Refusal {
 
 /// Short notices, one per pane, shown after a tab's title for `lasts` and
 /// then dropped: what became of a send Ben made without looking at its
-/// pane. One per feature, in a static; the feature draws `badge` in its
+/// pane. One per feature, in a static; the feature shows `text` in its
 /// `tab_badge` and calls `expire` in its `on_tick`.
 pub struct Notices {
     lasts: Duration,
@@ -1150,6 +1148,8 @@ impl Notices {
     }
 }
 
+/// How often the prompt box is read after the paste, until it holds the
+/// text. The first read is this long after the paste, so the Enter that
 /// follows is taken by Claude Code as its own key and not as part of the
 /// paste (150 ms worked in Ben's use of `send_prompt` before the check).
 const CONFIRM_EVERY: Duration = Duration::from_millis(150);
@@ -2360,28 +2360,6 @@ mod tests {
         assert!(tab_badges(&config, 1, &[1]).is_empty());
     }
 
-    fn tab_box(x: f32, width: f32) -> window::RectF {
-        euclid::rect(x, 10., width, 40.)
-    }
-
-    #[test]
-    fn tab_mark_squares_go_right_to_left_until_they_no_longer_fit() {
-        // A tab 40 high has squares of 8 with gaps of 4.
-        let tab = tab_box(100., 50.);
-        let (first, first_hit) = tab_mark_box(None, tab, 0).unwrap();
-        assert_eq!(first, euclid::rect(134., 14., 8., 8.));
-        assert_eq!(first_hit, first);
-        let (second, _) = tab_mark_box(None, tab, 1).unwrap();
-        assert_eq!(second.origin.x, 122.);
-        assert_eq!(tab_mark_box(None, tab, 2).unwrap().0.origin.x, 110.);
-        assert!(tab_mark_box(None, tab, 3).is_none());
-    }
-
-    #[test]
-    fn a_tab_mark_strip_lies_along_the_bottom_edge() {
-        // A tab 40 high has strips 5 thick.
-        let tab = tab_box(100., 200.);
-        let (strip, hit) = tab_mark_box(Some(&(0.25..0.5)), tab, 0).unwrap();
     #[test]
     fn a_notice_shows_for_its_pane_until_it_expires() {
         let notices = Notices::new(Duration::from_secs(5));
@@ -2404,6 +2382,28 @@ mod tests {
         assert_eq!(notices.text(&[1], later), None);
     }
 
+    fn tab_box(x: f32, width: f32) -> window::RectF {
+        euclid::rect(x, 10., width, 40.)
+    }
+
+    #[test]
+    fn tab_mark_squares_go_right_to_left_until_they_no_longer_fit() {
+        // A tab 40 high has squares of 8 with gaps of 4.
+        let tab = tab_box(100., 50.);
+        let (first, first_hit) = tab_mark_box(None, tab, 0).unwrap();
+        assert_eq!(first, euclid::rect(134., 14., 8., 8.));
+        assert_eq!(first_hit, first);
+        let (second, _) = tab_mark_box(None, tab, 1).unwrap();
+        assert_eq!(second.origin.x, 122.);
+        assert_eq!(tab_mark_box(None, tab, 2).unwrap().0.origin.x, 110.);
+        assert!(tab_mark_box(None, tab, 3).is_none());
+    }
+
+    #[test]
+    fn a_tab_mark_strip_lies_along_the_bottom_edge() {
+        // A tab 40 high has strips 5 thick.
+        let tab = tab_box(100., 200.);
+        let (strip, hit) = tab_mark_box(Some(&(0.25..0.5)), tab, 0).unwrap();
         assert_eq!(strip, euclid::rect(150., 45., 50., 5.));
         assert_eq!(hit, euclid::rect(150., 44., 50., 6.));
         // A moment is still drawn, and kept inside the tab at its end.
