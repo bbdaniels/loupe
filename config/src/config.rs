@@ -818,6 +818,23 @@ pub struct Config {
     /// known, and nothing runs.
     #[dynamic(default)]
     pub loupe_trial_failure_feedback_test_command: String,
+    /// The longest a test run of `loupe_trial_failure_feedback` may take, in
+    /// seconds, before it is killed and reported as timed out.
+    #[dynamic(default = "default_loupe_trial_failure_feedback_timeout_secs")]
+    pub loupe_trial_failure_feedback_timeout_secs: u64,
+    /// The most lines of a failed run's output `loupe_trial_failure_feedback`
+    /// sends: its last ones, where the summary of a test run is.
+    #[dynamic(default = "default_loupe_trial_failure_feedback_max_lines")]
+    pub loupe_trial_failure_feedback_max_lines: usize,
+    /// The most failures `loupe_trial_failure_feedback` sends to a session in
+    /// a row, until its tests pass again or Ben watches anew, so that a
+    /// session that cannot fix them is not fed them forever.
+    #[dynamic(default = "default_loupe_trial_failure_feedback_max_sends")]
+    pub loupe_trial_failure_feedback_max_sends: u32,
+    /// The words `loupe_trial_failure_feedback` sends before a failure's
+    /// command, exit and output.
+    #[dynamic(default = "default_loupe_trial_failure_feedback_prompt")]
+    pub loupe_trial_failure_feedback_prompt: String,
     /// Handoff: when a session's context is nearly full
     /// (`loupe_trial_handoff_threshold`), Loupe asks it for a brief and
     /// starts a successor session with it.
@@ -908,6 +925,10 @@ pub struct Config {
     /// bbdaniels/personal, "Serve mode").
     #[dynamic(default = "default_loupe_trial_voice_light_scorer_command")]
     pub loupe_trial_voice_light_scorer_command: String,
+    /// What `loupe_trial_voice_light` sends when Ben clicks a passage;
+    /// `{passage}` is the passage's text.
+    #[dynamic(default = "default_loupe_trial_voice_light_rewrite_prompt")]
+    pub loupe_trial_voice_light_rewrite_prompt: String,
 
     /// When true, watch the config file and reload it automatically
     /// when it is detected as changing.
@@ -2055,6 +2076,24 @@ fn default_loupe_trial_verify_stop_min_turn_secs() -> u64 {
     30
 }
 
+fn default_loupe_trial_failure_feedback_timeout_secs() -> u64 {
+    300
+}
+
+fn default_loupe_trial_failure_feedback_max_lines() -> usize {
+    60
+}
+
+fn default_loupe_trial_failure_feedback_max_sends() -> u32 {
+    3
+}
+
+fn default_loupe_trial_failure_feedback_prompt() -> String {
+    "The tests failed after the latest change. Find the cause and fix it; \
+     change a test only if the test itself is wrong."
+        .to_string()
+}
+
 fn default_loupe_trial_handoff_threshold() -> u64 {
     160_000
 }
@@ -2125,6 +2164,13 @@ fn default_loupe_trial_timeline_turns() -> usize {
 
 fn default_loupe_trial_voice_light_scorer_command() -> String {
     "ssh imac 'cd ~/Projects/personal/aidetect && HF_HUB_OFFLINE=1 uv run score.py --serve'"
+        .to_string()
+}
+
+fn default_loupe_trial_voice_light_rewrite_prompt() -> String {
+    "Rewrite this passage of your last reply in my voice, following \
+     ~/.claude/style/voice-digest.md. Keep its meaning and its facts, and \
+     answer with the rewritten passage alone.\n\n{passage}"
         .to_string()
 }
 
