@@ -34,7 +34,7 @@ use mux::pane::PaneId;
 use mux::tab::TabId;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub struct Timeline;
@@ -334,10 +334,42 @@ fn seek_rows(pane: &dyn mux::pane::Pane) -> Vec<String> {
 
 // ---------------------------------------------------------------- State
 
-/// What a tab's strip was last drawn from, for its clicks.
+/// What a tab's strip was last drawn from, for its clicks, and the marks
+/// drawn, which are drawn again from them at each paint until the
+/// transcript is read further (`pane_transcript` hands out a new one then).
 struct Strip {
     pane: PaneId,
+    from: Arc<Transcript>,
+    turns: usize,
     events: Vec<Event>,
+    marks: Vec<TabMark>,
+}
+
+impl Strip {
+    fn new(pane: PaneId, from: Arc<Transcript>, turns: usize) -> Self {
+        let events = events(&from, turns, &local_clock);
+        let marks = strip(&events)
+            .into_iter()
+            .map(|(i, along)| TabMark {
+                id: i as u64,
+                rgb: events[i].kind.rgb(),
+                along: Some(along),
+            })
+            .collect();
+        Self {
+            pane,
+            from,
+            turns,
+            events,
+            marks,
+        }
+    }
+
+    /// Whether the strip was drawn from pane `pane`'s `transcript`, as it
+    /// is now, for `turns` turns.
+    fn drawn_from(&self, pane: PaneId, transcript: &Arc<Transcript>, turns: usize) -> bool {
+        self.pane == pane && Arc::ptr_eq(&self.from, transcript) && self.turns == turns
+    }
 }
 
 #[derive(Default)]
@@ -516,21 +548,21 @@ impl Feature for Timeline {
     }
 
     fn tab_marks(&self, tab: TabId, panes: &[PaneId]) -> Vec<TabMark> {
-        let Some((pane, events)) =
-            session_pane(panes).and_then(|pane| Some((pane, pane_events(pane)?)))
+        let Some((pane, transcript)) =
+            session_pane(panes).and_then(|pane| Some((pane, pane_transcript(pane)?)))
         else {
             state().strips.remove(&tab);
             return vec![];
         };
-        let marks = strip(&events)
-            .into_iter()
-            .map(|(i, along)| TabMark {
-                id: i as u64,
-                rgb: events[i].kind.rgb(),
-                along: Some(along),
-            })
-            .collect();
-        state().strips.insert(tab, Strip { pane, events });
+        let turns = config::configuration().loupe_trial_timeline_turns;
+        if let Some(drawn) = state().strips.get(&tab) {
+            if drawn.drawn_from(pane, &transcript, turns) {
+                return drawn.marks.clone();
+            }
+        }
+        let strip = Strip::new(pane, transcript, turns);
+        let marks = strip.marks.clone();
+        state().strips.insert(tab, strip);
         marks
     }
 
@@ -735,6 +767,19 @@ mod tests {
             last = seek.step(&screen_rows(i * 10 % 1000 + 1000));
         }
         assert_eq!(last, Step::NotFound);
+    }
+
+    #[test]
+    fn a_strip_is_drawn_again_only_from_a_transcript_read_further() {
+        let read = Arc::new(Transcript::parse(TRANSCRIPT));
+        let drawn = Strip::new(1, read.clone(), 10);
+        assert!(!drawn.marks.is_empty());
+        assert_eq!(drawn.marks.len(), drawn.events.len());
+        assert!(drawn.drawn_from(1, &read, 10));
+        let read_further = Arc::new(Transcript::parse(TRANSCRIPT));
+        assert!(!drawn.drawn_from(1, &read_further, 10), "a new read");
+        assert!(!drawn.drawn_from(1, &read, 3), "another count of turns");
+        assert!(!drawn.drawn_from(2, &read, 10), "another pane");
     }
 
     #[test]
