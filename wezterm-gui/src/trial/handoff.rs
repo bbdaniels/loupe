@@ -378,6 +378,46 @@ struct State {
     first_seen: HashMap<PaneId, SystemTime>,
 }
 
+impl State {
+    /// A read of pane `pane`'s transcript came back: keeps the file and
+    /// says whether to ask for the brief now, with the context. A read that
+    /// lands after its pane closed or its session ended (the session first
+    /// seen at `first_seen` is not the pane's now) is dropped, so a gone
+    /// pane never holds a transcript another pane may need.
+    fn read_landed(
+        &mut self,
+        pane: PaneId,
+        first_seen: SystemTime,
+        read: Read,
+        threshold: u64,
+    ) -> Option<Option<u64>> {
+        if self.first_seen.get(&pane) != Some(&first_seen) {
+            return None;
+        }
+        self.reading.remove(&pane);
+        let mut tokens = read.tokens;
+        if let Some(file) = read.file {
+            if self.handoffs.adopt(pane, &file.path) {
+                self.files.insert(pane, file);
+            } else {
+                tokens = None;
+            }
+        }
+        self.handoffs
+            .context(pane, tokens, threshold)
+            .then_some(tokens)
+    }
+
+    /// Pane `pane` closed or its session ended.
+    fn forget(&mut self, pane: PaneId) {
+        self.handoffs.forget(pane);
+        self.files.remove(&pane);
+        self.read_at.remove(&pane);
+        self.reading.remove(&pane);
+        self.first_seen.remove(&pane);
+    }
+}
+
 lazy_static::lazy_static! {
     static ref STATE: Mutex<State> = Mutex::new(State::default());
 }
@@ -540,10 +580,7 @@ impl Feature for Handoff {
 
     fn on_session(&self, event: &SessionEvent) {
         if event.to == SessionState::NoSession {
-            let mut state = state();
-            state.handoffs.forget(event.pane);
-            state.files.remove(&event.pane);
-            state.first_seen.remove(&event.pane);
+            state().forget(event.pane);
             return;
         }
         state()
@@ -601,22 +638,7 @@ impl Feature for Handoff {
             run_job(
                 move || read_context(pane, file, first_seen),
                 move |read| {
-                    let ask_now = {
-                        let mut state = state();
-                        state.reading.remove(&pane);
-                        let mut tokens = read.tokens;
-                        if let Some(file) = read.file {
-                            if state.handoffs.adopt(pane, &file.path) {
-                                state.files.insert(pane, file);
-                            } else {
-                                tokens = None;
-                            }
-                        }
-                        state
-                            .handoffs
-                            .context(pane, tokens, threshold)
-                            .then_some(tokens)
-                    };
+                    let ask_now = state().read_landed(pane, first_seen, read, threshold);
                     if let Some(tokens) = ask_now {
                         log::info!(
                             "Loupe handoff: pane {pane} at {tokens:?} tokens: asking for a brief"
@@ -630,11 +652,7 @@ impl Feature for Handoff {
     }
 
     fn on_pane_closed(&self, pane: PaneId) {
-        let mut state = state();
-        state.handoffs.forget(pane);
-        state.files.remove(&pane);
-        state.read_at.remove(&pane);
-        state.first_seen.remove(&pane);
+        state().forget(pane);
     }
 
     fn on_sent(&self, sent: &Sent) {
@@ -709,6 +727,60 @@ mod tests {
 
     fn brief() -> PathBuf {
         PathBuf::from("/tmp/loupe-handoff/pane1-100.md")
+    }
+
+    fn read_of(path: &str, tokens: u64) -> Read {
+        Read {
+            file: Some(TranscriptFile::new(PathBuf::from(path))),
+            tokens: Some(tokens),
+        }
+    }
+
+    #[test]
+    fn a_read_that_lands_after_its_pane_closed_is_dropped() {
+        let t0 = SystemTime::now();
+        let mut state = State::default();
+        state.first_seen.insert(1, t0);
+        state.reading.insert(1);
+        state.forget(1);
+        assert!(state.reading.is_empty());
+        assert_eq!(
+            state.read_landed(1, t0, read_of("/t/a.jsonl", 200_000), 160_000),
+            None
+        );
+        assert!(state.files.is_empty());
+        // The transcript is free for the pane that resumes it.
+        state.first_seen.insert(2, t0);
+        assert_eq!(
+            state.read_landed(2, t0, read_of("/t/a.jsonl", 200_000), 160_000),
+            Some(Some(200_000))
+        );
+        assert!(state.files.contains_key(&2));
+    }
+
+    #[test]
+    fn a_read_of_an_ended_session_does_not_count_for_the_next() {
+        let t0 = SystemTime::now();
+        let t1 = t0 + Duration::from_secs(5);
+        let mut state = State::default();
+        state.first_seen.insert(1, t0);
+        state.forget(1);
+        state.first_seen.insert(1, t1);
+        state.reading.insert(1);
+        assert_eq!(
+            state.read_landed(1, t0, read_of("/t/a.jsonl", 200_000), 160_000),
+            None
+        );
+        assert!(
+            state.reading.contains(&1),
+            "the new session's read is still out"
+        );
+        assert_eq!(
+            state.read_landed(1, t1, read_of("/t/b.jsonl", 10), 160_000),
+            None
+        );
+        assert!(state.reading.is_empty());
+        assert!(state.files.contains_key(&1));
     }
 
     #[test]
