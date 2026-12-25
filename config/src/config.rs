@@ -829,6 +829,11 @@ pub struct Config {
     /// token window.
     #[dynamic(default = "default_loupe_trial_handoff_threshold")]
     pub loupe_trial_handoff_threshold: u64,
+    /// The command `loupe_trial_handoff` runs, through the login shell, in
+    /// a new tab in the session's folder, to start the successor session;
+    /// the brief is then sent to it as its first prompt.
+    #[dynamic(default = "default_loupe_trial_handoff_command")]
+    pub loupe_trial_handoff_command: String,
     /// Morning open: opens one tab per Ready card on the vault board and
     /// sends each its card.
     #[dynamic(default)]
@@ -2030,6 +2035,10 @@ fn default_loupe_trial_verify_stop_min_turn_secs() -> u64 {
 
 fn default_loupe_trial_handoff_threshold() -> u64 {
     160_000
+}
+
+fn default_loupe_trial_handoff_command() -> String {
+    "claude".to_string()
 }
 
 fn default_loupe_trial_voice_light_scorer_command() -> String {

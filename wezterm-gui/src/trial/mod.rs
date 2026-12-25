@@ -44,7 +44,8 @@
 //!   (`Feature::claim_dictation`) and gets its words (`Feature::on_dictation`)
 //!   in place of the pane or LoupeHUD's box.
 //! - `run_job`, `run_command`, `CommandOutput`: work off the GUI thread and a
-//!   shell command with a time limit; `LineChild`, a long-lived child process
+//!   shell command with a time limit (`login_shell_args`, the same shell for
+//!   a tab opened on a command); `LineChild`, a long-lived child process
 //!   spoken to a line at a time (`ChildEvent`); `FileWatch` and
 //!   `watch_files`, a settled watch on a folder's files.
 
@@ -1855,18 +1856,27 @@ impl CommandOutput {
 /// even when Loupe was opened from the Dock, in a process group of its own
 /// so that killing it kills what it started.
 fn shell_command(command: &str) -> std::process::Command {
-    let shell = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/bin/sh".to_string());
-    let mut cmd = std::process::Command::new(shell);
-    cmd.arg("-l").arg("-c").arg(command);
+    let argv = login_shell_args(command);
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
     cmd
+}
+
+/// The argument vector that runs command line `command` in Ben's login
+/// shell, `$SHELL -l -c <command>` (`/bin/sh` when SHELL is unset): for
+/// `shell_command`, and for a tab that a feature opens on a command
+/// (`NewTab::args`), so that it finds the programs on his PATH too.
+pub fn login_shell_args(command: &str) -> Vec<String> {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_string());
+    vec![shell, "-l".to_string(), "-c".to_string(), command.to_string()]
 }
 
 /// Kills the process group that `shell_command` started `child` in.
