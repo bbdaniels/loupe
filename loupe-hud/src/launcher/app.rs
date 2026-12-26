@@ -1,0 +1,215 @@
+//! The Launcher's lifecycle and bundle. Ported from
+//! LoupeLauncher/LoupeLauncherApp.swift, LoupeLauncher/Info.plist and the
+//! LoupeLauncher target in helpers/project.yml.
+//!
+//! `main` sets the activation policy to accessory (no Dock icon, no menu) and
+//! runs the app; `applicationDidFinishLaunching` then logs the permission
+//! line, watches Loupe through `LOUPE_PID` (quitting when it exits), makes the
+//! controller, arms the one-time icon preload, starts the index, binds
+//! Command-Space to the panel and starts the Snapper. [`launch`] keeps that
+//! order against a [`Shell`]; the NSApplication shell, os.Logger and the
+//! bundle build and signing (hardened runtime, identity "Loupe Dev") are
+//! macOS work and deferred.
+
+use super::hotkeys::OsStatus;
+use super::snap_layout::{Chord, CMD};
+use crate::procs::{parent_watch, permission_report};
+use std::collections::HashMap;
+
+/// Bundle identifier, also the os.Logger subsystem.
+pub const BUNDLE_ID: &str = "com.bbdaniels.loupe.launcher";
+/// `PRODUCT_NAME`, `CFBundleName` and `CFBundleDisplayName`.
+pub const NAME: &str = "Loupe Launcher";
+pub const SHORT_VERSION: &str = "1.0";
+pub const BUILD: &str = "1";
+/// `MACOSX_DEPLOYMENT_TARGET`.
+pub const MINIMUM_SYSTEM: &str = "14.0";
+/// Logger category of the delegate.
+pub const LOG_CATEGORY: &str = "App";
+
+/// Command-Space (key code 49), since the cutover from Raycast on 2026-11-08.
+pub const COMMAND_SPACE: Chord = Chord { key_code: 49, modifiers: CMD };
+
+/// The Info.plist the bundle ships, with the Xcode build settings
+/// substituted (`$(EXECUTABLE_NAME)` is the product name).
+pub fn info_plist() -> plist::Dictionary {
+    let mut d = plist::Dictionary::new();
+    let s = |v: &str| plist::Value::String(v.to_string());
+    d.insert("CFBundleDevelopmentRegion".into(), s("en"));
+    d.insert("CFBundleExecutable".into(), s(NAME));
+    d.insert("CFBundleIdentifier".into(), s(BUNDLE_ID));
+    d.insert("CFBundleInfoDictionaryVersion".into(), s("6.0"));
+    d.insert("CFBundleName".into(), s(NAME));
+    d.insert("CFBundleDisplayName".into(), s(NAME));
+    d.insert("CFBundlePackageType".into(), s("APPL"));
+    d.insert("CFBundleShortVersionString".into(), s(SHORT_VERSION));
+    d.insert("CFBundleVersion".into(), s(BUILD));
+    d.insert("LSMinimumSystemVersion".into(), s(MINIMUM_SYSTEM));
+    d.insert("LSUIElement".into(), plist::Value::Boolean(true));
+    d.insert("NSPrincipalClass".into(), s("NSApplication"));
+    d
+}
+
+/// Log levels the delegate uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Notice,
+    Error,
+}
+
+/// The effects of launching. The real one is NSApplication, os.Logger,
+/// `parent_watch::watch` with `NSApp.terminate`, the AppIndex queries, the
+/// HotKeyCenter and the Snapper; it is macOS interface code and deferred.
+pub trait Shell {
+    fn set_activation_policy_accessory(&mut self);
+    fn log(&mut self, category: &str, level: Level, line: String);
+    /// Watch `pid`; on its exit log [`parent_exit_line`] and terminate.
+    fn watch_parent(&mut self, pid: i32);
+    /// Make the LauncherController.
+    fn make_controller(&mut self);
+    /// Arm `index.onChange` with an [`IconGate`].
+    fn arm_icon_preload(&mut self);
+    fn start_index(&mut self);
+    /// Bind `chord` to [`super::Action::TogglePanel`].
+    fn register_toggle(&mut self, chord: Chord) -> Result<(), OsStatus>;
+    fn start_snapper(&mut self);
+}
+
+/// `main` and then `applicationDidFinishLaunching`, in Swift's order.
+pub fn launch(
+    shell: &mut dyn Shell,
+    environment: &HashMap<String, String>,
+    check: &dyn permission_report::PermissionCheck,
+) {
+    shell.set_activation_policy_accessory();
+    shell.log(permission_report::CATEGORY, Level::Notice, permission_report::line(check));
+    if let Some(pid) = parent_watch::parent_pid(environment) {
+        shell.watch_parent(pid);
+    }
+    shell.make_controller();
+    shell.arm_icon_preload();
+    shell.start_index();
+    let line = match shell.register_toggle(COMMAND_SPACE) {
+        Ok(()) => (Level::Info, "Command-Space bound".to_string()),
+        Err(status) => (Level::Error, format!("Command-Space refused: {status}")),
+    };
+    shell.log(LOG_CATEGORY, line.0, line.1);
+    shell.start_snapper();
+}
+
+/// What the parent watch logs before it terminates the app.
+pub fn parent_exit_line(pid: i32) -> String {
+    format!("Loupe ({pid}) exited: quitting")
+}
+
+/// `iconsLoaded`: the icons are preloaded once, at the first index change
+/// that leaves candidates.
+#[derive(Debug, Default)]
+pub struct IconGate {
+    loaded: bool,
+}
+
+impl IconGate {
+    /// True when this change should preload the icons.
+    pub fn changed(&mut self, candidates_empty: bool) -> bool {
+        if !self.loaded && !candidates_empty {
+            self.loaded = true;
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Recorder {
+        steps: Vec<String>,
+        refuse: Option<OsStatus>,
+    }
+    impl Shell for Recorder {
+        fn set_activation_policy_accessory(&mut self) {
+            self.steps.push("accessory".into());
+        }
+        fn log(&mut self, category: &str, level: Level, line: String) {
+            self.steps.push(format!("log {category} {level:?} {line}"));
+        }
+        fn watch_parent(&mut self, pid: i32) {
+            self.steps.push(format!("watch {pid}"));
+        }
+        fn make_controller(&mut self) {
+            self.steps.push("controller".into());
+        }
+        fn arm_icon_preload(&mut self) {
+            self.steps.push("icons".into());
+        }
+        fn start_index(&mut self) {
+            self.steps.push("index".into());
+        }
+        fn register_toggle(&mut self, chord: Chord) -> Result<(), OsStatus> {
+            self.steps.push(format!("register {} {:#x}", chord.key_code, chord.modifiers));
+            self.refuse.map_or(Ok(()), Err)
+        }
+        fn start_snapper(&mut self) {
+            self.steps.push("snapper".into());
+        }
+    }
+
+    struct Trusted(bool);
+    impl permission_report::PermissionCheck for Trusted {
+        fn accessibility(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[test]
+    fn launch_runs_the_swift_order_and_watches_loupe() {
+        let mut r = Recorder::default();
+        let env = HashMap::from([("LOUPE_PID".to_string(), "4242".to_string())]);
+        launch(&mut r, &env, &Trusted(true));
+        assert_eq!(
+            r.steps,
+            [
+                "accessory",
+                "log Permissions Notice permissions: Accessibility=yes",
+                "watch 4242",
+                "controller",
+                "icons",
+                "index",
+                "register 49 0x100",
+                "log App Info Command-Space bound",
+                "snapper",
+            ]
+        );
+    }
+
+    #[test]
+    fn launch_without_loupe_skips_the_watch_and_logs_a_refused_chord() {
+        let mut r = Recorder { refuse: Some(-9878), ..Default::default() };
+        launch(&mut r, &HashMap::new(), &Trusted(false));
+        assert!(!r.steps.iter().any(|s| s.starts_with("watch")));
+        assert!(r.steps.contains(&"log App Error Command-Space refused: -9878".to_string()));
+        assert_eq!(r.steps.last().unwrap(), "snapper");
+    }
+
+    #[test]
+    fn icons_preload_once_at_the_first_change_with_candidates() {
+        let mut g = IconGate::default();
+        assert!(!g.changed(true));
+        assert!(g.changed(false));
+        assert!(!g.changed(false));
+    }
+
+    #[test]
+    fn info_plist_matches_the_bundle() {
+        let d = info_plist();
+        assert_eq!(d.get("CFBundleIdentifier").and_then(|v| v.as_string()), Some(BUNDLE_ID));
+        assert_eq!(d.get("LSUIElement").and_then(|v| v.as_boolean()), Some(true));
+        assert_eq!(d.get("LSMinimumSystemVersion").and_then(|v| v.as_string()), Some("14.0"));
+        assert_eq!(d.len(), 12);
+        assert_eq!(parent_exit_line(7), "Loupe (7) exited: quitting");
+    }
+}

@@ -30,6 +30,10 @@ mod account;
 // `--remote-control on|off|status` command is wired in.
 #[allow(dead_code)]
 mod system;
+// Loupe Launcher (slice S8), ported and tested here; it uses no other
+// module's state and will be built as its own binary, so it can crash alone.
+#[allow(dead_code)]
+mod launcher;
 #[cfg(target_os = "macos")]
 mod ui;
 
