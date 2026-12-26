@@ -135,6 +135,10 @@ enum SubCommand {
     #[command(name = "replay", about = "Replay an asciicast terminal session")]
     Replay(asciicast::PlayCommand),
 
+    #[cfg(feature = "font-programs")]
+    #[command(name = "spark", about = "Print a small bar chart of the given numbers")]
+    Spark(SparkCommand),
+
     /// Generate shell completion information
     #[command(name = "shell-completion")]
     ShellCompletion {
@@ -147,6 +151,23 @@ enum SubCommand {
 use termwiz::escape::osc::{
     ITermDimension, ITermFileData, ITermProprietary, OperatingSystemCommand,
 };
+
+#[cfg(feature = "font-programs")]
+#[derive(Debug, Parser, Clone)]
+struct SparkCommand {
+    /// Whole numbers from 0 to 32767, one bar each. The least is drawn as the
+    /// shortest bar and the greatest as the tallest.
+    #[arg(required = true, value_parser = clap::value_parser!(i64).range(0..=i64::from(config::chart::MAX_VALUE)))]
+    values: Vec<i64>,
+}
+
+#[cfg(feature = "font-programs")]
+impl SparkCommand {
+    fn run(&self) -> anyhow::Result<()> {
+        println!("{}", config::chart::encode(&self.values));
+        Ok(())
+    }
+}
 
 #[derive(Debug, Parser, Clone)]
 struct ImgCatCommand {
@@ -755,6 +776,8 @@ fn run() -> anyhow::Result<()> {
         SubCommand::Cli(cli) => cli::run_cli(&opts, cli),
         SubCommand::Record(cmd) => cmd.run(init_config(&opts)?),
         SubCommand::Replay(cmd) => cmd.run(),
+        #[cfg(feature = "font-programs")]
+        SubCommand::Spark(cmd) => cmd.run(),
         SubCommand::ShellCompletion { shell } => {
             use clap::CommandFactory;
             let mut cmd = Opt::command();
