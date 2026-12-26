@@ -81,7 +81,9 @@ pub fn parse(data: &[u8]) -> Result<EditRequest, Failure> {
 /// The panel's title: the file's name without `.edit.md` ("intro.edit.md"
 /// is "intro"); the whole name when it lacks the suffix.
 pub fn title(path: &str) -> String {
-    let name = crate::procs::last_path_component(path);
+    // `(path as NSString).lastPathComponent`, which is "" for "" (the URL
+    // form would name the current directory).
+    let name = if path.is_empty() { String::new() } else { crate::procs::last_path_component(path) };
     let suffix_count = TEXT_SUFFIX.graphemes(true).count();
     let graphemes: Vec<&str> = name.graphemes(true).collect();
     if !swift_has_suffix(&name, TEXT_SUFFIX) || graphemes.len() <= suffix_count {

@@ -68,8 +68,10 @@ pub(crate) fn ascii_digits(s: &str, at: usize, n: usize) -> Option<i64> {
 // MARK: - Calendar
 //
 // Foundation's `Calendar.current` and `DateFormatter` in the local time zone,
-// through the C library's `localtime_r` and `mktime` as
-// sessions::history::month_day does. Dates are seconds since 1970.
+// read through the C library's `localtime_r` (the day and the UTC offset at
+// an instant) as sessions::history::month_day does; a wall-clock reading is
+// turned back into an instant by `instant_of_wall`. Dates are seconds since
+// 1970.
 
 pub const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 pub const MONTHS: [&str; 12] = [
@@ -145,15 +147,44 @@ pub fn midnight(year: i64, month: i64, day: i64, zone: Zone) -> Option<f64> {
     }
     match zone {
         Zone::Utc => Some(crate::sessions::filing::days_from_civil(year, month, day) as f64 * 86_400.0),
+        // Not `mktime`: what it does with a midnight a change of offset
+        // skips (as where daylight time starts at midnight) differs between
+        // C libraries, and the tzcode one the Mac has may answer -1.
         Zone::Local => {
-            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-            tm.tm_year = (year - 1900) as libc::c_int;
-            tm.tm_mon = (month - 1) as libc::c_int;
-            tm.tm_mday = day as libc::c_int;
-            tm.tm_isdst = -1;
-            let t = unsafe { libc::mktime(&mut tm) };
-            (t != -1).then_some(t as f64)
+            let wall = crate::sessions::filing::days_from_civil(year, month, day) * 86_400;
+            Some(instant_of_wall(wall, &|t| utc_offset(t, Zone::Local)) as f64)
         }
+    }
+}
+
+/// The zone's offset from UTC at the instant `t` (whole seconds since
+/// 1970), in seconds east.
+pub fn utc_offset(t: i64, zone: Zone) -> i64 {
+    match zone {
+        Zone::Utc => 0,
+        Zone::Local => local_tm(t as f64).map(|tm| tm.tm_gmtoff as i64).unwrap_or(0),
+    }
+}
+
+/// The instant a wall-clock reading names, in a zone whose offset at each
+/// instant is `offset_at`. `wall` is the reading counted as seconds since
+/// 1970 as if it were UTC. As Foundation's calendar resolves one: a reading
+/// that occurs twice (when clocks go back) is its first occurrence, and one
+/// a change skips (when clocks go forward) is moved forward by the gap, so
+/// a skipped midnight is the first instant of the day that exists.
+pub fn instant_of_wall(wall: i64, offset_at: &dyn Fn(i64) -> i64) -> i64 {
+    // The reading's instants lie within 14 hours of `wall`, so the offsets a
+    // day either side are the ones before and after any change between them
+    // (no zone changes its offset twice in two days).
+    let (before, after) = (offset_at(wall - 86_400), offset_at(wall + 86_400));
+    let fits = |t: i64| t + offset_at(t) == wall;
+    let (first, second) = (wall - before, wall - after);
+    match (fits(first), fits(second)) {
+        (true, true) => first.min(second),
+        (false, true) => second,
+        // In a gap, read with the offset before the change: that lands as
+        // far past the change as the reading is past its start.
+        _ => first,
     }
 }
 
@@ -197,6 +228,43 @@ pub(crate) fn write_atomically(path: &std::path::Path, contents: &str) -> std::i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A zone three hours behind UTC that moves to two hours behind at
+    /// `change` (as São Paulo did at midnight, 2018-11-04).
+    fn spring_forward(change: i64) -> impl Fn(i64) -> i64 {
+        move |t| if t < change { -3 * 3600 } else { -2 * 3600 }
+    }
+
+    #[test]
+    fn a_skipped_midnight_is_the_first_instant_of_its_day_that_exists() {
+        let day = crate::sessions::filing::days_from_civil(2018, 11, 4) * 86_400;
+        // Local midnight at -03:00 is 03:00 UTC; the clocks then read 01:00.
+        let change = day + 3 * 3600;
+        let zone = spring_forward(change);
+        assert_eq!(instant_of_wall(day, &zone), change);
+        assert_eq!(instant_of_wall(day + 1800, &zone), change + 1800);
+        assert_eq!(instant_of_wall(day + 3600, &zone), change);
+        assert_eq!(instant_of_wall(day + 12 * 3600, &zone), day + 14 * 3600);
+        assert_eq!(instant_of_wall(day - 3600, &zone), day + 2 * 3600);
+    }
+
+    #[test]
+    fn a_repeated_reading_is_its_first_occurrence() {
+        let day = crate::sessions::filing::days_from_civil(2026, 2, 22) * 86_400;
+        // Clocks go back from -02:00 to -03:00 at local midnight.
+        let change = day + 2 * 3600;
+        let zone = move |t: i64| if t < change { -2 * 3600 } else { -3 * 3600 };
+        assert_eq!(instant_of_wall(day - 1800, &zone), change - 1800);
+        // Past the repeat: 00:30 occurs once, at -03:00.
+        assert_eq!(instant_of_wall(day + 1800, &zone), change + 5400);
+    }
+
+    #[test]
+    fn midnight_in_the_local_zone_reads_back_as_midnight_on_that_day() {
+        let m = midnight(2026, 3, 8, Zone::Local).unwrap();
+        assert_eq!(civil(m, Zone::Local), civil(m + 1.0, Zone::Local));
+        assert_ne!(civil(m - 1.0, Zone::Local), civil(m, Zone::Local));
+    }
 
     #[test]
     fn dot_star_dollar_stops_at_a_line_end_and_needs_it_to_be_the_last() {

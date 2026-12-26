@@ -30,6 +30,7 @@ pub mod snapshot;
 use serde_json::Value;
 use std::cmp::Ordering;
 use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A JSON value read the way Foundation's `JSONSerialization` result answers
 /// `as? Int`: an integer, or a float with an exact integer value, that fits
@@ -99,14 +100,35 @@ pub(crate) fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// `URL(fileURLWithPath: path).lastPathComponent` for an absolute path:
-/// trailing slashes are ignored, and "/" is its own last component.
+/// `URL(fileURLWithPath: path).lastPathComponent`: trailing slashes are
+/// ignored, and "/" is its own last component. An empty path is resolved
+/// against the current directory, as Foundation resolves it (an app
+/// launched from the Finder runs in "/", so it reads "/"); which is why
+/// several Swift callers guard `cwd.isEmpty ? "" : ...` themselves.
 pub(crate) fn last_path_component(path: &str) -> String {
+    if path.is_empty() {
+        return std::env::current_dir()
+            .ok()
+            .and_then(|d| d.to_str().filter(|d| !d.is_empty()).map(last_path_component))
+            .unwrap_or_default();
+    }
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
-        return if path.is_empty() { String::new() } else { "/".to_string() };
+        return "/".to_string();
     }
     trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
+}
+
+/// Swift's `String.contains(_:)` for a string: it compares Characters, whole
+/// grapheme clusters equal when canonically equivalent. So "\u{e9}" typed
+/// precomposed matches "e" and U+0301 in the text, and a bare "e" does not
+/// match inside "e" plus a combining accent. An empty needle matches.
+pub(crate) fn swift_contains(hay: &str, needle: &str) -> bool {
+    fn characters(s: &str) -> Vec<String> {
+        s.graphemes(true).map(|g| g.nfc().collect()).collect()
+    }
+    let needle = characters(needle);
+    needle.is_empty() || characters(hay).windows(needle.len()).any(|w| w == needle.as_slice())
 }
 
 /// Swift's `Character.isHexDigit`: 0-9, a-f and A-F, and also their
@@ -259,6 +281,25 @@ mod tests {
         assert_eq!(last_path_component("/Users/u/Projects/usopen-bot"), "usopen-bot");
         assert_eq!(last_path_component("/Users/u/Projects/x/"), "x");
         assert_eq!(last_path_component("/"), "/");
+        assert_eq!(last_path_component("//"), "/");
+    }
+
+    #[test]
+    fn an_empty_path_names_the_current_directory_as_foundation_resolves_it() {
+        let cwd = std::env::current_dir().unwrap();
+        let expected = cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
+        assert!(!expected.is_empty());
+        assert_eq!(last_path_component(""), expected);
+    }
+
+    #[test]
+    fn contains_matches_whole_characters_up_to_canonical_equivalence() {
+        assert!(swift_contains("cafe\u{301} notes", "caf\u{e9}"));
+        assert!(swift_contains("caf\u{e9}", "e\u{301}"));
+        assert!(!swift_contains("cafe\u{301}", "cafe"));
+        assert!(!swift_contains("caf\u{e9}", "e"));
+        assert!(swift_contains("anything", ""));
+        assert!(!swift_contains("", "a"));
     }
 
     #[test]

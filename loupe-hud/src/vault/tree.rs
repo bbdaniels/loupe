@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use super::project::VaultProject;
 use crate::lights::Light;
 use crate::sessions::agent::{tabbed_first, AgentSession};
+use crate::procs::swift_contains;
 
 /// A project's live sessions by light. A header is red when `attention` is
 /// above zero, else green when `running` is.
@@ -292,7 +293,9 @@ pub mod project_tree {
         if q.is_empty() {
             return nodes.to_vec();
         }
-        let matches = |p: &VaultProject| p.name.to_lowercase().contains(&q) || p.status.to_lowercase().contains(&q);
+        let matches = |p: &VaultProject| {
+            swift_contains(&p.name.to_lowercase(), &q) || swift_contains(&p.status.to_lowercase(), &q)
+        };
         nodes
             .iter()
             .filter_map(|node| {

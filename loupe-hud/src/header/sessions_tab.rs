@@ -15,12 +15,12 @@
 
 use crate::markdown::deleting_last_path_component;
 use crate::procs::gate::SessionHost;
-use crate::procs::last_path_component;
-use crate::sessions::filing::{civil_from_days, days_from_civil, repo_cwd, ClaudeSessionRecord, ClaudeSessionRecords};
+use crate::procs::{last_path_component, swift_contains};
+use crate::sessions::filing::{repo_cwd, ClaudeSessionRecord, ClaudeSessionRecords};
 use crate::sessions::history::SessionSearchResult;
 use crate::sessions::scan::SessionInfo;
 use crate::terminal::imac_launcher::resume_name;
-use crate::vault::{civil, midnight, Zone};
+use crate::vault::{instant_of_wall, utc_offset, Zone};
 use std::collections::HashMap;
 
 /// A section shows this many rows until "Show all".
@@ -56,15 +56,23 @@ impl RecencyBucket {
     pub const ALL: [Self; 5] = [Self::Today, Self::Yesterday, Self::ThisWeek, Self::ThisMonth, Self::Older];
 
     /// `RecencyBucket(for:now:)`, in `zone` (the app uses local time; tests
-    /// use UTC). The bounds are the start of today and the midnights 1, 7
-    /// and 30 calendar days before it.
+    /// use UTC).
     pub fn of(date: f64, now: f64, zone: Zone) -> Self {
-        let c = civil(now, zone);
-        let today = days_from_civil(c.year, c.month, c.day);
-        let start = |back: i64| {
-            let (y, m, d) = civil_from_days(today - back);
-            midnight(y, m, d, zone).unwrap_or(now)
-        };
+        Self::of_in(date, now, &|t| utc_offset(t, zone))
+    }
+
+    /// The bounds are `startOfDay(for: now)` and that start moved back 1, 7
+    /// and 30 calendar days (`date(byAdding: .day, ...)`), in a zone whose
+    /// offset at each instant is `offset_at`. Where a change of offset skips
+    /// midnight, the day starts at the first instant that exists (01:00, say),
+    /// and the earlier bounds are 01:00 on their days too, as Foundation's
+    /// day arithmetic keeps the time of day.
+    fn of_in(date: f64, now: f64, offset_at: &dyn Fn(i64) -> i64) -> Self {
+        let t = now.floor() as i64;
+        let today = (t + offset_at(t)).div_euclid(86_400);
+        let start_of_today = instant_of_wall(today * 86_400, offset_at);
+        let time_of_day = start_of_today + offset_at(start_of_today) - today * 86_400;
+        let start = |back: i64| instant_of_wall((today - back) * 86_400 + time_of_day, offset_at) as f64;
         if date >= start(0) {
             Self::Today
         } else if date >= start(1) {
@@ -124,10 +132,12 @@ pub fn history_rows(
             let vault_name = if resolve_primed { folder_for(&session.id, cwd) } else { None };
             let project = vault_name.clone().unwrap_or_else(|| last_path_component(cwd));
             if !q.is_empty() {
-                let hit = project.to_lowercase().contains(&q)
-                    || session.project_name.to_lowercase().contains(&q)
-                    || session.preview.to_lowercase().contains(&q)
-                    || session.project_path.to_lowercase().contains(&q)
+                // Swift's `contains` compares Characters up to canonical
+                // equivalence, not bytes.
+                let hit = swift_contains(&project.to_lowercase(), &q)
+                    || swift_contains(&session.project_name.to_lowercase(), &q)
+                    || swift_contains(&session.preview.to_lowercase(), &q)
+                    || swift_contains(&session.project_path.to_lowercase(), &q)
                     || (has_search_results && search_results.contains_key(&session.id));
                 if !hit {
                     return None;
@@ -296,6 +306,7 @@ pub fn launch_feedback(opened: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vault::midnight;
 
     const HOME: &str = "/Users/u";
 
@@ -377,6 +388,52 @@ mod tests {
         let rows = history_rows(&s, "HUD", &hits, false, HOME, &|_, _| None);
         assert_eq!(rows.iter().map(|r| r.session.id.as_str()).collect::<Vec<_>>(), ["c", "a"]);
         assert!(history_rows(&s, "misc", &HashMap::new(), false, HOME, &|_, _| None).len() == 1);
+    }
+
+    #[test]
+    fn where_midnight_is_skipped_the_buckets_start_at_the_first_instant_that_exists() {
+        // At local midnight, 2018-11-04, clocks went from -03:00 to -02:00
+        // (São Paulo): that day began at 01:00, 03:00 UTC.
+        let day = crate::sessions::filing::days_from_civil(2018, 11, 4) as f64 * 86_400.0;
+        let change = day + 3.0 * 3600.0;
+        let zone = move |t: i64| if (t as f64) < change { -3 * 3600 } else { -2 * 3600 };
+        let now = change + 10.0 * 3600.0;
+        let of = |d: f64| RecencyBucket::of_in(d, now, &zone);
+        assert_eq!(of(change), RecencyBucket::Today);
+        assert_eq!(of(change - 1.0), RecencyBucket::Yesterday);
+        // Yesterday's bound is 01:00 on 2018-11-03 (-03:00), 04:00 UTC,
+        // not that day's midnight, as `date(byAdding: .day, value: -1)` keeps
+        // the time of day.
+        let yesterday_one_am = day - 86_400.0 + 4.0 * 3600.0;
+        assert_eq!(of(yesterday_one_am), RecencyBucket::Yesterday);
+        assert_eq!(of(yesterday_one_am - 1.0), RecencyBucket::ThisWeek);
+        let week_one_am = day - 7.0 * 86_400.0 + 4.0 * 3600.0;
+        assert_eq!(of(week_one_am), RecencyBucket::ThisWeek);
+        assert_eq!(of(week_one_am - 1.0), RecencyBucket::ThisMonth);
+    }
+
+    #[test]
+    fn the_search_matches_a_precomposed_accent_typed_against_a_decomposed_title() {
+        let s = [
+            session("a", "/Users/u/Projects/loupe", "Cafe\u{301} menu", 1.0),
+            session("b", "/Users/u/Projects/misc", "cafe", 2.0),
+        ];
+        let ids = |q: &str| {
+            history_rows(&s, q, &HashMap::new(), false, HOME, &|_, _| None)
+                .into_iter()
+                .map(|r| r.session.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("caf\u{e9}"), ["a"]);
+        // A bare "cafe" does not match inside "cafe" plus an accent.
+        assert_eq!(ids("cafe"), ["b"]);
+    }
+
+    #[test]
+    fn a_session_with_an_empty_project_path_resumes_under_the_current_directory_name() {
+        let s = session("a", "", "x", 1.0);
+        assert_eq!(resume_project_name(&s), last_path_component(""));
+        assert!(!resume_project_name(&s).is_empty());
     }
 
     #[test]

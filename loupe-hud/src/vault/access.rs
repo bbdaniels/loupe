@@ -15,8 +15,6 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use unicode_normalization::UnicodeNormalization;
-use unicode_segmentation::UnicodeSegmentation;
 
 // MARK: - The access decision
 
@@ -436,14 +434,7 @@ impl NoteFile {
 /// as "e" and U+0301. Each cluster is put in NFC and the clusters compared.
 /// (The Swift helper defines this but nothing calls it.)
 pub fn contains_all_terms(s: &str, terms: &[&str]) -> bool {
-    fn characters(s: &str) -> Vec<String> {
-        s.graphemes(true).map(|g| g.nfc().collect()).collect()
-    }
-    let hay = characters(s);
-    terms.iter().all(|t| {
-        let needle = characters(t);
-        needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle.as_slice())
-    })
+    terms.iter().all(|t| crate::procs::swift_contains(s, t))
 }
 
 /// `encodedForObsidianURL`: drop one leading "/", percent-encode each

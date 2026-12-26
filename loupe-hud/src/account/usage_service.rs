@@ -11,10 +11,11 @@
 //! view of [`super::claude_web`]), [`CookieVault`] (the secrets vault) and
 //! [`ArcCookieSource`].
 //!
-//! Deferred to the panel (the checklist's "claude.ai usage poll" row, class
-//! AppKit): the main-actor `@Published` plumbing and the repeating 300 s
-//! `Timer` that calls [`UsageService::refresh`] (plus once at start, which
-//! Swift does from `init`). [`POLL_INTERVAL`] is the period it must use.
+//! The main-actor `@Published` plumbing is [`refresh_shared`] and
+//! [`UsageService::cookie_changed`]: a fetch runs on a copy off the main
+//! thread and writes back only what it changed. The repeating 300 s timer
+//! that calls it (plus once at start, which Swift does from `init`) is the
+//! panel's, `platform::usage`; [`POLL_INTERVAL`] is the period it uses.
 //! Swift's `os.Logger` lines are not ported.
 
 use super::arc_cookie::ArcCookieSource;
@@ -22,6 +23,7 @@ use super::claude_web::ClaudeWebError;
 use super::secrets_vault::{Key, SecretsVault};
 use super::usage_models::{input, object, required, string, CachedUsage, DecodeError, UsageResponse};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(300);
@@ -261,19 +263,30 @@ impl UsageService {
 
     /// `refresh()`: fetch and cache the usage, or leave a message.
     pub fn refresh(&mut self, fx: &mut Effects) {
-        let mut cookie = fx.vault.cookie();
-        if cookie.is_none() {
-            cookie = adopt_arc_cookie(fx.vault, fx.arc, None);
+        let cookie = find_cookie(fx);
+        if let Some(cookie) = self.begin(cookie) {
+            self.fetch_with(cookie, fx);
         }
-        let Some(mut cookie) = cookie else {
+    }
+
+    /// The refresh's start, once [`find_cookie`] has looked: with no cookie
+    /// it leaves its message and ends (never showing the spinner); with one
+    /// it shows the spinner, clears the message and returns the cookie.
+    pub fn begin(&mut self, cookie: Option<String>) -> Option<String> {
+        let Some(cookie) = cookie else {
             self.error_message = Some(NO_COOKIE.into());
             self.has_cookie = false;
-            return;
+            return None;
         };
         self.has_cookie = true;
         self.is_loading = true;
         self.error_message = None;
+        Some(cookie)
+    }
 
+    /// The refresh's fetch with its single Arc retry, after [`Self::begin`];
+    /// it ends with the spinner off.
+    pub fn fetch_with(&mut self, mut cookie: String, fx: &mut Effects) {
         let mut tried_arc = false;
         loop {
             match self.fetch_and_store(fx, &cookie) {
@@ -295,6 +308,32 @@ impl UsageService {
             }
         }
         self.is_loading = false;
+    }
+
+    /// Each field `after` changed from `before` written here, the others
+    /// left as they are now: a fetch run on a copy taken at `before` writes
+    /// back only what it wrote, as Swift's refresh writes the one published
+    /// object field by field, so a change made meanwhile (the cookie row's
+    /// `has_cookie`, the organization a cookie change forgot) stands.
+    pub fn take_changes(&mut self, before: &Self, after: &Self) {
+        if after.usage != before.usage {
+            self.usage = after.usage.clone();
+        }
+        if after.last_fetched != before.last_fetched {
+            self.last_fetched = after.last_fetched;
+        }
+        if after.error_message != before.error_message {
+            self.error_message = after.error_message.clone();
+        }
+        if after.has_cookie != before.has_cookie {
+            self.has_cookie = after.has_cookie;
+        }
+        if after.is_loading != before.is_loading {
+            self.is_loading = after.is_loading;
+        }
+        if after.org_uuid != before.org_uuid {
+            self.org_uuid = after.org_uuid.clone();
+        }
     }
 
     /// Kept from Swift: a discovered organization is kept even when the
@@ -323,10 +362,45 @@ impl UsageService {
 
     /// `cookieDidChange()`: the panel's cookie field changed it.
     pub fn cookie_did_change(&mut self, fx: &mut Effects) {
-        self.has_cookie = fx.vault.cookie().is_some();
-        self.org_uuid = None;
+        self.cookie_changed(fx.vault);
         self.refresh(fx);
     }
+
+    /// `cookieDidChange()`'s part before its `Task`: the cookie row and the
+    /// badge follow the vault at once, and the organization is forgotten.
+    pub fn cookie_changed(&mut self, vault: &dyn CookieVault) {
+        self.has_cookie = vault.cookie().is_some();
+        self.org_uuid = None;
+    }
+}
+
+/// The cookie a refresh uses: the vault's, else Arc's (saved). Arc's
+/// DevTools can take seconds, so a panel looks it up before showing the
+/// spinner, as Swift's `guard var cookie` comes before `isLoading = true`.
+pub fn find_cookie(fx: &Effects) -> Option<String> {
+    fx.vault.cookie().or_else(|| adopt_arc_cookie(fx.vault, fx.arc, None))
+}
+
+/// [`UsageService::refresh`] for a panel that reads `published` while the
+/// fetch runs elsewhere: the cookie is looked up with nothing held, the
+/// start is published (`notify` after it), the fetch runs on a copy, and
+/// only what the fetch changed is written back ([`UsageService::take_changes`])
+/// and published. With no cookie, only the message is published: the spinner
+/// never shows. The caller runs one at a time, holding the fetcher.
+pub fn refresh_shared(published: &Mutex<UsageService>, fx: &mut Effects, notify: &dyn Fn()) {
+    let lock = || published.lock().unwrap_or_else(|p| p.into_inner());
+    let cookie = find_cookie(fx);
+    let (cookie, before) = {
+        let mut p = lock();
+        let cookie = p.begin(cookie);
+        (cookie, p.clone())
+    };
+    notify();
+    let Some(cookie) = cookie else { return };
+    let mut after = before.clone();
+    after.fetch_with(cookie, fx);
+    lock().take_changes(&before, &after);
+    notify();
 }
 
 #[cfg(test)]
@@ -642,6 +716,88 @@ mod tests {
         assert!(s.has_cookie);
         assert_eq!(f.calls, [("made-up".into(), "/api/organizations".into())]);
         assert_eq!(s.org_uuid, None);
+    }
+
+    /// A fetcher that runs `during` before answering its first call, as
+    /// the main thread would act while a poll's fetch is in flight.
+    struct Interrupted<'a> {
+        inner: Fetcher,
+        during: Option<Box<dyn FnOnce() + 'a>>,
+    }
+
+    impl UsageFetcher for Interrupted<'_> {
+        fn json(&mut self, path: &str, key: &str) -> Result<Vec<u8>, ClaudeWebError> {
+            if let Some(f) = self.during.take() {
+                f();
+            }
+            self.inner.json(path, key)
+        }
+    }
+
+    #[test]
+    fn a_cookie_removed_during_a_polls_fetch_shows_at_once_and_the_poll_does_not_undo_it() {
+        let path = temp_cache("shared-change");
+        let vault = Vault::with(Some("made-up-old"));
+        let arc = Arc(None, RefCell::new(0));
+        let mut start = UsageService::new(&vault, path.clone());
+        start.org_uuid = Some("cached".into());
+        let published = Mutex::new(start);
+        let seen_at_removal = RefCell::new(None);
+        let mut f = Interrupted {
+            inner: Fetcher::new(&[("made-up-old", "/api/organizations/cached/usage", Ok(USAGE))]),
+            during: Some(Box::new(|| {
+                // The info popover's Remove, on the main thread.
+                save_cookie(&vault, "");
+                published.lock().unwrap().cookie_changed(&vault);
+                *seen_at_removal.borrow_mut() = Some(published.lock().unwrap().has_cookie);
+            })),
+        };
+        let now = || 1_780_000_000.0;
+        refresh_shared(&published, &mut Effects { fetcher: &mut f, vault: &vault, arc: &arc, now: &now }, &|| {});
+        assert_eq!(*seen_at_removal.borrow(), Some(false), "the row changes before the poll ends");
+        let p = published.lock().unwrap();
+        assert!(!p.has_cookie, "the poll's copy, taken before the removal, does not restore the cookie row");
+        assert_eq!(p.org_uuid, None, "the forgotten organization stays forgotten");
+        assert!(p.usage.is_some() && !p.is_loading && p.error_message.is_none());
+        drop(p);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn with_no_cookie_the_shared_refresh_never_shows_the_spinner() {
+        let vault = Vault::with(None);
+        let arc = Arc(None, RefCell::new(0));
+        let published = Mutex::new(UsageService::new(&vault, temp_cache("shared-none")));
+        let shown = RefCell::new(vec![]);
+        let notify = || shown.borrow_mut().push(published.lock().unwrap().is_loading);
+        let now = || 0.0;
+        let mut f = Fetcher::new(&[]);
+        refresh_shared(&published, &mut Effects { fetcher: &mut f, vault: &vault, arc: &arc, now: &now }, &notify);
+        assert_eq!(*shown.borrow(), [false], "one change published, without the spinner");
+        assert_eq!(published.lock().unwrap().error_message.as_deref(), Some(NO_COOKIE));
+        assert!(f.calls.is_empty());
+    }
+
+    #[test]
+    fn with_a_cookie_the_spinner_shows_after_the_lookup_and_goes_when_the_fetch_ends() {
+        let path = temp_cache("shared-spin");
+        let vault = Vault::with(Some("made-up"));
+        let arc = Arc(None, RefCell::new(0));
+        let published = Mutex::new(UsageService::new(&vault, path.clone()));
+        let shown = RefCell::new(vec![]);
+        let notify = || shown.borrow_mut().push(published.lock().unwrap().is_loading);
+        let now = || 0.0;
+        let mut f = Fetcher::new(&[
+            ("made-up", "/api/organizations", Ok(r#"[{"uuid":"o"}]"#)),
+            ("made-up", "/api/organizations/o/usage", Ok(USAGE)),
+        ]);
+        refresh_shared(&published, &mut Effects { fetcher: &mut f, vault: &vault, arc: &arc, now: &now }, &notify);
+        assert_eq!(*shown.borrow(), [true, false]);
+        let p = published.lock().unwrap();
+        assert_eq!(p.org_uuid.as_deref(), Some("o"));
+        assert!(p.usage.is_some() && p.has_cookie);
+        drop(p);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap().parent().unwrap());
     }
 
     #[test]

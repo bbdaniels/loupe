@@ -5,9 +5,10 @@
 //! `SecretsVault.shared.unlock()` then `cookieDidChange()` do.
 //!
 //! The fetch blocks (the web view answers on the main thread), so each runs
-//! on a thread of its own on a copy of the service, swapped in when done;
-//! the badge reads the published copy at once and never waits on a fetch.
-//! One fetch at a time: a second waits on the first.
+//! on a thread of its own on a copy of the service, and only what it changed
+//! is written back when done; the badge reads the published service at once
+//! and never waits on a fetch. One fetch at a time: a second waits on the
+//! first. A cookie change is published at once, before its refresh.
 
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +19,7 @@ use crate::account::arc_cookie::DevTools;
 use crate::account::secrets_vault::{SecretsVault, SecurityToolKeychain};
 use crate::account::security_tool::SystemSecurity;
 use crate::account::usage_service::{
-    cache_path_under, save_cookie, Effects, UsageService, POLL_INTERVAL,
+    cache_path_under, refresh_shared, save_cookie, Effects, UsageService, POLL_INTERVAL,
 };
 use crate::header::usage::UsageSnapshot;
 
@@ -58,7 +59,7 @@ impl PlatformUsage {
         let weak = Arc::downgrade(self);
         std::thread::spawn(move || loop {
             let Some(me) = weak.upgrade() else { break };
-            me.fetch(false);
+            me.fetch();
             drop(me);
             std::thread::sleep(POLL_INTERVAL);
         });
@@ -67,7 +68,7 @@ impl PlatformUsage {
     /// The popover's refresh button: `Task { await usageService.refresh() }`.
     pub fn refresh_now(self: &Arc<Self>) {
         let me = self.clone();
-        std::thread::spawn(move || me.fetch(false));
+        std::thread::spawn(move || me.fetch());
     }
 
     /// `await SecretsVault.shared.unlock(); usageService.cookieDidChange()`,
@@ -76,7 +77,7 @@ impl PlatformUsage {
         let me = self.clone();
         std::thread::spawn(move || {
             me.vault.unlock();
-            me.fetch(true);
+            me.cookie_did_change();
         });
     }
 
@@ -87,30 +88,27 @@ impl PlatformUsage {
         // `saveCookie` clears the cookie for an empty field, as Swift's
         // `deleteCookie` would.
         save_cookie(&self.vault, typed);
-        let me = self.clone();
-        std::thread::spawn(move || me.fetch(true));
+        self.cookie_did_change();
     }
 
-    /// One refresh (or `cookieDidChange`) on a copy, published when done.
-    fn fetch(&self, cookie_changed: bool) {
-        let mut fetcher = self.fetching.lock().unwrap_or_else(|p| p.into_inner());
-        let mut copy = {
-            let mut published = self.published.lock().unwrap_or_else(|p| p.into_inner());
-            published.is_loading = true;
-            published.clone()
-        };
+    /// `cookieDidChange()`: the cookie row and the badge follow the vault at
+    /// once, published before the refresh (its `Task`) is started, so a
+    /// poll's fetch in flight does not hold them back.
+    fn cookie_did_change(self: &Arc<Self>) {
+        self.published.lock().unwrap_or_else(|p| p.into_inner()).cookie_changed(&self.vault);
         self.notify();
+        let me = self.clone();
+        std::thread::spawn(move || me.fetch());
+    }
+
+    /// One refresh, one at a time: [`refresh_shared`] publishes its start
+    /// and then what its fetch changed.
+    fn fetch(&self) {
+        let mut fetcher = self.fetching.lock().unwrap_or_else(|p| p.into_inner());
         let arc = DevTools::default();
         let now = crate::vault::now;
         let mut fx = Effects { fetcher: &mut *fetcher, vault: &self.vault, arc: &arc, now: &now };
-        if cookie_changed {
-            copy.cookie_did_change(&mut fx);
-        } else {
-            copy.refresh(&mut fx);
-        }
-        copy.is_loading = false;
-        *self.published.lock().unwrap_or_else(|p| p.into_inner()) = copy;
-        self.notify();
+        refresh_shared(&self.published, &mut fx, &|| self.notify());
     }
 
     fn notify(&self) {
