@@ -25,7 +25,8 @@
 //! presentation. `hudTip` is [`super::hud_tip`]'s chip; `.help` stays
 //! AppKit's tool tip. The hover looks (the
 //! dot's ×, the launch button, the line washes and a lost line's ×) are
-//! tracking areas whose looks the model decides.
+//! tracking areas whose looks the model decides; a rebuild restores the
+//! looks under a still pointer, as SwiftUI's state survives a republish.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -272,7 +273,8 @@ struct Tables {
     lines: Vec<(SessionLineModel, usize)>,
     lost: Vec<LostLineModel>,
     clicks: Vec<(Retained<NSView>, Click)>,
-    hovers: Vec<(Retained<NSTrackingArea>, Hover)>,
+    /// Each tracking area, the view it tracks and the look it changes.
+    hovers: Vec<(Retained<NSTrackingArea>, Retained<NSView>, Hover)>,
 }
 
 /// The new project sheet's window and controls.
@@ -758,6 +760,28 @@ impl ProjectsTarget {
         for v in self.views(mtm, m) {
             add(&list, &v);
         }
+        self.restore_hover(&list);
+    }
+
+    /// The looks of the views the pointer is already on, which their new
+    /// tracking areas would not show until it moves
+    /// ([`model::under_pointer`]).
+    fn restore_hover(&self, list: &NSView) {
+        let Some(window) = list.window() else { return };
+        if !window.isVisible() {
+            return;
+        }
+        list.layoutSubtreeIfNeeded();
+        let in_window = window.convertPointFromScreen(NSEvent::mouseLocation());
+        let tracked: Vec<(Retained<NSView>, Hover)> =
+            self.ivars().tables.borrow().hovers.iter().map(|(_, v, h)| (v.clone(), h.clone())).collect();
+        for (view, h) in tracked {
+            let p = view.convertPoint_fromView(in_window, None);
+            let r = view.visibleRect();
+            if model::under_pointer((r.origin.x, r.origin.y), (r.size.width, r.size.height), (p.x, p.y)) {
+                apply_hover(&h, true);
+            }
+        }
     }
 
     /// The list's views, top to bottom, with their clicks recorded.
@@ -799,7 +823,7 @@ impl ProjectsTarget {
             )
         };
         view.addTrackingArea(&area);
-        self.ivars().tables.borrow_mut().hovers.push((area, h));
+        self.ivars().tables.borrow_mut().hovers.push((area, view.retain(), h));
     }
 
     fn hover_event(&self, event: &NSEvent, inside: bool) {
@@ -810,8 +834,8 @@ impl ProjectsTarget {
             .borrow()
             .hovers
             .iter()
-            .find(|(a, _)| std::ptr::eq(&**a, &*area))
-            .map(|(_, h)| h.clone());
+            .find(|(a, _, _)| std::ptr::eq(&**a, &*area))
+            .map(|(_, _, h)| h.clone());
         if let Some(h) = found {
             apply_hover(&h, inside);
         }
@@ -1554,7 +1578,7 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         summary(&stopping_view)
     ));
     // Every tracked look, under the pointer and after it leaves.
-    let hovers: Vec<Hover> = target.ivars().tables.borrow().hovers.iter().map(|(_, h)| h.clone()).collect();
+    let hovers: Vec<Hover> = target.ivars().tables.borrow().hovers.iter().map(|(_, _, h)| h.clone()).collect();
     for h in &hovers {
         apply_hover(h, true);
         let under = hover_look(h);

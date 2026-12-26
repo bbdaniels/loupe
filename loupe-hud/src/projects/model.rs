@@ -104,6 +104,22 @@ pub fn shows_close(hovering: bool, stop_enabled: bool) -> bool {
     hovering && stop_enabled
 }
 
+/// Whether a view rebuilt under a still pointer starts hovered: the point,
+/// in the view's own coordinates, lies in its visible rectangle (origin
+/// and size), the near edges in and the far edges out, as `NSMouseInRect`
+/// counts them. SwiftUI keeps a line's `hovering` across a republish since
+/// the line keeps its identity; AppKit's tracking areas on a rebuilt line
+/// fire nothing until the pointer moves, so the look is restored from
+/// where the pointer is.
+pub fn under_pointer(origin: (f64, f64), size: (f64, f64), point: (f64, f64)) -> bool {
+    size.0 > 0.0
+        && size.1 > 0.0
+        && point.0 >= origin.0
+        && point.0 < origin.0 + size.0
+        && point.1 >= origin.1
+        && point.1 < origin.1 + size.1
+}
+
 /// A lost tree line's ×: the ink on a panel, else `.secondary`, at 0.6, and
 /// at 1 while the pointer is on the line.
 pub fn lost_stop_paint(on_panel: bool, hovering: bool) -> Paint {
@@ -711,6 +727,15 @@ pub fn summary(m: &TabModel) -> Vec<String> {
 mod tests {
     use super::super::filing::tests::{project, service, tree};
     use super::*;
+
+    #[test]
+    fn a_rebuilt_line_under_a_still_pointer_starts_hovered() {
+        assert!(under_pointer((0.0, 0.0), (100.0, 20.0), (0.0, 0.0)));
+        assert!(under_pointer((0.0, 0.0), (100.0, 20.0), (99.5, 19.5)));
+        assert!(!under_pointer((0.0, 0.0), (100.0, 20.0), (100.0, 10.0)), "the far edge is out");
+        assert!(!under_pointer((0.0, 0.0), (100.0, 20.0), (50.0, -0.5)));
+        assert!(!under_pointer((0.0, 0.0), (0.0, 20.0), (0.0, 0.0)), "an empty rectangle holds nothing");
+    }
     use crate::sessions::test_support::TempDir;
     use crate::vault::midnight;
 
