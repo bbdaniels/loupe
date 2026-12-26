@@ -480,17 +480,21 @@ impl IMacOpenWait {
 
     /// Call off the wait for `session_id`; false when it was not waiting (an
     /// open still on its first ask is left to finish).
+    ///
+    /// The check, the flag and the removal are one step under the lock, as
+    /// Swift's main actor makes them: an open that finished and a new one
+    /// begun between them would otherwise lose its flag to this cancel.
     pub fn cancel(&self, session_id: &str) -> bool {
         {
-            let st = self.state.lock().unwrap();
-            if !st.waiting.contains(session_id) {
+            let mut st = self.state.lock().unwrap();
+            if !st.waiting.remove(session_id) {
                 return false;
             }
-            if let Some(f) = st.flags.get(session_id) {
+            if let Some(f) = st.flags.remove(session_id) {
                 f.set();
             }
         }
-        self.finish(session_id);
+        self.listeners.notify();
         true
     }
 
@@ -548,6 +552,37 @@ mod open_wait_change_tests {
         assert!(flag.is_set());
         assert_eq!(n.load(Ordering::SeqCst), 2);
         assert!(w.waiting().is_empty());
+    }
+
+    #[test]
+    fn a_cancel_racing_a_finish_and_a_new_open_never_takes_the_new_opens_flag() {
+        // One thread opens, marks it waiting, finishes, then begins a second
+        // open it does not mark: no cancel may touch that one. The other
+        // thread cancels all along. With the check and the removal apart, a
+        // cancel that saw the first open waiting could remove the second's
+        // flag.
+        let w = Arc::new(IMacOpenWait::new());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let canceller = {
+            let (w, stop) = (w.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    w.cancel("s");
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            if let Some(_first) = w.begin("s") {
+                w.mark_waiting("s");
+                w.finish("s");
+            }
+            let second = w.begin("s").expect("nothing else holds the session");
+            assert!(w.begin("s").is_none(), "the second open's flag was taken");
+            assert!(!second.is_set());
+            w.finish("s");
+        }
+        stop.store(true, Ordering::SeqCst);
+        canceller.join().unwrap();
     }
 
     #[test]
