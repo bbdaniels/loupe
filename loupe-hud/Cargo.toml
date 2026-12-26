@@ -29,6 +29,13 @@ sha2.workspace = true
 # Foundation hands it to ICU's collator at secondary strength, so the same
 # collator (ICU4X, with its compiled CLDR data) orders the names here.
 icu_collator = "2"
+# The Launcher's matcher (`launcher::matcher::fold`): Foundation's
+# `.caseInsensitive` folding is full Unicode case folding ("ß" to "ss", "ς"
+# to "σ"), which ICU4X's case mapper does; and Swift's `Character.isNumber`
+# asks for any Numeric_Type, which holds the CJK numeral ideographs (一, 二)
+# that `char::is_numeric` leaves out. Kept at the 2.2 line the collator uses.
+icu_casemap = "~2.2"
+icu_properties = "~2.2"
 # `extract_sync_timestamp`: the Swift helper's NSRegularExpression, whose
 # `\d` is any Unicode decimal digit, as regex's is.
 regex.workspace = true
@@ -50,6 +57,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSEnumerator",
     "NSBundle",
     "NSUserDefaults",
+    "NSURL",
+    "NSError",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
@@ -82,6 +91,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSAppearance",
     "NSScreen",
     "NSColorList",
+    "NSWorkspace",
     "block2",
     "objc2-core-foundation",
 ] }

@@ -15,6 +15,10 @@
 //! of grapheme clusters (`unicode-segmentation`), and the character tests
 //! (`isLetter`, `isNumber`, `isLowercase`, `isUppercase`) read the cluster's
 //! first scalar, as Swift's do for every cluster a name holds in practice.
+//! Swift's `isLowercase` and `isUppercase` also look at multi-scalar
+//! clusters through `lowercased()` and `uppercased()`; a cluster whose first
+//! scalar is a letter and that matters for a word start is a single scalar
+//! in every app name, so that is not followed.
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -39,18 +43,20 @@ fn first(ch: &str) -> char {
     ch.chars().next().unwrap_or('\0')
 }
 
-/// `Character.isLetter`. Swift asks for a letter general category (L*);
-/// `char::is_alphabetic` is the Alphabetic property, which also holds the
-/// letter numbers (Nl) and some marks. No app name tells them apart.
+/// `Character.isLetter`, which is `_firstScalar.properties.isAlphabetic`:
+/// the Alphabetic property, as `char::is_alphabetic` reads it.
 fn is_letter(ch: &str) -> bool {
     first(ch).is_alphabetic()
 }
 
-/// `Character.isNumber`: Swift asks for any numeric type, which also holds
-/// the CJK ideographs with a numeric value (一, 二); `char::is_numeric` is
-/// Nd, Nl and No.
+/// `Character.isNumber`, which is `_firstScalar.properties.numericType !=
+/// nil`: any Numeric_Type, so also the CJK ideographs with a numeric value
+/// (一, 二, 万), which are Lo and which `char::is_numeric` (Nd, Nl and No)
+/// leaves out.
 fn is_number(ch: &str) -> bool {
-    first(ch).is_numeric()
+    use icu_properties::props::NumericType;
+    use icu_properties::CodePointMapData;
+    CodePointMapData::<NumericType>::new().get(first(ch)) != NumericType::None
 }
 
 fn is_lowercase(ch: &str) -> bool {
@@ -93,10 +99,16 @@ impl Candidate {
 ///
 /// Width: the Halfwidth and Fullwidth Forms block (U+FF00 to U+FFEF) and the
 /// ideographic space take their compatibility forms, which for those
-/// characters are exactly the width mappings. Diacritics: decomposed, the
-/// combining marks dropped, recomposed. Case: `to_lowercase`. Foundation's
-/// case-insensitive fold is a full case fold, which may also turn "ß" into
-/// "ss"; that is not done here and is unchecked against Foundation.
+/// characters are exactly the width mappings. Case: Foundation's
+/// case-insensitive folding is full Unicode case folding with no context, so
+/// "ß" is "ss" and both "Σ" and the final "ς" are "σ" wherever they stand;
+/// ICU4X's `fold_string` is that folding. (A plain `to_lowercase` would keep
+/// "ß", and would give "ς" for a final "Σ" of the whole query but "σ" for the
+/// same letter folded alone in [`Candidate::new`], so a name typed exactly
+/// would not match.) Diacritics: decomposed, the combining marks dropped,
+/// recomposed. Then Swift's `lowercased()`, which puts back the few letters
+/// whose folded form is upper case (Cherokee); after the fold no "Σ" is left,
+/// so its final-sigma rule never applies.
 pub fn fold(s: &str) -> Vec<String> {
     let widened: String = s
         .chars()
@@ -108,7 +120,8 @@ pub fn fold(s: &str) -> Vec<String> {
             }
         })
         .collect();
-    let bare: String = widened.nfd().filter(|c| !is_combining_mark(*c)).nfc().collect();
+    let folded = icu_casemap::CaseMapper::new().fold_string(&widened);
+    let bare: String = folded.nfd().filter(|c| !is_combining_mark(*c)).nfc().collect();
     let lower = bare.to_lowercase();
     lower.graphemes(true).map(str::to_string).collect()
 }
@@ -458,6 +471,42 @@ mod tests {
         assert_eq!(f.bonus("/A.app", now + 86_400.0), 12);
         assert_eq!(f.bonus("/A.app", now + 7.0 * 86_400.0), 8); // 7.5 rounds up
         assert_eq!(f.bonus("/A.app", now + 30.0 * 86_400.0), 4); // 3.75
+    }
+
+    #[test]
+    fn a_greek_name_typed_exactly_matches_whatever_its_final_sigma() {
+        let odos = c("ΟΔΟΣ");
+        assert_eq!(odos.folded, ["ο", "δ", "ο", "σ"]);
+        assert_eq!(tier(&fold("ΟΔΟΣ"), &odos), Some(Tier::Exact));
+        assert_eq!(tier(&fold("οδος"), &odos), Some(Tier::Exact));
+        assert_eq!(tier(&fold("οδοσ"), &odos), Some(Tier::Exact));
+        assert_eq!(tier(&fold("Οδός"), &c("Οδός")), Some(Tier::Exact));
+    }
+
+    #[test]
+    fn sharp_s_folds_to_ss_as_foundation_folds_it() {
+        let strasse = c("Straße");
+        assert_eq!(tier(&fold("strasse"), &strasse), Some(Tier::Exact));
+        assert_eq!(tier(&fold("STRASSE"), &strasse), Some(Tier::Exact));
+        assert_eq!(tier(&fold("straße"), &c("Strasse")), Some(Tier::Exact));
+        assert_eq!(fold("ẞ"), ["s", "s"]);
+    }
+
+    #[test]
+    fn a_numeral_ideograph_after_a_letter_starts_a_word() {
+        let wechat2 = c("微信二");
+        assert_eq!(wechat2.word_starts, [0, 2]);
+        assert_eq!(tier(&fold("二"), &wechat2), Some(Tier::WordPrefix));
+        assert!(is_number("一") && is_number("万") && is_number("7") && is_number("⅚"));
+        assert!(!is_number("微") && !is_number("a"));
+    }
+
+    #[test]
+    fn cherokee_stays_lower_case_after_the_fold() {
+        // Case folding maps Cherokee small letters to capitals; Swift's
+        // `lowercased()` after the folding brings them back.
+        assert_eq!(fold("Ꭰ"), fold("ꭰ"));
+        assert_eq!(fold("ꭰ"), ["ꭰ"]);
     }
 
     #[test]

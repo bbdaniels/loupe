@@ -180,7 +180,10 @@ mod tests {
 
     /// A press sent to the application target, as the Swift tests send a
     /// hand-made kEventHotKeyPressed: with no handler installed, nothing
-    /// handles it.
+    /// handles it. A handler still installed when its center is gone would,
+    /// in Swift, read freed memory through its unretained user data; here
+    /// that press panics, so a test that presses after the center is gone
+    /// fails if the handler was left behind.
     fn press<C: CarbonHotKeys>(
         target: &Fake,
         center: Option<&HotKeyCenter<&'static str, C>>,
@@ -191,13 +194,13 @@ mod tests {
         if !target.0.borrow().handler {
             return EVENT_NOT_HANDLED_ERR;
         }
-        match center.map(|c| c.handle(Some(HotKeyId { signature, id }))) {
-            Some(Ok(a)) => {
+        let center = center.expect("a handler outlived its center: Swift would read freed user data");
+        match center.handle(Some(HotKeyId { signature, id })) {
+            Ok(a) => {
                 fired.push(a);
                 NO_ERR
             }
-            Some(Err(s)) => s,
-            None => EVENT_NOT_HANDLED_ERR,
+            Err(s) => s,
         }
     }
 
@@ -236,6 +239,9 @@ mod tests {
         let mut center = HotKeyCenter::new(target.clone());
         let a = center.add("a");
         center.register(1, 2, "chord").unwrap();
+        assert_eq!(press(&target, Some(&center), a, SIGNATURE, &mut fired), NO_ERR);
+        assert_eq!(fired, ["a"]);
+        fired.clear();
         drop(center);
         assert!(!target.0.borrow().handler, "the handler is removed");
         assert!(target.0.borrow().held.is_empty(), "every chord is released");
@@ -246,7 +252,10 @@ mod tests {
     #[test]
     fn a_chord_registers_and_releases() {
         // The Swift test binds Control-Option-Shift-Command-F19 (kVK_F19 is
-        // 80) through Carbon itself; here the same call reaches the fake.
+        // 80) through Carbon itself; here the same call reaches the fake,
+        // which accepts it. Whether Carbon really accepts the chord is a
+        // property of the deferred Carbon implementation and is tested only
+        // once that exists, on macOS; a refusal's handling is pinned below.
         let target = Fake::default();
         let mut center = HotKeyCenter::new(target.clone());
         let mods = 0x0100 | 0x0200 | 0x0800 | 0x1000;
@@ -256,6 +265,44 @@ mod tests {
         center.unregister(id);
         assert!(target.0.borrow().held.is_empty());
         assert_eq!(center.fire(id), None);
+    }
+
+    #[test]
+    fn a_press_after_a_center_that_left_its_handler_is_caught() {
+        // The guard the test above relies on: were the handler left
+        // installed, the press after the center is gone would not pass.
+        let target = Fake::default();
+        target.0.borrow_mut().handler = true;
+        let mut fired = Vec::new();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            press::<Fake>(&target, None, 1, SIGNATURE, &mut fired)
+        }));
+        assert!(caught.is_err());
+    }
+
+    #[test]
+    fn a_failed_handler_install_is_reported_and_not_removed() {
+        // Swift keeps InstallEventHandler's status in `installStatus` and
+        // removes a handler on deinit only if one was installed.
+        struct Failing(Rc<RefCell<u32>>);
+        impl CarbonHotKeys for Failing {
+            type Ref = u32;
+            fn install_handler(&mut self) -> OsStatus {
+                -50 // paramErr
+            }
+            fn remove_handler(&mut self) {
+                *self.0.borrow_mut() += 1;
+            }
+            fn register(&mut self, _: u32, _: u32, id: HotKeyId) -> Result<u32, OsStatus> {
+                Ok(id.id)
+            }
+            fn unregister(&mut self, _: u32) {}
+        }
+        let removed = Rc::new(RefCell::new(0));
+        let center: HotKeyCenter<&str, _> = HotKeyCenter::new(Failing(removed.clone()));
+        assert_eq!(center.install_status(), -50);
+        drop(center);
+        assert_eq!(*removed.borrow(), 0);
     }
 
     #[test]

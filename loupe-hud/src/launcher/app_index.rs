@@ -87,13 +87,32 @@ pub trait BundleInfo {
     fn info_dictionary(&self, bundle: &str) -> Option<plist::Dictionary>;
 }
 
-/// The real [`BundleInfo`]: `<bundle>/Contents/Info.plist`, XML or binary,
-/// as Bundle reads a macOS app's.
+/// The real [`BundleInfo`], read as CoreFoundation's CFBundle reads it.
+/// `Bundle(path:)` is nil only when the path is not a directory. The bundle's
+/// layout picks the folder its Info.plist is in: `Contents` (a modern
+/// bundle), else `Resources` (old style), else `Support Files` (obsolete),
+/// else the bundle's own folder (flat); in it the platform's
+/// `Info-macos.plist` is read before `Info.plist`, XML or binary. A bundle
+/// with no readable Info.plist still has an info dictionary, an empty one, so
+/// Swift's guard lets it through as an app a person opens; it is kept here
+/// too, not dropped.
 pub struct InfoPlistFiles;
 
 impl BundleInfo for InfoPlistFiles {
     fn info_dictionary(&self, bundle: &str) -> Option<plist::Dictionary> {
-        plist::Value::from_file(Path::new(bundle).join("Contents/Info.plist")).ok()?.into_dictionary()
+        let root = Path::new(bundle);
+        if !root.is_dir() {
+            return None;
+        }
+        let folder = ["Contents", "Resources", "Support Files"]
+            .iter()
+            .map(|d| root.join(d))
+            .find(|d| d.is_dir())
+            .unwrap_or_else(|| root.to_path_buf());
+        let read = ["Info-macos.plist", "Info.plist"]
+            .iter()
+            .find_map(|name| plist::Value::from_file(folder.join(name)).ok()?.into_dictionary());
+        Some(read.unwrap_or_default())
     }
 }
 
@@ -335,6 +354,30 @@ mod tests {
         let d = InfoPlistFiles.info_dictionary(app.to_str().unwrap()).unwrap();
         assert!(is_ui_element(&d));
         assert!(InfoPlistFiles.info_dictionary(dir.join("None.app").to_str().unwrap()).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_with_no_info_plist_has_an_empty_info_dictionary_and_is_listed() {
+        let dir = std::env::temp_dir().join(format!("loupe-launcher-bare-{}", std::process::id()));
+        let bare = dir.join("Bare.app");
+        std::fs::create_dir_all(bare.join("Contents/MacOS")).unwrap();
+        let flat = dir.join("Flat.app");
+        std::fs::create_dir_all(&flat).unwrap();
+        plist::Value::Dictionary(dict(&[("LSBackgroundOnly", true.into())])).to_file_xml(flat.join("Info.plist")).unwrap();
+        let platform = dir.join("Platform.app");
+        std::fs::create_dir_all(platform.join("Contents")).unwrap();
+        plist::Value::Dictionary(dict(&[("LSUIElement", true.into())]))
+            .to_file_xml(platform.join("Contents/Info-macos.plist"))
+            .unwrap();
+        plist::Value::Dictionary(dict(&[])).to_file_xml(platform.join("Contents/Info.plist")).unwrap();
+        let file = dir.join("File.app");
+        std::fs::write(&file, b"not a bundle").unwrap();
+
+        assert_eq!(InfoPlistFiles.info_dictionary(bare.to_str().unwrap()), Some(plist::Dictionary::new()));
+        assert!(is_background_only(&InfoPlistFiles.info_dictionary(flat.to_str().unwrap()).unwrap()));
+        assert!(is_ui_element(&InfoPlistFiles.info_dictionary(platform.to_str().unwrap()).unwrap()));
+        assert!(InfoPlistFiles.info_dictionary(file.to_str().unwrap()).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

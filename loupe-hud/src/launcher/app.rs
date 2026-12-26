@@ -2,8 +2,10 @@
 //! LoupeLauncher/LoupeLauncherApp.swift, LoupeLauncher/Info.plist and the
 //! LoupeLauncher target in helpers/project.yml.
 //!
-//! `main` sets the activation policy to accessory (no Dock icon, no menu) and
-//! runs the app; `applicationDidFinishLaunching` then logs the permission
+//! `main` first makes the delegate, whose stored properties make the
+//! HotKeyCenter (installing its Carbon event handler) and the AppIndex, then
+//! sets the activation policy to accessory (no Dock icon, no menu) and runs
+//! the app; `applicationDidFinishLaunching` then logs the permission
 //! line, watches Loupe through `LOUPE_PID` (quitting when it exits), makes the
 //! controller, arms the one-time icon preload, starts the index, binds
 //! Command-Space to the panel and starts the Snapper. [`launch`] keeps that
@@ -62,6 +64,9 @@ pub enum Level {
 /// `parent_watch::watch` with `NSApp.terminate`, the AppIndex queries, the
 /// HotKeyCenter and the Snapper; it is macOS interface code and deferred.
 pub trait Shell {
+    /// `LauncherDelegate()`: make the HotKeyCenter, which installs its
+    /// handler on the application event target, and the AppIndex.
+    fn make_delegate(&mut self);
     fn set_activation_policy_accessory(&mut self);
     fn log(&mut self, category: &str, level: Level, line: String);
     /// Watch `pid`; on its exit log [`parent_exit_line`] and terminate.
@@ -82,6 +87,7 @@ pub fn launch(
     environment: &HashMap<String, String>,
     check: &dyn permission_report::PermissionCheck,
 ) {
+    shell.make_delegate();
     shell.set_activation_policy_accessory();
     shell.log(permission_report::CATEGORY, Level::Notice, permission_report::line(check));
     if let Some(pid) = parent_watch::parent_pid(environment) {
@@ -131,6 +137,9 @@ mod tests {
         refuse: Option<OsStatus>,
     }
     impl Shell for Recorder {
+        fn make_delegate(&mut self) {
+            self.steps.push("delegate".into());
+        }
         fn set_activation_policy_accessory(&mut self) {
             self.steps.push("accessory".into());
         }
@@ -173,6 +182,7 @@ mod tests {
         assert_eq!(
             r.steps,
             [
+                "delegate",
                 "accessory",
                 "log Permissions Notice permissions: Accessibility=yes",
                 "watch 4242",

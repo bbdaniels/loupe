@@ -34,10 +34,10 @@
 //! `NSRunningApplication.activate` was not used because under macOS 14's
 //! cooperative activation an app that is not active (the panel never
 //! activates the launcher) may not hand activation on, so a running app
-//! stayed behind (Ben, 2026-11-11). The real opener here is
-//! [`OpenCommand`], `/usr/bin/open <path>`, which asks Launch Services the
-//! same way and activates by default; the Swift call is the one to restore
-//! in the shell if the two ever differ.
+//! stayed behind (Ben, 2026-11-11). The real opener, [`WorkspaceOpener`]
+//! (macOS only), makes that same call through objc2: a `/usr/bin/open`
+//! child would be one more process that is not active asking for
+//! activation, the case that 2026-11-11 found ignored.
 
 use super::app_index::AppIndex;
 use super::matcher::{self, Candidate, Defaults, Frecency};
@@ -127,21 +127,36 @@ pub trait AppOpener {
     fn open_application(&mut self, path: &str);
 }
 
-/// The real [`AppOpener`]: `/usr/bin/open <path>`, waited on in a thread so
-/// the panel is not held; a failure is written to stderr, as Swift logs
-/// "cannot open <path>: <error>".
-pub struct OpenCommand;
+/// What Swift logs when Launch Services cannot open the app.
+pub fn open_failed_line(path: &str, error: &str) -> String {
+    format!("cannot open {path}: {error}")
+}
 
-impl AppOpener for OpenCommand {
+/// The real [`AppOpener`]: `NSWorkspace.shared.openApplication(at:
+/// configuration:)` with `activates` true, as Swift calls it. The call
+/// returns at once; the completion handler, on a queue of Launch Services'
+/// choosing, writes [`open_failed_line`] with the error's localized
+/// description to stderr, where Swift's os.Logger writes it at error level
+/// (os.Logger itself is the shell's).
+#[cfg(target_os = "macos")]
+pub struct WorkspaceOpener;
+
+#[cfg(target_os = "macos")]
+impl AppOpener for WorkspaceOpener {
     fn open_application(&mut self, path: &str) {
-        let path = path.to_string();
-        std::thread::spawn(move || {
-            match std::process::Command::new("/usr/bin/open").arg(&path).stdin(std::process::Stdio::null()).status() {
-                Ok(s) if s.success() => {}
-                Ok(s) => eprintln!("cannot open {path}: open exited {s}"),
-                Err(e) => eprintln!("cannot open {path}: {e}"),
+        use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+        use objc2_foundation::{NSError, NSString, NSURL};
+        let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+        let config = NSWorkspaceOpenConfiguration::configuration();
+        config.setActivates(true);
+        let owned = path.to_string();
+        let done = block2::RcBlock::new(move |_app: *mut NSRunningApplication, error: *mut NSError| {
+            // SAFETY: Launch Services hands the handler a valid NSError or nil.
+            if let Some(error) = unsafe { error.as_ref() } {
+                eprintln!("{}", open_failed_line(&owned, &error.localizedDescription().to_string()));
             }
         });
+        NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(&url, &config, Some(&done));
     }
 }
 
@@ -317,6 +332,14 @@ mod tests {
             self.calls.push(format!("rows {} {selected:?}", rows.len()));
         }
     }
+    #[test]
+    fn a_failed_open_is_logged_as_swift_logs_it() {
+        assert_eq!(
+            open_failed_line("/Applications/Gone.app", "The application can't be opened."),
+            "cannot open /Applications/Gone.app: The application can't be opened."
+        );
+    }
+
     #[derive(Default)]
     struct Opener(Vec<String>);
     impl AppOpener for Opener {

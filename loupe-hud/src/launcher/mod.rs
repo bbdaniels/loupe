@@ -12,7 +12,8 @@
 //! Each file names its Swift source. Decisions are plain functions; every
 //! system effect (Carbon hot keys, Accessibility, NSWorkspace, NSMetadataQuery,
 //! UserDefaults, the NSPanel, NSApplication) sits behind a trait, with a real
-//! implementation only where std suffices (Info.plist reads, `/usr/bin/open`).
+//! implementation so far only for the Info.plist reads and, on macOS, the
+//! NSWorkspace call that opens the chosen app.
 
 pub mod app;
 pub mod app_index;
