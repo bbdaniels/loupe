@@ -1,4 +1,4 @@
-Test font for the font-programs feature.
+Sources of the fonts for the font-programs feature: a test font and Loupe Charts.
 
 prefix-bars-plain.ttf  make-font.py output: digits and bar glyphs, no layout tables.
 prefix-bars.wasm       prefix-bars.c compiled by
@@ -7,3 +7,10 @@ prefix-bars.wasm       prefix-bars.c compiled by
                          -I ../../harfbuzz/src prefix-bars.c -o prefix-bars.wasm
 prefix-bars.ttf        prefix-bars-plain.ttf plus a Wasm table holding prefix-bars.wasm,
                        added by harfbuzz/src/addTable.py.
+
+Loupe Charts, the font Loupe draws charts from text with (encoder: config/src/chart.rs).
+
+loupe-charts.c         the font's program: scales a run to its own least and
+                       greatest value and picks one bar per point.
+make-loupe-charts.py   draws the bars, compiles the program and writes
+                       ../../../../assets/fonts/LoupeCharts.ttf. No arguments.

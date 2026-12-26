@@ -28,3 +28,5 @@ WezTerm bundles `Symbols Nerd Font Mono`, built from only those icon sets
 available from https://github.com/ryanoasis/nerd-fonts which are clearly
 distributed under the terms of the OFL 1.1.
 Note that WezTerm excludes the Pomicons icon set from this collection.
+
+`Loupe Charts` (assets/fonts/LoupeCharts.ttf) is original to Loupe and is under the MIT License above.
