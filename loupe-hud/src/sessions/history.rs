@@ -5,11 +5,9 @@
 //! tallies' generation, deleting a session, the relative date strings).
 //! Ported from helpers/LoupeHUD/Services/SessionHistoryService.swift.
 //!
-//! Not ported here: `SessionHistoryService`'s published state on the main
-//! actor, its coalescing tasks and its GCD timer (the panel's run loop owns
-//! those), and the folder lookup of `updateTitles`, which is the vault
-//! projects' filing (slice S3): the titler takes each session's filed
-//! project as a parameter of its `Candidate`.
+//! The refresh that composes these pieces (`SessionHistoryService`'s
+//! coalesced rescan, its mirror trigger, its timer and its published
+//! state) is [`super::refresh`].
 
 use super::scan::{CachedHead, HeadKind, SessionInfo, SessionScan, SessionTitleContext, SessionTitleFailure,
                   SessionTitlePrompt, SessionTitleSchedule};
@@ -428,6 +426,7 @@ impl TranscriptIndex {
         if files.is_empty() {
             return 0;
         }
+        let started = std::time::Instant::now();
         let listed: HashSet<&str> = files.iter().map(|(id, _)| id.as_str()).collect();
         self.with_db((), |db| Self::prune_unlisted(db, &listed));
         let mut changed = 0;
@@ -436,6 +435,7 @@ impl TranscriptIndex {
                 changed += 1;
             }
         }
+        eprintln!("transcript index: {changed}/{} files updated in {} ms", files.len(), started.elapsed().as_millis());
         changed
     }
 

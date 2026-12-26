@@ -17,7 +17,9 @@
 //!   `SessionTitleFailure`)
 //! - Services/SessionHistoryService.swift: [`history`] (`TranscriptText`,
 //!   `SessionTitler`, `TranscriptIndex`, the refresh's decisions, the
-//!   relative date strings, deleting a session)
+//!   relative date strings, deleting a session) and [`refresh`]
+//!   (`SessionHistoryService`: the coalesced rescan, the mirror trigger,
+//!   the periodic refresh and the published state)
 //! - Models/AgentModels.swift: [`agent`] (`AgentDisplayState`,
 //!   `AgentSession`)
 //!
@@ -37,6 +39,7 @@ pub mod filing;
 pub mod history;
 pub mod host;
 pub mod link;
+pub mod refresh;
 pub mod scan;
 pub mod transcript;
 
