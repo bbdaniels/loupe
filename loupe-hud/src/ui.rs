@@ -37,6 +37,7 @@ mod cover;
 mod dancing_text;
 mod editor;
 mod header;
+mod hud_tip;
 mod katex;
 mod markdown;
 mod note;

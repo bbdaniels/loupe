@@ -12,8 +12,7 @@
 //! Where SwiftUI draws what AppKit cannot draw alike, the nearest AppKit is
 //! used and the difference named where it is made (and listed as deferred
 //! in the slice's report): the ask box's `.regularMaterial` is the popover
-//! material, its link button a borderless button in the link color, the
-//! tooltip chip's Fira Sans caption the small system font with no fade.
+//! material, its link button a borderless button in the link color.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -461,11 +460,10 @@ fn close_box() {
 
 // MARK: - The tooltip chip
 
-/// `HUDTooltip`'s chip: the caption on the window background at 0.96,
-/// padded 7 by 4, corners of 4. SwiftUI's Fira Sans caption is the small
-/// system font here and the 0.12 s ease-in-out fade is not drawn (both
-/// visible differences, deferred).
-pub fn tooltip_chip(mtm: MainThreadMarker, text: &str) -> Retained<NSBox> {
+/// TooltipBubble: the Fira Sans caption at `scale` on one line, on the
+/// window background at 0.96, padded 7 by 4, corners of 4. Its fade is
+/// [`super::hud_tip`]'s.
+pub fn tooltip_chip(mtm: MainThreadMarker, text: &str, scale: f64) -> Retained<NSBox> {
     let chip = NSBox::new(mtm);
     chip.setBoxType(NSBoxType::Custom);
     chip.setTitlePosition(NSTitlePosition::NoTitle);
@@ -473,8 +471,9 @@ pub fn tooltip_chip(mtm: MainThreadMarker, text: &str) -> Retained<NSBox> {
     chip.setCornerRadius(tooltip::CORNER_RADIUS);
     chip.setFillColor(&NSColor::windowBackgroundColor().colorWithAlphaComponent(tooltip::BACKGROUND_OPACITY));
     chip.setContentViewMargins(NSSize::new(tooltip::PADDING.0, tooltip::PADDING.1));
-    let font = NSFont::systemFontOfSize(NSFont::smallSystemFontSize());
+    let font = super::header::app_font(crate::header::scale::AppFont::Caption, scale);
     let l = label(mtm, text, &font, &NSColor::labelColor(), None);
+    l.setMaximumNumberOfLines(1);
     let v: &NSView = &l;
     chip.setContentView(Some(v));
     chip.sizeToFit();
@@ -1501,7 +1500,7 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         ));
     }
 
-    let chip = tooltip_chip(mtm, "Usage");
+    let chip = tooltip_chip(mtm, "Usage", 1.0);
     let size = chip.frame().size;
     // A header control of the 420 by 600 panel, in SwiftUI's top-left
     // coordinates.

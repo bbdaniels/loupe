@@ -10,7 +10,7 @@
 //! what SwiftUI draws alike, the nearest AppKit is used and the difference
 //! named where it is made (listed as deferred in the slice's report): the
 //! question field keeps one line's height rather than growing to five,
-//! `hudTip` is AppKit's tool tip, the text wraps at the panel's reference
+//! the text wraps at the panel's reference
 //! width, and `LazyVStack` is a plain stack.
 
 use std::cell::RefCell;
@@ -27,7 +27,7 @@ use objc2_foundation::{NSEdgeInsets, NSNotification, NSObject, NSObjectProtocol,
 
 use super::header::{add, app_font, clear, label, scrolling, spacer, summary, wrapping};
 use super::markdown::stack;
-use super::today::{as_view, row_stack, rule, scale, tip};
+use super::today::{as_view, row_stack, rule, scale};
 use crate::askbox::ask_log::{Entry, State};
 use crate::askbox::session::AskSession;
 use crate::header::scale::{AppFont, REFERENCE_WIDTH};
@@ -306,7 +306,7 @@ impl AskTarget {
         send.setEnabled(false);
         add(&row, &send);
         let open = super::header::text_button(mtm, plain::OPEN_SESSION_TEXT, &small, &NSColor::controlAccentColor(), self.any(), sel!(openSession:));
-        tip(&open, plain::OPEN_SESSION_TIP);
+        super::hud_tip::hud_tip(mtm, &open, plain::OPEN_SESSION_TIP);
         add(&row, &open);
         *self.ivars().field.borrow_mut() = Some(field);
         *self.ivars().send_button.borrow_mut() = Some(send);

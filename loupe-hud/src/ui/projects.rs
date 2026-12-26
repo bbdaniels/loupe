@@ -21,8 +21,9 @@
 //! lock. The list is rebuilt only when the model changed.
 //! Where AppKit cannot draw what SwiftUI draws alike, the nearest AppKit is
 //! used and the difference named where it is made (listed as deferred in
-//! the slice's report): the section toggle animation, `hudTip` (AppKit's
-//! tool tip stands in) and the sheet's presentation. The hover looks (the
+//! the slice's report): the section toggle animation and the sheet's
+//! presentation. `hudTip` is [`super::hud_tip`]'s chip; `.help` stays
+//! AppKit's tool tip. The hover looks (the
 //! dot's ×, the launch button, the line washes and a lost line's ×) are
 //! tracking areas whose looks the model decides.
 
@@ -164,6 +165,8 @@ fn symbol_button(
     b
 }
 
+/// Swift's `.help`, which stays AppKit's own tool tip; the `.hudTip` sites
+/// call `hud_tip::hud_tip` instead.
 fn tip(view: &NSView, text: &str) {
     view.setToolTip(Some(&NSString::from_str(text)));
 }
@@ -824,7 +827,7 @@ impl ProjectsTarget {
         add(&row, &label(mtm, &s.label, &title_font, &paint(SECTION_TITLE_PAINT)));
         add(&row, &chip(mtm, &s.count.to_string(), &code(COUNT_SIZE * k, crate::header::scale::Weight::Regular), &paint(COUNT_PAINT), &paint(COUNT_FILL)));
         add(&row, &spacer(mtm));
-        tip(&row, s.tip);
+        super::hud_tip::hud_tip(mtm, &row, s.tip);
         self.record(&row, Click::Section(s.title.to_string()));
         as_view(&row)
     }
@@ -1232,14 +1235,14 @@ fn header_bar(mtm: MainThreadMarker, target: &ProjectsTarget) -> Retained<NSBox>
     add(&row, &field);
     let secondary = paint(BAR_SYMBOL_PAINT);
     let clear_b = symbol_button(mtm, SYMBOL_CLEAR, BAR_SYMBOL_SIZE * k, regular(), &secondary, target.any(), sel!(clearSearch:), 0);
-    tip(&clear_b, CLEAR_SEARCH_TIP);
+    super::hud_tip::hud_tip(mtm, &clear_b, CLEAR_SEARCH_TIP);
     clear_b.setHidden(true);
     add(&row, &clear_b);
     let new_b = symbol_button(mtm, SYMBOL_NEW_PROJECT, NEW_PROJECT_SYMBOL_SIZE * k, semibold(), &secondary, target.any(), sel!(newProject:), 0);
-    tip(&new_b, NEW_PROJECT_TIP);
+    super::hud_tip::hud_tip(mtm, &new_b, NEW_PROJECT_TIP);
     add(&row, &new_b);
     let refresh_b = symbol_button(mtm, SYMBOL_REFRESH, BAR_SYMBOL_SIZE * k, semibold(), &secondary, target.any(), sel!(refreshProjects:), 0);
-    tip(&refresh_b, REFRESH_TIP);
+    super::hud_tip::hud_tip(mtm, &refresh_b, REFRESH_TIP);
     add(&row, &refresh_b);
     *target.ivars().search_field.borrow_mut() = Some(field);
     *target.ivars().clear_button.borrow_mut() = Some(clear_b);

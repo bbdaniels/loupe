@@ -698,7 +698,7 @@ impl HeaderTarget {
         }
         if has_text {
             let b = symbol_button(mtm, "xmark.circle.fill", 11.0 * self.ivars().scale.get(), &NSColor::secondaryLabelColor(), self.any(), sel!(clearSearch:));
-            b.setToolTip(Some(&NSString::from_str(st::CLEAR_SEARCH_TIP)));
+            super::hud_tip::hud_tip(mtm, &b, st::CLEAR_SEARCH_TIP);
             add(&extras, &b);
         }
     }
@@ -972,7 +972,7 @@ fn fill_tab_strip(mtm: MainThreadMarker, target: &HeaderTarget, strip: &NSStackV
         };
         b.setTag(FixedTab::ALL.iter().position(|t| t == tab).unwrap_or(0) as isize);
         let press = press_over(mtm, &b, *tab);
-        press.setToolTip(Some(&NSString::from_str(tab.help())));
+        super::hud_tip::hud_tip(mtm, &press, tab.help());
         let v: &NSView = &b;
         slot.setContentView(Some(v));
         pin_size(&slot, NSSize::new(SLOT_WIDTH, SLOT_HEIGHT));
@@ -1012,8 +1012,9 @@ fn fill_meter(mtm: MainThreadMarker, meter: &NSStackView, s: &UsageSnapshot, sca
 }
 
 /// The header row: tabs (the flexible element), the meter, `>_`, info and
-/// lock, 8 apart, padded 14 by 2. Its tooltips are AppKit's, not the HUD
-/// chip (deferred); its empty space does not move the window (Swift's
+/// lock, 8 apart, padded 14 by 2. Its tooltips are the HUD chip
+/// ([`super::hud_tip`]) but the meter's, which is `.help` in Swift; its
+/// empty space does not move the window (Swift's
 /// WindowDragArea; deferred).
 fn header_bar(mtm: MainThreadMarker, target: &HeaderTarget, visible: &[FixedTab], snapshot: &UsageSnapshot) -> Retained<NSStackView> {
     let scale = target.ivars().scale.get();
@@ -1037,7 +1038,7 @@ fn header_bar(mtm: MainThreadMarker, target: &HeaderTarget, visible: &[FixedTab]
     add(&row, &meter);
 
     let term = text_button(mtm, ">_", &app_font(AppFont::Code, scale), &NSColor::secondaryLabelColor(), target.any(), sel!(launchClicked:));
-    term.setToolTip(Some(&NSString::from_str(launch::NEW_SESSION_TIP)));
+    super::hud_tip::hud_tip(mtm, &term, launch::NEW_SESSION_TIP);
     let menu = NSMenu::new(mtm);
     for (i, title) in [launch::NEW_ON_IMAC, launch::NEW_ON_MACBOOK].iter().enumerate() {
         let item = unsafe {
@@ -1057,10 +1058,10 @@ fn header_bar(mtm: MainThreadMarker, target: &HeaderTarget, visible: &[FixedTab]
 
     let small = AppFont::Small.size(scale);
     let info_b = symbol_button(mtm, "info.circle", small, &NSColor::secondaryLabelColor(), target.any(), sel!(infoClicked:));
-    info_b.setToolTip(Some(&NSString::from_str(launch::INFO_TIP)));
+    super::hud_tip::hud_tip(mtm, &info_b, launch::INFO_TIP);
     add(&row, &info_b);
     let lock = symbol_button(mtm, "lock.fill", small, &NSColor::secondaryLabelColor(), target.any(), sel!(coverClicked:));
-    lock.setToolTip(Some(&NSString::from_str(launch::COVER_TIP)));
+    super::hud_tip::hud_tip(mtm, &lock, launch::COVER_TIP);
     add(&row, &lock);
     row
 }
@@ -1156,7 +1157,7 @@ fn sections_view(
         head.setEdgeInsets(NSEdgeInsets { top: 10.0, left: 4.0, bottom: 4.0, right: 4.0 });
         let chev = symbol_button(mtm, chevron, 9.0 * scale, &NSColor::secondaryLabelColor(), target.any(), sel!(sectionToggled:));
         chev.setTag(bi);
-        chev.setToolTip(Some(&NSString::from_str(tip)));
+        super::hud_tip::hud_tip(mtm, &chev, tip);
         add(&head, &chev);
         let t = text_button(mtm, &title, &sans(AppFont::Caption.size(scale), Weight::Semibold), &NSColor::secondaryLabelColor(), target.any(), sel!(sectionToggled:));
         t.setTag(bi);
@@ -1208,7 +1209,7 @@ fn detail_row(
     let tiny_code = code(10.0 * scale, Weight::Regular);
     if let Some(wt) = s.worktree_name() {
         let c = chip(mtm, &wt, &tiny_code, &NSColor::systemPurpleColor(), &NSColor::systemPurpleColor().colorWithAlphaComponent(0.15));
-        c.setToolTip(Some(&NSString::from_str(&st::worktree_tip(&wt))));
+        super::hud_tip::hud_tip(mtm, &c, &st::worktree_tip(&wt));
         add(&top, &c);
     }
     add(&top, &line(mtm, &s.preview, &sans(12.5 * scale, Weight::Regular), &NSColor::secondaryLabelColor()));
@@ -1227,12 +1228,12 @@ fn detail_row(
     {
         let op = st::project_chip_opacity(r.is_unclaimed);
         let c = chip(mtm, &r.project, &tiny_code, &NSColor::secondaryLabelColor().colorWithAlphaComponent(op), &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.1));
-        c.setToolTip(Some(&NSString::from_str(&st::project_tip(&r.project, r.is_unclaimed))));
+        super::hud_tip::hud_tip(mtm, &c, &st::project_tip(&r.project, r.is_unclaimed));
         add(&meta, &c);
     }
     if s.host == SessionHost::IMac {
         let c = chip(mtm, st::IMAC_CHIP, &tiny_code, &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.6), &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.1));
-        c.setToolTip(Some(&NSString::from_str(st::IMAC_CHIP_TIP)));
+        super::hud_tip::hud_tip(mtm, &c, st::IMAC_CHIP_TIP);
         add(&meta, &c);
     }
     add(&meta, &spacer(mtm));
@@ -1246,7 +1247,7 @@ fn detail_row(
             // Swift's white `>_` on a borderless button.
             let b = text_button(mtm, ">_", &code(9.0 * scale, Weight::Semibold), &NSColor::whiteColor(), target.any(), sel!(resumeClicked:));
             b.setTag(tag);
-            b.setToolTip(Some(&NSString::from_str(st::RESUME_TIP)));
+            super::hud_tip::hud_tip(mtm, &b, st::RESUME_TIP);
             add(&row, &b);
         }
     }
@@ -1654,5 +1655,7 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     lines.push(format!("info popover: sections={} text=\"{}\"", info_v.arrangedSubviews().count(), summary(&info_v)));
     let root = build_root(mtm, &target, None, &FixedTab::ALL);
     lines.push(format!("panel content: active={} views={}", target.ivars().active.get().raw_value(), root.subviews().count()));
+    // Tracking areas only: no hover is simulated, so no chip is shown.
+    lines.push(format!("hud tips: tipped views={}", super::hud_tip::tipped_count()));
     lines
 }

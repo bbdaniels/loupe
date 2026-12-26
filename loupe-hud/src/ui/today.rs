@@ -7,8 +7,7 @@
 //! `dayOffset`, the open headings and the capture; [`appeared`] does the
 //! same. Where AppKit cannot draw what SwiftUI draws alike, the nearest
 //! AppKit is used and the difference named where it is made (listed as
-//! deferred in the slice's report): the collapse animation, `hudTip`
-//! (AppKit's tool tip stands in), the text wrapped at the panel's reference
+//! deferred in the slice's report): the collapse animation, the text wrapped at the panel's reference
 //! width rather than its live width, and `.textSelection(.enabled)` as
 //! selectable labels, one row at a time.
 
@@ -579,7 +578,7 @@ impl TodayTarget {
         }
         add(&row, &field);
         let send = symbol_button(mtm, daily::CAPTURE_SEND_SYMBOL, daily::CAPTURE_SEND_SIZE * k, regular(), &NSColor::controlAccentColor(), self.any(), sel!(capture:));
-        tip(&send, daily::CAPTURE_TIP);
+        super::hud_tip::hud_tip(mtm, &send, daily::CAPTURE_TIP);
         send.setHidden(true);
         add(&row, &send);
         let b = filled(mtm, &row, &NSColor::textBackgroundColor().colorWithAlphaComponent(daily::CAPTURE_FILL_OPACITY), daily::BAR_PADDING);
