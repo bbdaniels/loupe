@@ -96,6 +96,9 @@ impl SessionLink {
     /// and no query or fragment, not even an empty one. A text Foundation
     /// would not take as a URL at all (a space, say) is refused here by the
     /// same checks, since none of those characters is allowed in the parts.
+    /// A path with a character outside ASCII is refused too: Foundation
+    /// percent-encodes it, so Swift's path holds a "%" (or the URL is nil),
+    /// even where the name check alone would take it ("a" and U+20DD).
     pub fn parse(url: &str) -> Option<SessionLink> {
         let colon = url.find(':')?;
         let scheme = &url[..colon];
@@ -118,7 +121,7 @@ impl SessionLink {
             Some(_) => return None,
             None => authority,
         };
-        if host != Self::KIND || path.contains('%') {
+        if host != Self::KIND || path.contains('%') || !path.is_ascii() {
             return None;
         }
         let parts: Vec<&str> = path.split('/').collect();
@@ -213,5 +216,12 @@ mod tests {
     fn a_gate_name_admits_a_letter_with_a_mark_that_has_no_precomposed_form() {
         assert!(is_gate_name("a\u{20DD}b"));
         assert!(!is_gate_name("\u{e1}"));
+    }
+
+    #[test]
+    fn a_link_whose_name_holds_a_character_outside_ascii_is_refused_as_foundation_encodes_it() {
+        assert_eq!(parse("loupe://session/imac/a\u{20DD}b"), None);
+        assert_eq!(parse("loupe://session/imac/tri\u{e9}"), None);
+        assert_eq!(parse("loupe://session/\u{1D422}mac/triage"), None);
     }
 }

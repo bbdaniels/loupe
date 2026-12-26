@@ -228,7 +228,9 @@ pub(crate) fn terminate(child: &std::process::Child) {
 /// The gate's answer, read: each element of `live` as a record. Nil when
 /// the answer is not the gate's (`ok` missing or false), or when `live` is
 /// not an array of objects (Swift's `as? [[String: Any]]` fails as a whole
-/// on one element that is not an object).
+/// on one element that is not an object). `ok` must be a JSON boolean: the
+/// number 1, which Swift's NSNumber bridging would read as true, is
+/// refused, by the crate's rule in [`crate::procs::json_int`].
 pub fn gate_records(stdout: &[u8]) -> Option<Vec<ClaudeSessionRecord>> {
     let v: serde_json::Value = serde_json::from_slice(stdout).ok()?;
     let obj = v.as_object()?;

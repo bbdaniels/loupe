@@ -81,9 +81,11 @@ pub(crate) fn is_hidden(name: &str) -> bool {
     name.starts_with('.')
 }
 
-/// A file's modification time, seconds since 1970.
+/// A file's modification time, seconds since 1970, as
+/// `FileManager.attributesOfItem` reads it: a final symlink's own, not its
+/// target's.
 pub(crate) fn mtime(path: &Path) -> Option<f64> {
-    let m = std::fs::metadata(path).ok()?.modified().ok()?;
+    let m = std::fs::symlink_metadata(path).ok()?.modified().ok()?;
     Some(system_time_secs(m))
 }
 
@@ -176,6 +178,18 @@ mod tests {
         assert_eq!(prefix("e\u{301}abc", 2), "e\u{301}a");
         assert_eq!(prefix("ab", 5), "ab");
         assert_eq!(char_count("e\u{301}a"), 2);
+    }
+
+    #[test]
+    fn a_modification_time_is_a_symlinks_own_not_its_targets() {
+        let d = test_support::TempDir::new("mtimelink");
+        let target = d.path().join("t.txt");
+        std::fs::write(&target, b"x").unwrap();
+        test_support::set_mtime(&target, 1000.0);
+        let link = d.path().join("l.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(mtime(&target), Some(1000.0));
+        assert_ne!(mtime(&link), Some(1000.0));
     }
 
     #[test]

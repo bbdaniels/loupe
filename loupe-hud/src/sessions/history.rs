@@ -317,22 +317,30 @@ pub struct SessionSearchResult {
 }
 
 /// The FTS5 query for a search: the lowercased query split on every
-/// character that is not a letter or digit, each piece quoted as a prefix
-/// term. Nil when nothing is left. Foundation's `alphanumerics` also holds
-/// the combining marks (category M), which `char::is_alphanumeric` does not;
-/// a mark is kept inside its token here too.
+/// character outside Foundation's `alphanumerics`, each piece quoted as a
+/// prefix term. Nil when nothing is left. `alphanumerics` is the general
+/// categories L, M and N. `char::is_alphanumeric` is Alphabetic or Numeric:
+/// it misses most marks (category M), and through Other_Alphabetic it holds
+/// the circled and squared letters (category So), which
+/// [`is_foundation_alphanumeric`] takes out.
 pub fn fts_query(query: &str) -> Option<String> {
     let lower = query.to_lowercase();
-    let keep = |c: char| c.is_alphanumeric() || is_mark(c);
-    let tokens: Vec<String> =
-        lower.split(|c: char| !keep(c)).filter(|t| !t.is_empty()).map(|t| format!("\"{t}\"*")).collect();
+    let tokens: Vec<String> = lower
+        .split(|c: char| !is_foundation_alphanumeric(c))
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{t}\"*"))
+        .collect();
     if tokens.is_empty() { None } else { Some(tokens.join(" ")) }
 }
 
-/// Combining marks, approximately: the combining blocks Foundation's
-/// `alphanumerics` takes in through category M.
-fn is_mark(c: char) -> bool {
-    matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+/// `CharacterSet.alphanumerics`: general category L, M or N. Checked
+/// against Python's unicodedata (Unicode 16) over every scalar: the two
+/// agree on every assigned one.
+pub(crate) fn is_foundation_alphanumeric(c: char) -> bool {
+    // The Other_Alphabetic symbols (category So): circled Latin letters,
+    // and the squared, negative circled and negative squared ones.
+    let alphabetic_symbol = matches!(c as u32, 0x24B6..=0x24E9 | 0x1F130..=0x1F189);
+    (c.is_alphanumeric() && !alphabetic_symbol) || unicode_normalization::char::is_combining_mark(c)
 }
 
 /// `TranscriptIndex`: the cached head verdicts and the incremental FTS5 index
@@ -461,8 +469,11 @@ impl TranscriptIndex {
     /// transcript being written may end mid-record. Oddity kept: a file
     /// retimed but the same size is "read" from its end, and its row's time
     /// updated.
+    /// The size and time are the path's own, not a symlink's target
+    /// (`attributesOfItem` does not follow a final symlink); the bytes read
+    /// are the target's.
     fn index_file(db: &Connection, id: &str, path: &str) -> bool {
-        let Ok(meta) = std::fs::metadata(path) else { return false };
+        let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
         let size = meta.len() as i64;
         let Some(mtime) = meta.modified().ok().map(super::system_time_secs) else { return false };
 
@@ -812,6 +823,17 @@ mod tests {
     }
 
     #[test]
+    fn a_search_token_keeps_every_mark_and_splits_on_a_circled_letter_as_foundation_does() {
+        // A Thai tone mark (U+0E48, Mn) stays inside its token.
+        assert_eq!(fts_query("\u{0E01}\u{0E48}\u{0E32}"), Some("\"\u{0E01}\u{0E48}\u{0E32}\"*".into()));
+        // A circled letter (U+24B6, So) is not alphanumeric to Foundation.
+        assert_eq!(fts_query("a\u{24B6}b"), Some("\"a\"* \"b\"*".into()));
+        assert_eq!(fts_query("x\u{1F170}y"), Some("\"x\"* \"y\"*".into()));
+        // Letters, digits of other scripts and letter numbers stay.
+        assert_eq!(fts_query("\u{0663}\u{2163}\u{00E9}"), Some("\"\u{0663}\u{2173}\u{00E9}\"*".into()));
+    }
+
+    #[test]
     fn the_tally_is_stored_as_foundation_writes_it_and_read_back() {
         let mut c = HashMap::new();
         c.insert("/b/x".to_string(), 2);
@@ -860,6 +882,27 @@ mod tests {
         // Every token must match.
         assert!(index.search("okapi zebra").is_empty());
         assert!(index.search("!!").is_empty());
+    }
+
+    #[test]
+    fn the_index_dates_a_symlinked_transcript_by_the_link_and_reads_the_target() {
+        let d = TempDir::new("indexlink");
+        let index = TranscriptIndex::open(&format!("{}/db/index.sqlite", d.str()));
+        let target = format!("{}/target.jsonl", d.str());
+        std::fs::write(&target, user("wombat burrow", "/w")).unwrap();
+        set_mtime(Path::new(&target), 1000.0);
+        let link = format!("{}/s1.jsonl", d.str());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let files = vec![("s1".to_string(), link.clone())];
+        assert_eq!(index.update(&files), 1);
+        assert!(index.search("wombat").contains_key("s1"), "the target's text is indexed");
+        // The link is shorter than the bytes indexed from its target, so the
+        // change check (the link's own size and time, as Swift's lstat) finds
+        // it shrunk and reads it again from zero on every pass. Following the
+        // link would call it unchanged.
+        assert!(std::fs::symlink_metadata(&link).unwrap().len() < std::fs::metadata(&target).unwrap().len());
+        assert_eq!(index.update(&files), 1);
+        assert!(index.search("wombat").contains_key("s1"));
     }
 
     #[test]
