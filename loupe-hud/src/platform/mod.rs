@@ -28,6 +28,10 @@
 //!   [`defaults`].
 //! - [`cover`]: the screen cover's sleep assertion and screen lock read.
 //! - [`claude_web`]: the hidden claude.ai web view.
+//! - [`launch`]: the header's launch path (`launchClaudeSession`'s ssh,
+//!   WezTerm tab, pre-trust and failure alert), slice V3.
+//! - [`usage`]: `UsageService`'s 5 minute poll and the secrets vault on
+//!   the security tool, for the header's usage meter (slice V3).
 //! - [`selftest`]: `--selftest-platform`, the checks that are safe to run
 //!   without a window, a setting change or a prompt.
 
@@ -38,10 +42,12 @@ pub mod claude_web;
 pub mod cover;
 pub mod defaults;
 pub mod key_monitors;
+pub mod launch;
 pub mod launcher;
 pub mod logger;
 pub mod main_thread;
 pub mod selftest;
 pub mod timers;
+pub mod usage;
 pub mod vault_watch;
 pub mod workspace;

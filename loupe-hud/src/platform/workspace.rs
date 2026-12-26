@@ -4,7 +4,7 @@
 //! warning alerts).
 
 use block2::RcBlock;
-use objc2_app_kit::{NSAlert, NSAlertStyle, NSApplication, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
 use objc2_foundation::{NSError, NSString, NSURL};
 
 use super::logger::{Level, Logger};
@@ -39,6 +39,24 @@ fn run_alert(title: &str, text: &str, activate: bool) {
             NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
         }
         alert.runModal();
+    })
+}
+
+/// `showIMacFailure`'s alert: a warning with `buttons` in order, the app
+/// activated first; true when the first button was chosen.
+pub fn choice_alert(title: &str, text: &str, buttons: &[String]) -> bool {
+    let (title, text, buttons) = (title.to_string(), text.to_string(), buttons.to_vec());
+    main_thread::sync(move |mtm| {
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(NSAlertStyle::Warning);
+        alert.setMessageText(&NSString::from_str(&title));
+        alert.setInformativeText(&NSString::from_str(&text));
+        for b in &buttons {
+            alert.addButtonWithTitle(&NSString::from_str(b));
+        }
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+        alert.runModal() == NSAlertFirstButtonReturn
     })
 }
 

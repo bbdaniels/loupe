@@ -53,7 +53,7 @@ use crate::markdown::table::ParsedTable;
 
 // MARK: - Fonts and colors
 
-fn weight_value(w: Weight) -> NSFontWeight {
+pub(super) fn weight_value(w: Weight) -> NSFontWeight {
     unsafe {
         match w {
             Weight::Regular => NSFontWeightRegular,
@@ -204,7 +204,7 @@ fn add_strikethrough(s: &NSMutableAttributedString) {
 
 /// A selectable wrapping label for `s`, `width` wide at most, of at most
 /// `lines` lines when given.
-fn text_field(mtm: MainThreadMarker, s: &NSAttributedString, width: f64, lines: Option<usize>) -> Retained<NSTextField> {
+pub(super) fn text_field(mtm: MainThreadMarker, s: &NSAttributedString, width: f64, lines: Option<usize>) -> Retained<NSTextField> {
     let field = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
     field.setAttributedStringValue(s);
     field.setSelectable(true);
@@ -220,10 +220,10 @@ fn text_field(mtm: MainThreadMarker, s: &NSAttributedString, width: f64, lines: 
     field
 }
 
-/// HighlightedMarkdownText (slice V3 owns the view; this is its drawing as
-/// the markdown blocks use it): body text, highlighted links, 3 points of
-/// line spacing.
-fn highlighted_text(mtm: MainThreadMarker, md: &str, font: &NSFont, color: &NSColor, width: f64) -> Retained<NSTextField> {
+/// HighlightedMarkdownText: body text, highlighted links, 3 points of line
+/// spacing. The one drawing for the markdown blocks and for slice V3's info
+/// popover (`ui/header.rs`), which passes its own font and width.
+pub(super) fn highlighted_text(mtm: MainThreadMarker, md: &str, font: &NSFont, color: &NSColor, width: f64) -> Retained<NSTextField> {
     let s = inline_markdown(md, font, color, LinkLook::Highlight);
     add_line_spacing(&s, layout::LINE_SPACING);
     text_field(mtm, &s, width, None)
@@ -231,7 +231,7 @@ fn highlighted_text(mtm: MainThreadMarker, md: &str, font: &NSFont, color: &NSCo
 
 // MARK: - Containers
 
-fn stack(mtm: MainThreadMarker, vertical: bool, spacing: f64) -> Retained<NSStackView> {
+pub(super) fn stack(mtm: MainThreadMarker, vertical: bool, spacing: f64) -> Retained<NSStackView> {
     let s = NSStackView::new(mtm);
     s.setOrientation(if vertical {
         NSUserInterfaceLayoutOrientation::Vertical
@@ -243,18 +243,18 @@ fn stack(mtm: MainThreadMarker, vertical: bool, spacing: f64) -> Retained<NSStac
     s
 }
 
-fn pin_width(view: &NSView, width: f64) {
+pub(super) fn pin_width(view: &NSView, width: f64) {
     view.widthAnchor().constraintEqualToConstant(width).setActive(true);
 }
 
-fn pin_size(view: &NSView, size: NSSize) {
+pub(super) fn pin_size(view: &NSView, size: NSSize) {
     view.widthAnchor().constraintEqualToConstant(size.width).setActive(true);
     view.heightAnchor().constraintEqualToConstant(size.height).setActive(true);
 }
 
 /// A custom box: `fill`, a `border` line `border_width` wide, corners of
 /// `radius`, no title, no margins.
-fn custom_box(mtm: MainThreadMarker, fill: Tint, border: Option<Tint>, border_width: f64, radius: f64) -> Retained<NSBox> {
+pub(super) fn custom_box(mtm: MainThreadMarker, fill: Tint, border: Option<Tint>, border_width: f64, radius: f64) -> Retained<NSBox> {
     let b = NSBox::new(mtm);
     b.setBoxType(NSBoxType::Custom);
     b.setTitlePosition(NSTitlePosition::NoTitle);
@@ -280,7 +280,7 @@ fn boxed(b: &NSBox, content: &NSView) {
 }
 
 /// `Divider()`, at `opacity`, `width` long.
-fn divider(mtm: MainThreadMarker, opacity: f64, width: f64) -> Retained<NSBox> {
+pub(super) fn divider(mtm: MainThreadMarker, opacity: f64, width: f64) -> Retained<NSBox> {
     let d = NSBox::new(mtm);
     d.setBoxType(NSBoxType::Separator);
     d.setAlphaValue(opacity);
@@ -288,7 +288,7 @@ fn divider(mtm: MainThreadMarker, opacity: f64, width: f64) -> Retained<NSBox> {
     d
 }
 
-fn symbol_image(name: &str, point_size: Option<f64>) -> Option<Retained<NSImage>> {
+pub(super) fn symbol_image(name: &str, point_size: Option<f64>) -> Option<Retained<NSImage>> {
     let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
     Some(match point_size {
         Some(size) => {

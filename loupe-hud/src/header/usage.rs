@@ -56,6 +56,19 @@ pub fn band(pct: f64) -> Band {
 }
 
 impl UsageSnapshot {
+    /// What the badge reads of `UsageService` at `now` (its published
+    /// properties and `isStale`).
+    pub fn of(service: &crate::account::usage_service::UsageService, now: f64) -> Self {
+        UsageSnapshot {
+            has_cookie: service.has_cookie,
+            usage: service.usage.clone(),
+            is_stale: service.is_stale(now),
+            last_fetched: service.last_fetched,
+            error_message: service.error_message.clone(),
+            is_loading: service.is_loading,
+        }
+    }
+
     fn weekly(&self) -> Option<&UsageWindow> {
         self.usage.as_ref()?.seven_day.as_ref()
     }
@@ -211,6 +224,24 @@ mod tests {
     use crate::account::usage_models::{ExtraUsage, Model, Scope, UsageLimit};
 
     const NOW: f64 = 2_000_000_000.0;
+
+    #[test]
+    fn the_badge_reads_the_service_as_published_with_staleness_at_now() {
+        let mut service = crate::account::usage_service::UsageService {
+            usage: snapshot(40.0).usage,
+            last_fetched: Some(NOW - 1801.0),
+            error_message: Some("claude.ai timed out. Will retry on the next poll.".into()),
+            has_cookie: true,
+            is_loading: false,
+            org_uuid: Some("org-made-up".into()),
+            cache_path: std::path::PathBuf::from("/nonexistent/usage-cache.json"),
+        };
+        let s = UsageSnapshot::of(&service, NOW);
+        assert!(s.is_stale && s.has_cookie && s.filled() == 4);
+        assert_eq!(s.error_message.as_deref(), Some("claude.ai timed out. Will retry on the next poll."));
+        service.last_fetched = Some(NOW - 60.0);
+        assert!(!UsageSnapshot::of(&service, NOW).is_stale);
+    }
 
     fn snapshot(pct: f64) -> UsageSnapshot {
         UsageSnapshot {

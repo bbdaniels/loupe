@@ -56,7 +56,13 @@ use crate::procs::gate::{GateRunner, SystemGate};
 use crate::procs::host_procs::HostProcs;
 use crate::procs::monitor::{self, ProcessControl, SystemControl};
 use crate::procs::parent_watch;
+use crate::header::launch::launch_claude_in_projects as launch_in_projects;
+use crate::platform::launch::PlatformLaunch;
+use crate::platform::usage::PlatformUsage;
 use crate::sessions::host::GateLive;
+use crate::sessions::refresh::{HistoryHooks, SessionHistory};
+use crate::terminal::agents::live_session_ids;
+use crate::vault::service::SessionToFile;
 use crate::shell::menu::{self, Action, Entry, Hiding, Inputs, Item};
 use crate::shell::panel::{self as spec, header, WindowSpec};
 use crate::shell::{ask_box_view, status_items, tooltip, urls, SUBSYSTEM};
@@ -583,6 +589,13 @@ struct Shell {
     /// files the live roster against. Started by `start_app_state`, off the
     /// main thread, and primed off it before each menu.
     projects: Arc<Mutex<VaultProjectService>>,
+    /// The iMac's live roster through the gate, shared by the agents
+    /// service, the launcher and the Sessions tab's resume check.
+    gate_live: Option<Arc<GateLive>>,
+    /// `appState.usageService`: polls from its making, as Swift's `init`.
+    usage: Option<Arc<PlatformUsage>>,
+    /// `appState.sessionHistoryService`, made by `connect_session_history`.
+    history: Option<Arc<SessionHistory>>,
     hiding: Hiding,
 }
 
@@ -594,6 +607,18 @@ thread_local! {
 /// event loop (a menu, a modal alert) inside: take what it needs out first.
 fn with_shell<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
     SHELL.with(|s| s.borrow_mut().as_mut().map(f))
+}
+
+/// What the panel's header reads, once the status item made the services.
+fn header_services(s: &Shell) -> Option<super::header::HeaderServices> {
+    let gate_live = s.gate_live.clone()?;
+    Some(super::header::HeaderServices {
+        launch: Arc::new(PlatformLaunch { gate_live: gate_live.clone() }),
+        gate_live,
+        usage: s.usage.clone(),
+        history: s.history.clone(),
+        projects: s.projects.clone(),
+    })
 }
 
 fn logger(category: &str) -> Logger {
@@ -740,7 +765,15 @@ fn toggle_panel(mtm: MainThreadMarker) {
     // then reads a panel not yet shown, which shows it.
     let Some(Some(panel)) = with_shell(|s| {
         let lights = s.lights.clone()?;
-        Some(spec::panel_to_show(&mut s.panel, || super::build(mtm, &lights)))
+        let services = header_services(s);
+        Some(spec::panel_to_show(&mut s.panel, || {
+            // HUDContentView: the header, then the active tab's body, the
+            // lights list standing in for the Projects tab until slice V4.
+            super::build_with(mtm, &lights, |body| match services {
+                Some(services) => super::header::panel_content(mtm, services, Some(body)),
+                None => body.retain(),
+            })
+        }))
     }) else {
         return;
     };
@@ -858,11 +891,10 @@ fn menu_action(mtm: MainThreadMarker, tag: isize) {
     let Some(Some(action)) = with_shell(|s| s.menu_actions.get(tag as usize).copied()) else { return };
     let agents = with_shell(|s| s.agents.clone()).flatten();
     match action {
+        // `terminalService.launchClaudeInProjects()`, on the iMac.
         Action::NewClaudeSession => {
-            // `terminalService.launchClaudeInProjects()` is slice V3.
-            logger(status_items::MENU_BAR_LOG_CATEGORY)
-                .log_public(Level::Error, "New Claude Session: the launcher is not ported yet");
-            beep();
+            let Some(Some(gate_live)) = with_shell(|s| s.gate_live.clone()) else { return };
+            launch_in_projects(Arc::new(PlatformLaunch { gate_live }), false);
         }
         // `openListedSession`: the line's session by id in the roster as it
         // is now; gone, or failing to open, beeps.
@@ -1003,12 +1035,16 @@ impl LaunchSteps for Launch {
         let loupe = parent_watch::parent_pid(&std::env::vars().collect());
         let gate: Arc<dyn GateRunner> = Arc::new(SystemGate::new());
         let home = crate::procs::home_dir();
+        let gate_live = GateLive::new(gate.clone());
+        // `let usageService = UsageService()`, whose init starts polling.
+        let usage = PlatformUsage::new(Arc::new(super::header::usage_changed));
+        usage.start_polling();
         let agents = AgentsService::new(AgentsDeps {
             home: home.clone(),
             cli: Arc::new(SystemWezTerm::default()),
             workspace: Arc::new(AppKitWorkspace),
             programs: Arc::new(SystemPrograms),
-            gate_live: GateLive::new(gate.clone()),
+            gate_live: gate_live.clone(),
             host_procs: HostProcs::new(gate.clone(), home),
             process_table: Arc::new(|| SystemControl::new().process_table()),
             loupe_launch: Arc::new(loupe_launch),
@@ -1042,6 +1078,8 @@ impl LaunchSteps for Launch {
             s.dictation = DictationWatch::new(loupe);
             s.agents = Some(agents);
             s.ask = Some(ask);
+            s.gate_live = Some(gate_live);
+            s.usage = Some(usage);
             if !s.observing {
                 // Delivered while the helper is in the background, as
                 // Swift's `.deliverImmediately`.
@@ -1150,11 +1188,62 @@ impl launch::SetupSteps for AppSetup {
     // calls claude, and the iMac mirror), Remote Control and the Touch ID
     // unlock belong to their own slices and are not started here.
     fn ensure_daily_note(&mut self) {}
-    fn connect_session_history(&mut self) {}
     fn start_remote_control(&mut self) {}
-    fn refresh_session_history(&mut self) {}
-    fn start_periodic_history_refresh(&mut self) {}
-    fn unlock_secrets_then_reread_cookie(&mut self) {}
+
+    /// `sessionHistoryService.vaultProjects = vaultProjectService` and its
+    /// `liveSessionIds`: the history files its sessions through the vault's
+    /// projects and lists the live roster's sessions.
+    fn connect_session_history(&mut self) {
+        let Some((agents, projects)) = with_shell(|s| (s.agents.clone(), s.projects.clone())) else { return };
+        let agents = agents.map(|a| Arc::downgrade(&a));
+        let home = crate::procs::home_dir();
+        let history = SessionHistory::new(
+            &home.clone(),
+            HistoryHooks {
+                live_session_ids: Box::new(move || {
+                    agents
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                        .map(|a| live_session_ids(&a.state().agents).into_iter().collect())
+                        .unwrap_or_default()
+                }),
+                filed: Box::new(move |sessions, counts| {
+                    let mut p = projects.lock().unwrap_or_else(|e| e.into_inner());
+                    let to_file = sessions
+                        .iter()
+                        .map(|s| SessionToFile { session_id: s.id.clone(), cwd: s.project_path.clone(), host: s.host })
+                        .collect();
+                    p.prime_filing(to_file, counts.clone(), &home);
+                    sessions
+                        .iter()
+                        .filter_map(|s| p.folder_for_session(Some(&s.id), &s.project_path).map(|f| (s.id.clone(), f)))
+                        .collect()
+                }),
+                changed: Box::new(super::header::history_changed),
+            },
+        );
+        with_shell(|s| s.history = Some(history));
+    }
+
+    /// `Task { await sessionHistoryService.refresh() }`, off the main thread.
+    fn refresh_session_history(&mut self) {
+        if let Some(Some(h)) = with_shell(|s| s.history.clone()) {
+            std::thread::spawn(move || h.refresh());
+        }
+    }
+
+    fn start_periodic_history_refresh(&mut self) {
+        if let Some(Some(h)) = with_shell(|s| s.history.clone()) {
+            h.start_periodic_refresh();
+        }
+    }
+
+    /// `await SecretsVault.shared.unlock(); usageService.cookieDidChange()`.
+    fn unlock_secrets_then_reread_cookie(&mut self) {
+        if let Some(Some(u)) = with_shell(|s| s.usage.clone()) {
+            u.unlock_then_reread();
+        }
+    }
 }
 
 /// Loupe's running app (`NSRunningApplication`): pid and launch date.
@@ -1207,6 +1296,9 @@ fn new_shell(mtm: MainThreadMarker, lights: Option<Retained<super::Target>>) -> 
         orphans: Vec::new(),
         sessions: Vec::new(),
         projects: Arc::new(Mutex::new(VaultProjectService::shared_locator())),
+        gate_live: None,
+        usage: None,
+        history: None,
         // Hiding itself waits for slice S7 (never available); the stored
         // choice is read now, as `isRemembered` reads it.
         hiding: Hiding {

@@ -16,7 +16,7 @@ use std::time::SystemTime;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSColor, NSFloatingWindowLevel,
@@ -33,6 +33,7 @@ use objc2_foundation::{
 use crate::lights::{self, DotColor, TabLight};
 
 mod dancing_text;
+mod header;
 mod katex;
 mod markdown;
 mod shell;
@@ -294,10 +295,24 @@ fn make_stack(mtm: MainThreadMarker) -> Retained<NSStackView> {
 
 /// Build the panel and its list for `target`.
 fn build(mtm: MainThreadMarker, target: &Target) -> Retained<NSPanel> {
+    build_with(mtm, target, |list| list.retain())
+}
+
+/// Build the panel for `target`, its content `wrap` of the list (the HUD
+/// panel's header and tabs, slice V3, around the list as a tab's body).
+fn build_with(
+    mtm: MainThreadMarker,
+    target: &Target,
+    wrap: impl FnOnce(&NSView) -> Retained<NSView>,
+) -> Retained<NSPanel> {
     let panel = make_panel(mtm, target.ivars().nonactivating);
     let stack = make_stack(mtm);
-    let view: &NSView = &stack;
-    panel.setContentView(Some(view));
+    let content = wrap(&stack);
+    if !std::ptr::eq(&*content, &**stack as &NSView) {
+        // Under the header the list needs no room for the title bar.
+        stack.setEdgeInsets(NSEdgeInsets { top: 8.0, left: 14.0, bottom: 14.0, right: 14.0 });
+    }
+    panel.setContentView(Some(&content));
     *target.ivars().stack.borrow_mut() = Some(stack);
     *target.ivars().panel.borrow_mut() = Some(panel.clone());
     target.reload_if_changed();
@@ -384,6 +399,10 @@ pub fn selftest(path: &Path) -> i32 {
     }
     println!("{}", katex::selftest_line(mtm));
     for line in dancing_text::selftest_lines(mtm) {
+        println!("{line}");
+    }
+    // The V3 header, Sessions tab and popovers, built off screen.
+    for line in header::selftest_lines(mtm) {
         println!("{line}");
     }
     println!("selftest done in {} ms", started.elapsed().as_millis());

@@ -134,6 +134,14 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSAccessibilityProtocols",
     "objc2-quartz-core",
     "objc2-core-graphics",
+    # The header (ui/header.rs): the usage and info popovers and the
+    # loading spinners.
+    "NSPopover",
+    "NSViewController",
+    "NSProgressIndicator",
+    "NSPopUpButton",
+    "NSFontManager",
+    "NSSecureTextField",
 ] }
 # The hidden claude.ai web view (platform/claude_web.rs).
 objc2-web-kit = { version = "0.3", default-features = false, features = [
