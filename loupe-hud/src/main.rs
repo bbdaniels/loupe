@@ -9,6 +9,10 @@ mod procs;
 // Claude Code sessions (slice S2), ported and tested ahead of the panel.
 #[allow(dead_code)]
 mod sessions;
+// The vault: access, notes, projects, tasks and filing (slice S3), ported
+// and tested ahead of the panel.
+#[allow(dead_code)]
+mod vault;
 #[cfg(target_os = "macos")]
 mod ui;
 

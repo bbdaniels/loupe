@@ -19,6 +19,9 @@ unicode-normalization.workspace = true
 # helper's SQLite file with its FTS5 table. Bundled, because FTS5 must be
 # there on every machine and Linux has no system SQLite to link here.
 rusqlite = { workspace = true, features = ["bundled"] }
+# The pane colors (`vault::pane_color`): `project_color` hashes the folder
+# name with SHA-256, as the Swift helper did with CryptoKit.
+sha2.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
