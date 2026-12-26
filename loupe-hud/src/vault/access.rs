@@ -90,8 +90,12 @@ pub(crate) fn standardized(path: &str) -> String {
 
 // MARK: - UserDefaults
 
-/// The subset of UserDefaults the vault settings use.
+/// The subset of UserDefaults the vault settings use, and the secrets
+/// vault's migration flag (`bool(forKey:)`, slice S6).
 pub trait Defaults {
+    /// `bool(forKey:)`: false when the key is unset.
+    fn bool(&self, key: &str) -> bool;
+    fn set_bool(&mut self, key: &str, value: bool);
     fn data(&self, key: &str) -> Option<Vec<u8>>;
     fn set_data(&mut self, key: &str, value: Vec<u8>);
     fn string(&self, key: &str) -> Option<String>;
@@ -99,21 +103,31 @@ pub trait Defaults {
     fn remove(&mut self, key: &str);
 }
 
-/// An in-memory `Defaults`. A key holds data or a string, as UserDefaults
-/// does; reading one kind where the other is stored gives None. (UserDefaults
-/// would convert a string to data; nothing here stores one kind and reads
-/// the other.)
+/// An in-memory `Defaults`. A key holds data, a string or a Boolean, as
+/// UserDefaults does; reading one kind where another is stored gives None.
+/// (UserDefaults would convert a string to data; nothing here stores one
+/// kind and reads another.)
 #[derive(Debug, Default, Clone)]
 pub struct MemoryDefaults {
+    bools: HashMap<String, bool>,
     data: HashMap<String, Vec<u8>>,
     strings: HashMap<String, String>,
 }
 
 impl Defaults for MemoryDefaults {
+    fn bool(&self, key: &str) -> bool {
+        self.bools.get(key).copied().unwrap_or(false)
+    }
+    fn set_bool(&mut self, key: &str, value: bool) {
+        self.data.remove(key);
+        self.strings.remove(key);
+        self.bools.insert(key.to_string(), value);
+    }
     fn data(&self, key: &str) -> Option<Vec<u8>> {
         self.data.get(key).cloned()
     }
     fn set_data(&mut self, key: &str, value: Vec<u8>) {
+        self.bools.remove(key);
         self.strings.remove(key);
         self.data.insert(key.to_string(), value);
     }
@@ -121,10 +135,12 @@ impl Defaults for MemoryDefaults {
         self.strings.get(key).cloned()
     }
     fn set_string(&mut self, key: &str, value: &str) {
+        self.bools.remove(key);
         self.data.remove(key);
         self.strings.insert(key.to_string(), value.to_string());
     }
     fn remove(&mut self, key: &str) {
+        self.bools.remove(key);
         self.data.remove(key);
         self.strings.remove(key);
     }
@@ -273,7 +289,7 @@ pub fn after_removal<'a>(remaining: &'a [VaultSettings], removed_was_current: bo
     if removed_was_current { remaining.first() } else { None }
 }
 
-mod base64_opt {
+pub(crate) mod base64_opt {
     use serde::{Deserialize, Deserializer, Serializer};
 
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

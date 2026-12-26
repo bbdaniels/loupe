@@ -21,6 +21,10 @@ mod terminal;
 // ported and tested ahead of the panel.
 #[allow(dead_code)]
 mod askbox;
+// Secrets, claude.ai and usage (slice S6), ported and tested ahead of the
+// panel.
+#[allow(dead_code)]
+mod account;
 #[cfg(target_os = "macos")]
 mod ui;
 
