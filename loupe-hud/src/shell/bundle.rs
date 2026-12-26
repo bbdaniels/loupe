@@ -63,9 +63,16 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn helpers_file(name: &str) -> Option<Value> {
-        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../helpers/LoupeHUD/Resources").join(name);
-        Value::from_file(p).ok()
+    /// The Swift helper's file, which is in this repository beside
+    /// loupe-hud: its absence is a broken checkout, so it fails the test.
+    fn helpers_path(rel: &str) -> PathBuf {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../helpers").join(rel);
+        assert!(p.is_file(), "{} is missing: this test compares against the Swift helper's file", p.display());
+        p
+    }
+
+    fn helpers_file(name: &str) -> Value {
+        Value::from_file(helpers_path(&format!("LoupeHUD/Resources/{name}"))).expect("the Swift file is a property list")
     }
 
     fn strings(v: &[&str]) -> Value {
@@ -116,28 +123,27 @@ mod tests {
         assert_eq!(text("NSUserNotificationUsageDescription").as_deref(), Some("LoupeHUD shows desktop notifications when Claude needs your attention."));
     }
 
-    /// The Swift bundle's own files, where the checkout has them (read only):
-    /// every key and value the same, the bundle id filled in as project.yml
-    /// sets it, and only actool's CFBundleIconFile added.
+    /// The Swift bundle's own files (read only): every key and value the
+    /// same, the bundle id filled in as project.yml sets it, and only
+    /// actool's CFBundleIconFile added; the entitlements a byte copy.
     #[test]
     fn the_bundle_matches_the_swift_helpers_files() {
-        let Some(Value::Dictionary(mut swift)) = helpers_file("Info.plist") else { return };
+        let Value::Dictionary(mut swift) = helpers_file("Info.plist") else { panic!("the Swift Info.plist is a dictionary") };
         assert_eq!(swift.get("CFBundleIdentifier").and_then(Value::as_string), Some("$(PRODUCT_BUNDLE_IDENTIFIER)"));
         swift.insert("CFBundleIdentifier".into(), Value::String(BUNDLE_IDENTIFIER.into()));
         assert_eq!(swift.get("CFBundleIconFile"), None, "actool adds it at build time");
         swift.insert("CFBundleIconFile".into(), Value::String(ICON_FILE.into()));
         assert_eq!(Value::Dictionary(swift), info_plist());
-        if let Some(e) = helpers_file("LoupeHUD.entitlements") {
-            assert_eq!(e, entitlements());
-        }
+        let swift_entitlements = std::fs::read(helpers_path("LoupeHUD/Resources/LoupeHUD.entitlements")).unwrap();
+        assert!(swift_entitlements == ENTITLEMENTS, "bundle/hud/LoupeHUD.entitlements is a byte copy of the Swift file");
+        assert_eq!(helpers_file("LoupeHUD.entitlements"), entitlements());
     }
 
     /// project.yml's settings the Info.plist stands for: the bundle id, the
     /// product name (the executable) and the deployment target.
     #[test]
     fn the_bundle_id_product_name_and_deployment_target_are_project_ymls() {
-        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../helpers/project.yml");
-        let Ok(yml) = std::fs::read_to_string(p) else { return };
+        let yml = std::fs::read_to_string(helpers_path("project.yml")).unwrap();
         let hud = &yml[yml.find("  LoupeHUD:").unwrap()..yml.find("  LoupeLauncher:").unwrap()];
         assert!(hud.contains(&format!("PRODUCT_BUNDLE_IDENTIFIER: {BUNDLE_IDENTIFIER}\n")));
         assert!(hud.contains(&format!("PRODUCT_NAME: {EXECUTABLE_NAME}\n")));

@@ -36,15 +36,17 @@ fn plist_of(app: &Path) -> plist::Value {
     plist::Value::from_file(app.join("Contents/Info.plist")).expect("the Info.plist parses")
 }
 
-fn helpers_present() -> bool {
-    manifest().join("../helpers/LoupeHUD/Resources/Assets.xcassets").is_dir()
+/// The Swift helper's catalog and scripts, which the script copies. They
+/// are in this repository beside loupe-hud, so their absence is a broken
+/// checkout and fails the test rather than passing it unchecked.
+fn require_helpers() {
+    let catalog = manifest().join("../helpers/LoupeHUD/Resources/Assets.xcassets");
+    assert!(catalog.is_dir(), "{} is missing: these tests need the Swift helper's files", catalog.display());
 }
 
 #[test]
 fn both_bundles_have_the_swift_builds_layout() {
-    if !helpers_present() {
-        return;
-    }
+    require_helpers();
     let dir = scratch("both");
     std::fs::write(dir.join("bin/loupe-hud"), FAKE_MACHO).unwrap();
     std::fs::write(dir.join("bin/loupe-launcher"), FAKE_MACHO).unwrap();
@@ -84,9 +86,7 @@ fn both_bundles_have_the_swift_builds_layout() {
 
 #[test]
 fn a_missing_binary_skips_its_bundle_and_exits_3() {
-    if !helpers_present() {
-        return;
-    }
+    require_helpers();
     let dir = scratch("missing");
     std::fs::write(dir.join("bin/loupe-hud"), FAKE_MACHO).unwrap();
     let out = run(&dir);
@@ -99,14 +99,36 @@ fn a_missing_binary_skips_its_bundle_and_exits_3() {
 
 #[test]
 fn a_binary_that_is_not_arm64_mach_o_stops_the_build() {
-    if !helpers_present() {
-        return;
-    }
+    require_helpers();
     let dir = scratch("foreign");
     std::fs::write(dir.join("bin/loupe-hud"), b"\x7fELF not a Mac program").unwrap();
     let out = run(&dir);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not an arm64 Mach-O binary"));
     assert!(!dir.join("out/LoupeHUD.app").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_rerun_without_a_binary_removes_that_bundle_left_by_an_earlier_run() {
+    require_helpers();
+    let dir = scratch("stale");
+    std::fs::write(dir.join("bin/loupe-hud"), FAKE_MACHO).unwrap();
+    std::fs::write(dir.join("bin/loupe-launcher"), FAKE_MACHO).unwrap();
+    assert!(run(&dir).status.success());
+    assert!(dir.join("out/Loupe Launcher.app").is_dir());
+
+    std::fs::remove_file(dir.join("bin/loupe-launcher")).unwrap();
+    let out = run(&dir);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(dir.join("out/LoupeHUD.app/Contents/MacOS/LoupeHUD").is_file());
+    assert!(!dir.join("out/Loupe Launcher.app").exists(), "the earlier run's Launcher is gone");
+
+    std::fs::write(dir.join("bin/loupe-launcher"), FAKE_MACHO).unwrap();
+    std::fs::remove_file(dir.join("bin/loupe-hud")).unwrap();
+    let out = run(&dir);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(dir.join("out/Loupe Launcher.app/Contents/MacOS/Loupe Launcher").is_file());
+    assert!(!dir.join("out/LoupeHUD.app").exists(), "the earlier run's HUD is gone");
     let _ = std::fs::remove_dir_all(&dir);
 }

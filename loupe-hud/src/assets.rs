@@ -121,12 +121,13 @@ mod tests {
         d
     }
 
-    /// The Swift helper's catalog, where the checkout has it (read only):
-    /// every imageset is one of [`ALL`], with the same scales and template
-    /// intent, and every image a PNG.
+    /// The Swift helper's catalog (read only; it is in this repository, so
+    /// its absence fails the test): every imageset is one of [`ALL`], with
+    /// the same scales and template intent, and every image a PNG.
     #[test]
     fn every_imageset_in_the_catalog_is_an_asset_with_its_scales_and_template_intent() {
-        let Ok(entries) = std::fs::read_dir(catalog()) else { return };
+        let entries = std::fs::read_dir(catalog())
+            .unwrap_or_else(|e| panic!("{}: {e}; this test compares against the Swift helper's catalog", catalog().display()));
         let mut seen = vec![];
         for e in entries {
             let path = e.unwrap().path();
@@ -152,12 +153,10 @@ mod tests {
             assert_eq!(template, a.template, "{name}'s template intent");
             seen.push(name);
         }
-        if !seen.is_empty() {
-            seen.sort();
-            let mut all: Vec<_> = ALL.iter().map(|a| a.name.to_string()).collect();
-            all.sort();
-            assert_eq!(seen, all, "every asset is in the catalog");
-        }
+        seen.sort();
+        let mut all: Vec<_> = ALL.iter().map(|a| a.name.to_string()).collect();
+        all.sort();
+        assert_eq!(seen, all, "every asset is in the catalog");
     }
 
     #[test]

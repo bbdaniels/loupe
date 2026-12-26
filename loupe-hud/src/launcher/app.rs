@@ -283,14 +283,29 @@ mod tests {
         assert_eq!(parent_exit_line(7), "Loupe (7) exited: quitting");
     }
 
-    /// The Swift helper's own Info.plist, where the checkout has it (read
-    /// only): every key and value the same once Xcode's three build settings
-    /// are filled in as project.yml sets them. The Launcher has no asset
+    /// The first `MACOSX_DEPLOYMENT_TARGET` in a stretch of project.yml,
+    /// quoted or not.
+    fn deployment_target(yml: &str) -> Option<&str> {
+        let line = yml.lines().find_map(|l| l.trim().strip_prefix("MACOSX_DEPLOYMENT_TARGET:"))?;
+        Some(line.trim().trim_matches('"'))
+    }
+
+    #[test]
+    fn the_deployment_target_is_read_quoted_or_not_and_only_where_set() {
+        assert_eq!(deployment_target("  a: 1\n    MACOSX_DEPLOYMENT_TARGET: \"15.2\"\n"), Some("15.2"));
+        assert_eq!(deployment_target("    MACOSX_DEPLOYMENT_TARGET: 13.0\n"), Some("13.0"));
+        assert_eq!(deployment_target("    PRODUCT_NAME: x\n"), None);
+    }
+
+    /// The Swift helper's own Info.plist (read only; it is in this
+    /// repository, so its absence fails the test): every key and value the
+    /// same once Xcode's three build settings are filled in, each as
+    /// project.yml's LoupeLauncher target sets it. The Launcher has no asset
     /// catalog, so actool adds no icon key.
     #[test]
     fn the_bundle_matches_the_swift_helpers_info_plist() {
         let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../helpers/LoupeLauncher/Info.plist");
-        let Ok(text) = std::fs::read_to_string(p) else { return };
+        let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}; this test compares against the Swift helper's file", p.display()));
         for setting in ["$(EXECUTABLE_NAME)", "$(PRODUCT_BUNDLE_IDENTIFIER)", "$(MACOSX_DEPLOYMENT_TARGET)"] {
             assert!(text.contains(setting), "{setting}");
         }
@@ -301,9 +316,13 @@ mod tests {
         let swift = plist::Value::from_reader_xml(text.as_bytes()).unwrap().into_dictionary().unwrap();
         assert_eq!(swift, info_plist());
         let yml = std::fs::read_to_string(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../helpers/project.yml")).unwrap();
-        let launcher = &yml[yml.find("  LoupeLauncher:").unwrap()..];
+        let start = yml.find("  LoupeLauncher:").unwrap();
+        // To the next target (HelpersTests sets its own deployment target).
+        let end = yml[start + 1..].find("\n  HelpersTests:").map_or(yml.len(), |i| start + 1 + i);
+        let launcher = &yml[start..end];
         assert!(launcher.contains(&format!("PRODUCT_BUNDLE_IDENTIFIER: {BUNDLE_ID}\n")));
         assert!(launcher.contains(&format!("PRODUCT_NAME: \"{NAME}\"\n")) || launcher.contains(&format!("PRODUCT_NAME: {NAME}\n")));
+        assert_eq!(deployment_target(launcher), Some(MINIMUM_SYSTEM), "the Launcher's MACOSX_DEPLOYMENT_TARGET");
     }
 
     #[test]

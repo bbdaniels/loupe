@@ -9,8 +9,10 @@
 # <binaries folder> holds `loupe-hud` and `loupe-launcher` (for example
 # /data/loupe-try/bin-<commit>); each must be a 64-bit arm64 Mach-O. The two
 # bundles are written into <output folder>, replacing any there. A bundle
-# whose binary is missing is skipped with a message and the script exits 3
-# after making the other, so a partial run cannot pass for a whole one.
+# whose binary is missing is skipped with a message, its copy from an
+# earlier run is removed (so the folder never holds a bundle older than
+# the binaries folder), and the script exits 3 after making the other, so a
+# partial run cannot pass for a whole one.
 #
 # What each bundle holds, and where it comes from:
 #
@@ -187,6 +189,7 @@ if [[ -f $BIN/loupe-hud ]]; then
   done
 else
   echo "Skipped LoupeHUD.app: there is no loupe-hud in $BIN." >&2
+  rm -rf "$OUT/LoupeHUD.app"
   skipped=1
 fi
 
@@ -194,6 +197,7 @@ if [[ -f $BIN/loupe-launcher ]]; then
   make_app "Loupe Launcher.app" "$BIN/loupe-launcher" "Loupe Launcher" "$HERE/launcher/Info.plist"
 else
   echo "Skipped Loupe Launcher.app: there is no loupe-launcher in $BIN." >&2
+  rm -rf "$OUT/Loupe Launcher.app"
   skipped=1
 fi
 
