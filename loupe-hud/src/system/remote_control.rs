@@ -117,12 +117,13 @@ pub fn status(
     if is_enabled { "Enabled, not running" } else { "Off" }.into()
 }
 
-// MARK: - LaunchPermissionMode (the part the server needs)
+// MARK: - LaunchPermissionMode
 
-/// The global permission mode chosen in the info popover. Only what the
-/// server's definition reads is here (raw values, the defaults key and the
-/// server's arguments); the picker's titles, colors and symbols and the
-/// session `cliFlag` belong to the permission-mode row, ported with it.
+/// The global permission mode chosen in the info popover
+/// (HUDContentView.swift). The server's definition reads the raw values, the
+/// defaults key and the server's arguments; the info popover's Launch row
+/// reads the titles, colors and symbols (slice V3); every launch path folds
+/// in `cli_flag`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchPermissionMode {
     /// No flag: Claude Code's own configured default.
@@ -163,6 +164,55 @@ impl LaunchPermissionMode {
     /// `LaunchPermissionMode(rawValue: raw ?? "") ?? .inherit`.
     pub fn from_stored(raw: Option<String>) -> Self {
         Self::from_raw(&raw.unwrap_or_default()).unwrap_or(Self::Inherit)
+    }
+
+    /// Every mode, in Swift's `allCases` order (the picker's order).
+    pub const ALL: [Self; 6] = [Self::Inherit, Self::Manual, Self::AcceptEdits, Self::Plan, Self::Auto, Self::Bypass];
+
+    /// The picker's label (`title`).
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Inherit => "Default (Claude's setting)",
+            Self::Manual => "Manual \u{2014} ask every time",
+            Self::AcceptEdits => "Accept edits",
+            Self::Plan => "Plan",
+            Self::Auto => "Auto",
+            Self::Bypass => "Bypass permissions",
+        }
+    }
+
+    /// The mode's color in the info popover (`color`), by its SwiftUI name.
+    pub fn color_name(self) -> &'static str {
+        match self {
+            Self::Inherit => "secondary",
+            Self::Manual => "blue",
+            Self::AcceptEdits => "green",
+            Self::Plan => "purple",
+            Self::Auto => "yellow",
+            Self::Bypass => "red",
+        }
+    }
+
+    /// The SF Symbol beside the picker (`symbol`).
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Inherit => "shield",
+            Self::Manual => "hand.raised",
+            Self::AcceptEdits => "pencil",
+            Self::Plan => "list.bullet.clipboard",
+            Self::Auto => "bolt",
+            Self::Bypass => "shield.slash",
+        }
+    }
+
+    /// `cliFlag`: the session's argument with its leading space, empty for
+    /// inherit. Unlike the server's arguments, manual stays `manual`.
+    pub fn cli_flag(self) -> String {
+        if self.raw_value().is_empty() {
+            String::new()
+        } else {
+            format!(" --permission-mode {}", self.raw_value())
+        }
     }
 
     /// The mode as `claude remote-control` arguments; the server calls
@@ -855,6 +905,16 @@ mod tests {
 
     // Beyond the Swift tests: the definition, launchctl's answer, and the
     // launchd agent against a made-up machine.
+
+    #[test]
+    fn a_session_gets_the_permission_mode_in_its_own_vocabulary_with_a_leading_space() {
+        assert_eq!(LaunchPermissionMode::Inherit.cli_flag(), "");
+        assert_eq!(LaunchPermissionMode::Manual.cli_flag(), " --permission-mode manual");
+        assert_eq!(LaunchPermissionMode::Bypass.cli_flag(), " --permission-mode bypassPermissions");
+        assert_eq!(LaunchPermissionMode::ALL.map(|m| m.title())[1], "Manual \u{2014} ask every time");
+        assert_eq!(LaunchPermissionMode::Plan.symbol(), "list.bullet.clipboard");
+        assert_eq!(LaunchPermissionMode::Auto.color_name(), "yellow");
+    }
 
     #[test]
     fn the_permission_mode_gives_the_server_its_own_vocabulary() {

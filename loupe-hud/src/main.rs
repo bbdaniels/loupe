@@ -38,6 +38,10 @@ mod launcher;
 // rules as plain tested functions; `ui/shell.rs` builds their windows.
 #[allow(dead_code)]
 mod shell;
+
+// Slice V3: the header, the Sessions tab, the launch path and usage.
+#[allow(dead_code)]
+mod header;
 // Markdown rendering and its parsers (slice V2): the block, list, table,
 // image, wikilink and LaTeX parsers, the KaTeX page and the dancing text's
 // numbers as plain tested functions; `ui/markdown.rs` builds their views.
