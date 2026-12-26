@@ -38,6 +38,11 @@ mod launcher;
 // rules as plain tested functions; `ui/shell.rs` builds their windows.
 #[allow(dead_code)]
 mod shell;
+// Markdown rendering and its parsers (slice V2): the block, list, table,
+// image, wikilink and LaTeX parsers, the KaTeX page and the dancing text's
+// numbers as plain tested functions; `ui/markdown.rs` builds their views.
+#[allow(dead_code)]
+mod markdown;
 // The real macOS side of the service traits the slices above left to the
 // system (`platform/mod.rs` maps each file to the Swift it replaces);
 // nothing in the binary uses it but `--selftest-platform`.

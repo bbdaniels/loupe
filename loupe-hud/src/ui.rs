@@ -32,6 +32,9 @@ use objc2_foundation::{
 
 use crate::lights::{self, DotColor, TabLight};
 
+mod dancing_text;
+mod katex;
+mod markdown;
 mod shell;
 
 pub struct Ivars {
@@ -373,6 +376,14 @@ pub fn selftest(path: &Path) -> i32 {
         }
     }
     for line in shell::selftest_lines(mtm) {
+        println!("{line}");
+    }
+    // The V2 markdown views, built off screen.
+    for line in markdown::selftest_lines(mtm) {
+        println!("{line}");
+    }
+    println!("{}", katex::selftest_line(mtm));
+    for line in dancing_text::selftest_lines(mtm) {
         println!("{line}");
     }
     println!("selftest done in {} ms", started.elapsed().as_millis());

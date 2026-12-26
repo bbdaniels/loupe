@@ -445,7 +445,7 @@ pub fn encoded_for_obsidian_url(path: &str) -> String {
 /// `addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)`: ASCII
 /// letters, digits and `!$&'()*+,-./:;=?@_~` pass; every other UTF-8 byte
 /// becomes %XX in uppercase hex.
-fn percent_encode_query(s: &str) -> String {
+pub(crate) fn percent_encode_query(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || b"!$&'()*+,-./:;=?@_~".contains(&b) {
