@@ -1444,6 +1444,17 @@ const SETTLE: Duration = Duration::from_secs(4);
 /// finished a turn too quick for the HUD to light it running.
 const RESEND_AFTER: Duration = Duration::from_secs(45);
 
+/// The outbox sends nothing until Ben has pressed no key or button for this
+/// long: keys he typed into a pane that its program has not drawn yet would
+/// leave the prompt box reading empty and mix with the paste. A guess.
+const QUIET_FOR: Duration = Duration::from_secs(1);
+
+/// Whether Ben, who last acted at `acted_at`, has been still for `QUIET_FOR`
+/// at `now`.
+fn ben_quiet(acted_at: Option<Instant>, now: Instant) -> bool {
+    acted_at.map_or(true, |at| now.saturating_duration_since(at) >= QUIET_FOR)
+}
+
 /// Where a prompt goes among those already waiting for its pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -1647,6 +1658,9 @@ fn deliver(pane: PaneId, now: Instant) -> bool {
     let Some(prompt) = outbox().ready(pane, session(pane), now) else {
         return false;
     };
+    if !ben_quiet(*ACTED_AT.lock().unwrap_or_else(|e| e.into_inner()), now) {
+        return false;
+    }
     let reported = prompt.clone();
     let on_done = move |result| {
         report_sent(Sent {
@@ -2809,6 +2823,15 @@ mod tests {
         assert!(palette_actions(&config).is_empty());
         assert!(pane_marks(&config, 1).is_empty());
         assert!(tab_badges(&config, 1, &[1]).is_empty());
+    }
+
+    #[test]
+    fn the_outbox_waits_until_ben_has_been_still_a_moment() {
+        let at = Instant::now();
+        assert!(ben_quiet(None, at), "Ben has not acted at all");
+        assert!(!ben_quiet(Some(at), at), "Ben acted just now");
+        assert!(!ben_quiet(Some(at), at + QUIET_FOR / 2));
+        assert!(ben_quiet(Some(at), at + QUIET_FOR));
     }
 
     #[test]
