@@ -4,16 +4,21 @@
 //! NSMenu and sends each click's [`Action`] back.
 //!
 //! Before the menu is built the shell starts the live roster
-//! (`agents.start()`) and files it (`primeLive`), as Swift does, so the Open
-//! Sessions section and the panel file every session alike.
+//! (`agents.start()`) and files it ([`open_session_entries`], Swift's
+//! `primeLive` then `addSessionSection`), so the Open Sessions section files
+//! every session by the same rules as the panel's tree.
 
 use super::{character_count, character_prefix};
-use crate::procs::classifier::{age_string, memory_string, ClassifiedWorker, ClaudeProcessReport, WorkerClass};
+use crate::procs::classifier::{
+    age_string, memory_string, ClassifiedWorker, ClaudeProcessReport, JobRecord, ProcRow, WorkerClass,
+};
 use crate::procs::menu_text;
 use crate::sessions::agent::AgentSession;
 use crate::system::hotkeys::Shortcut;
 use crate::system::menu_bar_hiding::REVEAL_FOR;
-use crate::vault::tree::SessionMenuEntry;
+use crate::vault::service::VaultProjectService;
+use crate::vault::tree::{session_menu, LiveSessionLine, SessionMenuEntry};
+use std::collections::HashMap;
 
 /// What a click on an item does. The index is into the list the menu was
 /// built from (the item's `tag` in Swift).
@@ -89,6 +94,10 @@ pub enum Entry {
 pub struct Hiding {
     pub is_available: bool,
     pub is_on: bool,
+    /// `isRemembered`, the stored choice a launch restores (on unless Ben
+    /// turned it off): what the chevron reads, where the menu item reads
+    /// `isOn`.
+    pub is_remembered: bool,
     pub is_revealed: bool,
     /// The refusal's `localizedDescription`.
     pub last_error: Option<String>,
@@ -217,6 +226,28 @@ pub fn menu_bar_hiding_item(h: &Hiding) -> Item {
     item
 }
 
+/// The Open Sessions lines (`showContextMenu`'s `primeLive`, then
+/// `addSessionSection`): the live roster filed against the vault's
+/// projects, General first, then each project with a running session. Swift
+/// primes with no lost tree rows and no history, only the roster and the
+/// transcript cwd tallies; so does this.
+pub fn open_session_entries(
+    projects: &mut VaultProjectService,
+    agents: &[AgentSession],
+    cwd_counts: HashMap<String, HashMap<String, i64>>,
+    home: &str,
+    now: f64,
+) -> Vec<SessionMenuEntry> {
+    projects.prime_live(agents, &[], Vec::new(), cwd_counts, home);
+    let general = LiveSessionLine::lines(&projects.general_sessions(agents), now);
+    let by_folder: HashMap<String, Vec<LiveSessionLine>> = projects
+        .live_sessions_by_folder(agents)
+        .into_iter()
+        .map(|(folder, sessions)| (folder, LiveSessionLine::lines(&sessions, now)))
+        .collect();
+    session_menu::entries(&general, &by_folder)
+}
+
 /// What a click on an Open Sessions line does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionClick {
@@ -273,11 +304,133 @@ pub fn orphan_alert(w: &ClassifiedWorker) -> Option<OrphanAlert> {
     })
 }
 
+/// What `--selftest` builds the menu from, so every section is made and
+/// described: two Open Sessions lines (General and a project, one with no
+/// tab), a background job, a job that ended badly, and an orphan. Made-up
+/// values only; `now` is the time they are aged against.
+pub fn selftest_sample(now: f64) -> (ClaudeProcessReport, Vec<SessionMenuEntry>) {
+    let job = |short: &str, name: &str, state: &str| JobRecord {
+        short: short.into(),
+        name: name.into(),
+        state: state.into(),
+        detail: String::new(),
+        tempo: None,
+        cwd: Some("/Users/example/Projects/sample".into()),
+        created_at: Some(now - 3600.0),
+        updated_at: Some(now - 60.0),
+        transcript_path: None,
+        transcript_mtime: Some(now - 60.0),
+    };
+    let row = |pid: i64| ProcRow { pid, ppid: 1, rss_kb: 200_000, elapsed: 3600.0, tty: "??".into(), command: "claude".into() };
+    let worker = |pid: i64, short: &str, cls: WorkerClass, j: Option<JobRecord>| ClassifiedWorker {
+        root_pid: pid,
+        worker_pid: Some(pid),
+        short: Some(short.into()),
+        cls,
+        cwd: Some("/Users/example/Projects/sample".into()),
+        age: 3600.0,
+        rss_kb: 200_000,
+        job: j,
+        kill_list: vec![row(pid)],
+    };
+    let report = ClaudeProcessReport {
+        workers: vec![
+            worker(101, "ab12", WorkerClass::BackgroundJob, Some(job("ab12", "Nightly sweep", "working"))),
+            worker(202, "cd34", WorkerClass::Orphan("No client and no recent transcript".into()), None),
+        ],
+        recently_ended: vec![job("ef56", "Draft summary", "crashed")],
+        total_rss_kb: 400_000,
+        process_count: 2,
+        scanned_at: now,
+    };
+    let entry = |id: &str, folder: Option<&str>, project: &str, no_tab: bool| SessionMenuEntry {
+        id: id.into(),
+        folder: folder.map(str::to_string),
+        project: project.into(),
+        name: "Sample session".into(),
+        machine: "MacBook".into(),
+        no_tab,
+    };
+    let sessions = vec![
+        entry("s1", None, session_menu::GENERAL_TITLE, false),
+        entry("s2", Some("Sample"), "Sample", true),
+    ];
+    (report, sessions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::procs::classifier::tests::{Classify, NOW};
-    use crate::procs::classifier::JobRecord;
+    use crate::sessions::test_support::TempDir;
+    use std::sync::Arc;
+
+    fn live(id: &str, cwd: &str, state: &str) -> AgentSession {
+        AgentSession {
+            id: id.into(),
+            name: id.into(),
+            cwd: cwd.into(),
+            raw_state: state.into(),
+            is_alive: true,
+            attached_tab: Some("1".into()),
+            ..Default::default()
+        }
+    }
+
+    /// The selftest's menu has every section, not only the fixed items.
+    #[test]
+    fn the_selftest_sample_fills_every_section() {
+        let (report, sessions) = selftest_sample(NOW);
+        let m = build(&Inputs { sessions: &sessions, report: &report, now: NOW, is_covered: false, hiding: &Hiding::default() });
+        let t = titles(&m);
+        for header in ["Open Sessions", "Background Jobs", "Orphans (1)"] {
+            assert!(t.contains(&header.to_string()), "{header} in {t:?}");
+        }
+        assert_eq!(report.recently_ended.len(), 1);
+        assert!(items(&m).iter().any(|i| !i.enabled && i.two_line.as_ref().is_some_and(|l| l.dim)));
+    }
+
+    /// The finding this answers: the menu had passed no sessions at all.
+    /// Filed against a vault with one project, a session in its folder lists
+    /// under it, one elsewhere under General (first), and sessions outside the
+    /// three badged states, or the box session, do not list.
+    #[test]
+    fn open_sessions_lists_the_live_roster_filed_by_project() {
+        let t = TempDir::new("menu-open-sessions");
+        let dir = t.path().join("Loupe");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Tasks.md"),
+            "---\nproject: Loupe\nstatus: active\ncwds:\n  - /work/loupe\n---\n\n## Active\n",
+        )
+        .unwrap();
+        let mut projects = VaultProjectService::new(Arc::new(|_: &str| None));
+        projects.start(Some(t.path().to_path_buf()));
+        let boxed = AgentSession {
+            template: Some("mac-gate".into()),
+            gate_tmux: Some(crate::terminal::ASK_TMUX_SESSION.into()),
+            ..live("box", "/elsewhere", "idle")
+        };
+        let agents = [
+            live("in", "/work/loupe", "working"),
+            live("out", "/elsewhere", "idle"),
+            live("done", "/work/loupe", "stopped"),
+            boxed,
+        ];
+        let e = open_session_entries(&mut projects, &agents, HashMap::new(), "/home/x", NOW);
+        let rows: Vec<(&str, &str)> = e.iter().map(|e| (e.project.as_str(), e.id.as_str())).collect();
+        assert_eq!(rows, [("General", "out"), ("Loupe", "in")]);
+        assert_eq!(e[1].folder.as_deref(), Some("Loupe"));
+        let m = build(&Inputs {
+            sessions: &e,
+            report: &Classify::default().run(),
+            now: NOW,
+            is_covered: false,
+            hiding: &Hiding::default(),
+        });
+        assert!(titles(&m).contains(&"Open Sessions".to_string()), "{:?}", titles(&m));
+        assert_eq!(listed_session_click(&e, 1, &agents), SessionClick::Open(0));
+    }
 
     fn items(m: &[Entry]) -> Vec<&Item> {
         m.iter()

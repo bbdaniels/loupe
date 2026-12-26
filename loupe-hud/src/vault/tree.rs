@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use super::project::VaultProject;
 use crate::lights::Light;
+use crate::sessions::agent::{tabbed_first, AgentSession};
 
 /// A project's live sessions by light. A header is red when `attention` is
 /// above zero, else green when `running` is.
@@ -76,6 +77,45 @@ pub struct LiveSessionLine {
     /// The session's directory, which names its pane's color; None when it
     /// has none.
     pub cwd: Option<String>,
+}
+
+impl LiveSessionLine {
+    /// `LiveSessionLine(_:now:)` (VaultTabView.swift): the name is the
+    /// session's title, the one History shows; a placeholder such as
+    /// "personal-8c" (a tmux session name) shows only until a title is
+    /// written, and a session with no name at all shows its directory's last
+    /// component. Swift passes the cwd, a `String`, so it is never None here.
+    pub fn of(a: &AgentSession, now: f64) -> Self {
+        let name = match &a.title {
+            Some(t) => t.clone(),
+            None if a.name.is_empty() => crate::procs::last_path_component(&a.cwd),
+            None => a.name.clone(),
+        };
+        let machine = if a.is_imac() {
+            "iMac"
+        } else if a.is_remote_control() {
+            "phone"
+        } else {
+            "MacBook"
+        };
+        LiveSessionLine {
+            id: a.id.clone(),
+            session_id: a.session_id.clone(),
+            name,
+            machine: machine.to_string(),
+            is_imac: a.is_imac(),
+            light: a.light(now),
+            has_window: a.has_window(),
+            cwd: Some(a.cwd.clone()),
+        }
+    }
+
+    /// `LiveSessionLine.lines`: the lines of these sessions in their order,
+    /// those with no tab last.
+    pub fn lines(sessions: &[&AgentSession], now: f64) -> Vec<Self> {
+        let lines: Vec<Self> = sessions.iter().map(|a| Self::of(a, now)).collect();
+        tabbed_first(&lines, |l| l.light.clone())
+    }
 }
 
 /// One session in the menu bar menu's Open Sessions section.
@@ -525,6 +565,36 @@ mod tests {
         }
         let placed: usize = tree.iter().map(|n| 1 + n.children.len()).sum();
         assert_eq!(placed, projects.len(), "every scanned project appears exactly once");
+    }
+
+    // LiveSessionLine(_:now:) and lines (VaultTabView.swift)
+
+    #[test]
+    fn a_live_line_names_the_session_by_title_then_name_then_folder() {
+        let base = AgentSession { id: "a".into(), cwd: "/Users/x/Projects/loupe".into(), ..Default::default() };
+        let titled = AgentSession { title: Some("Fix the build".into()), name: "personal-8c".into(), ..base.clone() };
+        assert_eq!(LiveSessionLine::of(&titled, 0.0).name, "Fix the build");
+        let named = AgentSession { name: "personal-8c".into(), ..base.clone() };
+        assert_eq!(LiveSessionLine::of(&named, 0.0).name, "personal-8c");
+        let bare = LiveSessionLine::of(&base, 0.0);
+        assert_eq!(bare.name, "loupe");
+        assert_eq!(bare.cwd.as_deref(), Some("/Users/x/Projects/loupe"));
+        assert_eq!(bare.machine, "MacBook");
+        let imac = AgentSession { template: Some("imac".into()), ..base.clone() };
+        assert_eq!((LiveSessionLine::of(&imac, 0.0).machine.as_str(), LiveSessionLine::of(&imac, 0.0).is_imac), ("iMac", true));
+        let phone = AgentSession { remote_control_url: Some("https://example.invalid/s".into()), ..base.clone() };
+        assert_eq!(LiveSessionLine::of(&phone, 0.0).machine, "phone");
+        let tabbed = AgentSession { attached_tab: Some("3".into()), ..base };
+        assert!(LiveSessionLine::of(&tabbed, 0.0).has_window);
+    }
+
+    #[test]
+    fn live_lines_put_the_sessions_with_no_tab_last() {
+        let untabbed = AgentSession { id: "u".into(), cwd: "/p".into(), ..Default::default() };
+        let tabbed = AgentSession { id: "t".into(), cwd: "/p".into(), attached_tab: Some("1".into()), ..Default::default() };
+        let lines = LiveSessionLine::lines(&[&untabbed, &tabbed], 0.0);
+        assert_eq!(lines.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["t", "u"]);
+        assert_eq!(lines[1].light, Light::NoTab);
     }
 
     // SessionMenuTests

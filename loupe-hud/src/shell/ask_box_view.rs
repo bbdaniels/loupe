@@ -65,6 +65,15 @@ pub struct BoxText {
     pub can_decide: bool,
 }
 
+impl BoxText {
+    /// `if !question.isEmpty` (AskBoxWatch.swift): an empty question, a box
+    /// listening before any words arrive, shows no line at all, not a blank
+    /// one that still takes its height and spacing.
+    pub fn shows_question(&self) -> bool {
+        !self.question.is_empty()
+    }
+}
+
 pub fn text(phase: &Phase) -> BoxText {
     let label = match phase {
         Phase::Hidden => "",
@@ -180,6 +189,16 @@ mod tests {
 
         let t = text(&Phase::Hidden);
         assert_eq!((t.label, t.question.as_str(), t.answer), ("", "", None));
+    }
+
+    /// The box shows its question line only when there are words, as
+    /// AskBoxWatch.swift's `if !question.isEmpty`: listening before any
+    /// words arrive has none.
+    #[test]
+    fn an_empty_question_shows_no_line() {
+        assert!(!text(&Phase::Listening(s(""))).shows_question());
+        assert!(text(&Phase::Listening(s("what is"))).shows_question());
+        assert!(text(&Phase::Reply { question: s("q"), text: s("a") }).shows_question());
     }
 
     #[test]

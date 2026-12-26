@@ -289,6 +289,18 @@ pub fn launch_choice<'a>(saved: &'a [VaultSettings], last_used_id: Option<&str>)
     saved.first()
 }
 
+/// The vault the app opens at launch, as `loadVaultSettings` then
+/// `switchToVault` settle it: the launch choice, kept only when its saved
+/// path is a folder that exists (the path is the source of truth, so no
+/// bookmark is needed to decide). None when nothing is saved or the folder
+/// is gone, which leaves the app with no vault, as Swift does.
+pub fn current_vault_path(defaults: &dyn Defaults, is_dir: impl Fn(&str) -> bool) -> Option<String> {
+    let saved = VaultSettings::load_from_defaults(defaults);
+    let last_used = defaults.string(LAST_USED_VAULT_KEY);
+    let chosen = launch_choice(&saved, last_used.as_deref())?;
+    decide(&chosen.path, is_dir(&chosen.path), &Bookmark::None).path
+}
+
 /// After removing `removed` from the saved list (`removeVault`): the vault
 /// to switch to when the removed one was current, the first remaining one;
 /// None means there is no vault left, or nothing to switch.
@@ -592,6 +604,21 @@ mod tests {
         assert_eq!(launch_choice(&[], Some(&a.id)), None);
         assert_eq!(after_removal(&saved[1..], true).map(|v| v.name.as_str()), Some("b"));
         assert_eq!(after_removal(&saved[1..], false), None);
+    }
+
+    #[test]
+    fn the_current_vault_is_the_launch_choice_when_its_folder_exists() {
+        let mut defaults = MemoryDefaults::default();
+        assert_eq!(current_vault_path(&defaults, |_| true), None);
+        let a = VaultSettings::new("/vaults/a", "a");
+        let b = VaultSettings::new("/vaults/b", "b");
+        a.save_to_defaults(&mut defaults);
+        b.save_to_defaults(&mut defaults);
+        assert_eq!(current_vault_path(&defaults, |_| true).as_deref(), Some("/vaults/a"));
+        defaults.set_string(LAST_USED_VAULT_KEY, b.id());
+        assert_eq!(current_vault_path(&defaults, |_| true).as_deref(), Some("/vaults/b"));
+        // The chosen folder is gone: no vault, not a fall back to another.
+        assert_eq!(current_vault_path(&defaults, |p| p != "/vaults/b"), None);
     }
 
     #[test]

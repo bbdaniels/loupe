@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -27,7 +27,7 @@ use objc2::{define_class, msg_send, sel, ClassType, MainThreadMarker, MainThread
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSColor, NSControlSize,
-    NSEvent, NSEventMask, NSEventType, NSFont, NSFontWeightSemibold, NSImage, NSLayoutAttribute,
+    NSEvent, NSEventMask, NSEventType, NSFont, NSFontWeightSemibold, NSImage, NSImageSymbolConfiguration, NSLayoutAttribute,
     NSMenu, NSMenuItem, NSPanel, NSScreen, NSScrollView, NSStackView, NSStackViewDistribution,
     NSStatusBar, NSStatusItem, NSTextField, NSTitlePosition, NSUserInterfaceLayoutOrientation,
     NSVariableStatusItemLength, NSSquareStatusItemLength, NSView, NSVisualEffectBlendingMode,
@@ -51,7 +51,7 @@ use crate::platform::logger::{Level, Logger};
 use crate::platform::main_thread;
 use crate::platform::timers::RunLoopTimer;
 use crate::platform::workspace::{AppKitWorkspace, WorkspaceFrontApp};
-use crate::procs::classifier::{ClassifiedWorker, ClaudeProcessReport};
+use crate::procs::classifier::ClassifiedWorker;
 use crate::procs::gate::{GateRunner, SystemGate};
 use crate::procs::host_procs::HostProcs;
 use crate::procs::monitor::{self, ProcessControl, SystemControl};
@@ -64,6 +64,8 @@ use crate::system::hotkeys::Shortcut;
 use crate::system::launch::{self, LaunchSteps, TearDown};
 use crate::system::panel::{toggle_action, PanelAction, Rect};
 use crate::terminal::agents::{AgentsDeps, AgentsService};
+use crate::vault::service::VaultProjectService;
+use crate::vault::tree::SessionMenuEntry;
 use crate::terminal::wezterm::{SystemWezTerm, BUNDLE_IDENTIFIER};
 use crate::terminal::SystemPrograms;
 
@@ -185,13 +187,18 @@ pub fn strip_check(mtm: MainThreadMarker) -> String {
     let layout = panel.contentLayoutRect();
     let (x, y) = spec::strip_probe_point(frame.size.width, frame.size.height);
     let hit = unsafe { content.superview() }.and_then(|frame_view| frame_view.hitTest(NSPoint::new(x, y)));
-    let hit_is_content = hit.as_deref().is_some_and(|h| std::ptr::eq(h, &*content));
-    let holds = spec::strip_holds(frame.size.height, layout.size.height, hit_is_content, hit.is_some());
+    let kind = match hit.as_deref() {
+        None => spec::StripHit::Nothing,
+        Some(h) if std::ptr::eq(h, &*content) => spec::StripHit::ContentView,
+        Some(h) if std::ptr::eq(h, Retained::as_ptr(&control).cast::<NSView>()) => spec::StripHit::Control,
+        Some(_) => spec::StripHit::Other,
+    };
+    let holds = spec::strip_holds(frame.size.height, layout.size.height, kind);
     let line = window_line(
         "strip",
         &panel,
         &format!(
-            "frame={}x{} titleBar={} hit={} holds={holds}",
+            "frame={}x{} titleBar={} hit={} ({kind:?}) holds={holds}",
             frame.size.width,
             frame.size.height,
             frame.size.height - layout.size.height,
@@ -335,7 +342,9 @@ fn box_view(mtm: MainThreadMarker, target: &ShellTarget, phase: &Phase, scroll: 
 
     let font = NSFont::systemFontOfSize(ask_box_view::TEXT_FONT_SIZE);
     let texts = vstack(mtm, ask_box_view::SPACING);
-    texts.addArrangedSubview(&label(mtm, &t.question, &font, &tone_color(t.question_tone), Some(inner)));
+    if t.shows_question() {
+        texts.addArrangedSubview(&label(mtm, &t.question, &font, &tone_color(t.question_tone), Some(inner)));
+    }
     if let Some(answer) = &t.answer {
         texts.addArrangedSubview(&label(mtm, answer, &font, &NSColor::labelColor(), Some(inner)));
     }
@@ -568,6 +577,12 @@ struct Shell {
     menu_actions: Vec<Action>,
     jobs: Vec<ClassifiedWorker>,
     orphans: Vec<ClassifiedWorker>,
+    /// What the last menu's Open Sessions lines index.
+    sessions: Vec<SessionMenuEntry>,
+    /// `appState.vaultProjectService`: the vault's projects, which the menu
+    /// files the live roster against. Started by `start_app_state`, off the
+    /// main thread, and primed off it before each menu.
+    projects: Arc<Mutex<VaultProjectService>>,
     hiding: Hiding,
 }
 
@@ -721,7 +736,14 @@ fn user_info(n: &NSNotification) -> Option<UserInfo> {
 
 /// `HUDPanelController.toggle`.
 fn toggle_panel(mtm: MainThreadMarker) {
-    let Some(Some(panel)) = with_shell(|s| s.panel.clone()) else { return };
+    // Made here, at the first toggle, as `show()` makes it; the toggle
+    // then reads a panel not yet shown, which shows it.
+    let Some(Some(panel)) = with_shell(|s| {
+        let lights = s.lights.clone()?;
+        Some(spec::panel_to_show(&mut s.panel, || super::build(mtm, &lights)))
+    }) else {
+        return;
+    };
     let visible = panel.isVisible();
     let on_space = panel.isOnActiveSpace();
     let uncovered = panel.occlusionState().contains(NSWindowOcclusionState::Visible);
@@ -752,18 +774,20 @@ fn reveal_menu_bar_items() {
 
 /// `showChevron`.
 fn show_chevron(mtm: MainThreadMarker, item: &NSStatusItem, h: &Hiding) {
-    // isRemembered is the stored choice; while hiding is unavailable it
-    // is never consulted (the chevron is hidden either way).
-    let c = status_items::chevron(h.is_available, h.is_on, h.is_revealed);
+    let c = status_items::chevron_for(h);
     item.setVisible(c.visible);
     if let Some(button) = item.button(mtm) {
-        // `SymbolConfiguration(pointSize: 11, weight: .semibold)` is not
-        // applied: the symbol at its default size (a visible difference,
-        // deferred).
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             &NSString::from_str(c.symbol),
             Some(&NSString::from_str(c.accessibility)),
-        );
+        )
+        .map(|image| {
+            let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+                status_items::CHEVRON_POINT_SIZE,
+                unsafe { NSFontWeightSemibold },
+            );
+            image.imageWithSymbolConfiguration(&config).unwrap_or(image)
+        });
         if let Some(image) = &image {
             image.setTemplate(true);
         }
@@ -774,20 +798,40 @@ fn show_chevron(mtm: MainThreadMarker, item: &NSStatusItem, h: &Hiding) {
 
 // MARK: - The context menu, shown
 
-/// `showContextMenu` and `presentContextMenu`. Swift files the live roster
-/// first (`primeLive`); the Open Sessions section reads the Projects tab's
-/// lines, which are slice V2, so no session is passed and the section is
-/// left out, as Swift leaves it out when empty.
-fn show_context_menu(mtm: MainThreadMarker) {
-    let Some(Some(agents)) = with_shell(|s| s.agents.clone()) else { return };
+/// `showContextMenu`: start the live roster, then, as Swift awaits
+/// `primeLive` in a task before `presentContextMenu`, file it against the
+/// vault's projects off the main thread (the filing runs git lookups), and
+/// present the menu back on it.
+fn show_context_menu(_mtm: MainThreadMarker) {
+    let Some((Some(agents), projects)) = with_shell(|s| (s.agents.clone(), s.projects.clone())) else { return };
     agents.start();
+    let roster = agents.state().agents;
+    std::thread::spawn(move || {
+        let home = crate::procs::home_dir();
+        // `transcriptCwdCounts` is the session history's, which this shell
+        // does not start (see `start_app_state`): no tallies, so a session
+        // is filed by its directory alone.
+        let sessions = {
+            let mut p = projects.lock().unwrap_or_else(|e| e.into_inner());
+            menu::open_session_entries(&mut p, &roster, HashMap::new(), &home, crate::procs::now())
+        };
+        main_thread::post(Box::new(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                present_context_menu(mtm, sessions);
+            }
+        }));
+    });
+}
+
+/// `presentContextMenu`.
+fn present_context_menu(mtm: MainThreadMarker, sessions: Vec<SessionMenuEntry>) {
     // A fresh scan, on the main thread, as Swift's `processMonitor.scan()`.
     let report = monitor::scan();
     let Some((gem, menu)) = with_shell(|s| {
         s.jobs = report.background_jobs().into_iter().cloned().collect();
         s.orphans = report.orphans().into_iter().cloned().collect();
         let entries = menu::build(&Inputs {
-            sessions: &[],
+            sessions: &sessions,
             report: &report,
             now: crate::procs::now(),
             // The screen cover's windows are not ported (S7 deferred them):
@@ -795,6 +839,7 @@ fn show_context_menu(mtm: MainThreadMarker) {
             is_covered: false,
             hiding: &s.hiding,
         });
+        s.sessions = sessions;
         let (menu, actions) = build_menu(mtm, &entries, &s.target);
         s.menu_actions = actions;
         (s.gem.clone(), menu)
@@ -819,8 +864,22 @@ fn menu_action(mtm: MainThreadMarker, tag: isize) {
                 .log_public(Level::Error, "New Claude Session: the launcher is not ported yet");
             beep();
         }
-        // No session is listed (see show_context_menu).
-        Action::OpenListedSession(_) => beep(),
+        // `openListedSession`: the line's session by id in the roster as it
+        // is now; gone, or failing to open, beeps.
+        Action::OpenListedSession(i) => {
+            let Some(agents) = agents else { return };
+            let Some(entries) = with_shell(|s| s.sessions.clone()) else { return };
+            let roster = agents.state().agents;
+            match menu::listed_session_click(&entries, i, &roster) {
+                menu::SessionClick::Ignore => {}
+                menu::SessionClick::Beep => beep(),
+                menu::SessionClick::Open(j) => {
+                    if !agents.open(&roster[j]) {
+                        beep();
+                    }
+                }
+            }
+        }
         Action::AttachBackgroundJob(i) => {
             let Some(jobs) = with_shell(|s| s.jobs.clone()) else { return };
             let refs: Vec<&ClassifiedWorker> = jobs.iter().collect();
@@ -933,14 +992,10 @@ impl LaunchSteps for Launch {
         with_shell(|s| s.parent = Some(watch));
     }
 
-    fn make_panel(&mut self) {
-        with_shell(|s| {
-            if let Some(lights) = &s.lights {
-                let panel = super::build(self.mtm, lights);
-                s.panel = Some(panel);
-            }
-        });
-    }
+    /// `panelController = HUDPanelController(appState:)`: only the
+    /// controller. The window is made at the first show ([`toggle_panel`]),
+    /// as Swift's `show()` makes it.
+    fn make_panel(&mut self) {}
 
     /// `setupStatusItem`: the gem, then the dictation light and the ask box.
     fn make_status_item(&mut self) {
@@ -1052,9 +1107,54 @@ impl LaunchSteps for Launch {
         });
     }
 
-    /// `AppState.setup()`: its steps (`system::launch::SetupSteps`) belong
-    /// to the slices that own each service and are not run here.
-    fn start_app_state(&mut self) {}
+    /// `AppState.setup()`, in its order (`system::launch::setup`). The
+    /// steps the Open Sessions menu needs run: the live roster and the
+    /// vault's projects. The others belong to the slices that own each
+    /// service and are not run here (see [`AppSetup`]).
+    fn start_app_state(&mut self) {
+        launch::setup(&mut AppSetup);
+    }
+}
+
+/// `AppState.setup()`'s steps as this shell runs them.
+struct AppSetup;
+
+impl launch::SetupSteps for AppSetup {
+    /// `reapStaleAtLaunch` runs `claude rm` on stale jobs: the agents
+    /// slice's to wire, not run from the shell.
+    fn reap_stale_sessions(&mut self) {}
+
+    fn start_agents(&mut self) {
+        if let Some(Some(agents)) = with_shell(|s| s.agents.clone()) {
+            agents.start();
+        }
+    }
+
+    /// `vaultProjectService.start(vaultPath:)` on the vault the app opens
+    /// (`VaultManager.loadVaultSettings`): read from the app's defaults, the
+    /// folder scanned off the main thread and the result swapped in. The
+    /// vault watch and the ingest poll are the vault slice's.
+    fn start_vault_services(&mut self) {
+        let Some(projects) = with_shell(|s| s.projects.clone()) else { return };
+        let path = crate::vault::access::current_vault_path(&crate::platform::defaults::UserDefaults::standard(), |p| {
+            Path::new(p).is_dir()
+        });
+        std::thread::spawn(move || {
+            let mut fresh = VaultProjectService::shared_locator();
+            fresh.start(path.map(std::path::PathBuf::from));
+            *projects.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+        });
+    }
+
+    // The daily note, the session history (its scan runs the titler, which
+    // calls claude, and the iMac mirror), Remote Control and the Touch ID
+    // unlock belong to their own slices and are not started here.
+    fn ensure_daily_note(&mut self) {}
+    fn connect_session_history(&mut self) {}
+    fn start_remote_control(&mut self) {}
+    fn refresh_session_history(&mut self) {}
+    fn start_periodic_history_refresh(&mut self) {}
+    fn unlock_secrets_then_reread_cookie(&mut self) {}
 }
 
 /// Loupe's running app (`NSRunningApplication`): pid and launch date.
@@ -1105,7 +1205,16 @@ fn new_shell(mtm: MainThreadMarker, lights: Option<Retained<super::Target>>) -> 
         menu_actions: Vec::new(),
         jobs: Vec::new(),
         orphans: Vec::new(),
-        hiding: Hiding::default(),
+        sessions: Vec::new(),
+        projects: Arc::new(Mutex::new(VaultProjectService::shared_locator())),
+        // Hiding itself waits for slice S7 (never available); the stored
+        // choice is read now, as `isRemembered` reads it.
+        hiding: Hiding {
+            is_remembered: crate::system::menu_bar_hiding::is_remembered(
+                &crate::platform::defaults::UserDefaults::standard(),
+            ),
+            ..Hiding::default()
+        },
     }
 }
 
@@ -1135,13 +1244,12 @@ pub fn run(path: &Path) {
 
 // MARK: - The selftest
 
-fn sample_report() -> ClaudeProcessReport {
-    ClaudeProcessReport { workers: Vec::new(), recently_ended: Vec::new(), total_rss_kb: 0, process_count: 0, scanned_at: 0.0 }
-}
-
 /// Each window, panel, view and menu of the shell, built and described, none
-/// ordered on screen. The status items are described from their values and
-/// not made: a made status item shows in the menu bar.
+/// ordered on screen. The menu is built from [`menu::selftest_sample`], so
+/// every section (Open Sessions, Background Jobs with an ended job, Orphans)
+/// is made. The status items are described from their values and not made:
+/// a made status item shows in the menu bar, which a selftest must not
+/// change.
 pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     let mut lines = Vec::new();
     let target = ShellTarget::new(mtm);
@@ -1193,9 +1301,10 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         (control.x, control.y),
     ));
 
-    let report = sample_report();
+    let now = crate::procs::now();
+    let (report, sessions) = menu::selftest_sample(now);
     let hiding = Hiding::default();
-    let entries = menu::build(&Inputs { sessions: &[], report: &report, now: 0.0, is_covered: false, hiding: &hiding });
+    let entries = menu::build(&Inputs { sessions: &sessions, report: &report, now, is_covered: false, hiding: &hiding });
     let (m, actions) = build_menu(mtm, &entries, &target);
     lines.push(format!("{} actions={}", menu_line("gem", &m), actions.len()));
 
@@ -1207,7 +1316,7 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         gem.template,
         gem_icon(gem).is_some(),
     ));
-    let c = status_items::chevron(hiding.is_available, hiding.is_on, hiding.is_revealed);
+    let c = status_items::chevron_for(&hiding);
     lines.push(format!(
         "statusItem chevron: length=variable autosaveName={} visible={} symbol={} toolTip={:?} (not made)",
         status_items::CHEVRON_AUTOSAVE_NAME,

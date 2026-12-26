@@ -8,7 +8,9 @@ use crate::system::menu_bar_hiding::REVEAL_FOR;
 pub const GEM_TOOLTIP: &str = "LoupeHUD";
 pub const CHEVRON_AUTOSAVE_NAME: &str = "LoupeChevron";
 pub const MENU_BAR_LOG_CATEGORY: &str = "MenuBar";
-/// The chevron's symbol, 11 points, semibold, a template.
+/// The chevron's symbol, 11 points, semibold, a template
+/// (`NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)`; the
+/// shell applies it with `NSFontWeightSemibold`).
 pub const CHEVRON_POINT_SIZE: f64 = 11.0;
 
 /// What the event that sent the gem's action was (`NSApp.currentEvent?.type`).
@@ -72,6 +74,13 @@ pub struct Chevron {
     pub tooltip: String,
 }
 
+/// `showChevron` reads `isAvailable && isRemembered`, the stored choice, not
+/// `isOn`: a chevron stays while a refusal has hiding off but the choice is
+/// still on.
+pub fn chevron_for(h: &super::menu::Hiding) -> Chevron {
+    chevron(h.is_available, h.is_remembered, h.is_revealed)
+}
+
 /// Shown only while hiding is available and remembered on; points right
 /// (hide again) while the items are revealed, left (show them) otherwise.
 pub fn chevron(is_available: bool, is_remembered: bool, is_revealed: bool) -> Chevron {
@@ -116,6 +125,12 @@ mod tests {
     #[test]
     fn the_chevron_shows_only_while_hiding_is_available_and_on() {
         assert!(chevron(true, true, false).visible);
+        // Remembered but not on (macOS refused the allow-list): still shown.
+        let refused = super::super::menu::Hiding { is_available: true, is_on: false, is_remembered: true, ..Default::default() };
+        assert!(chevron_for(&refused).visible);
+        let off = super::super::menu::Hiding { is_available: true, is_on: true, is_remembered: false, ..Default::default() };
+        assert!(!chevron_for(&off).visible);
+        assert_eq!(CHEVRON_POINT_SIZE, 11.0);
         assert!(!chevron(false, true, false).visible);
         assert!(!chevron(true, false, false).visible);
         let c = chevron(true, true, false);

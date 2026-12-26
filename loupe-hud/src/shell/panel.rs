@@ -123,17 +123,43 @@ pub fn header_control_frame(width: f64, height: f64) -> Rect {
     )
 }
 
+/// `HUDPanelController`'s panel, made lazily: the launch makes only the
+/// controller (`panelController = HUDPanelController(appState:)`), and
+/// `show()` makes the window the first time it is needed (`if panel == nil
+/// { createPanel() }`). A toggle before then reads a panel that is not
+/// visible, so it shows, and that show makes it. Returns the panel to act on.
+pub fn panel_to_show<P: Clone>(slot: &mut Option<P>, create: impl FnOnce() -> P) -> P {
+    slot.get_or_insert_with(create).clone()
+}
+
 /// StripHostingTests' click point in a frame view `width` by `height`: the
 /// middle of the info button.
 pub fn strip_probe_point(width: f64, height: f64) -> (f64, f64) {
     (width - 26.5, height - 15.0)
 }
 
-/// StripHostingTests' assertions, given what the window reports: the strip
-/// is taller than the header (so the header lies inside it), and the click
-/// reached a control rather than the content view.
-pub fn strip_holds(frame_height: f64, content_layout_height: f64, hit_is_content_view: bool, hit_is_some: bool) -> bool {
-    frame_height - content_layout_height > header::HEIGHT && hit_is_some && !hit_is_content_view
+/// What the frame view's hit test at the probe point returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripHit {
+    Nothing,
+    /// The content view itself: the click fell through the control.
+    ContentView,
+    /// The header's control, the one the click was aimed at.
+    Control,
+    /// Some other view (the title bar's own view, say), which takes the
+    /// click away from the header.
+    Other,
+}
+
+/// StripHostingTests' assertions, given what the window reports: the title
+/// bar strip is taller than the 29-point header (so the header lies inside
+/// it), and the click reached the header's control. Swift asserts only that
+/// the hit is not the content view, its NSHostingView, since SwiftUI's
+/// button is no NSView of its own; here the header's control is a real
+/// view, so the check names it: a click that lands on the title bar's own
+/// view, or anywhere but the control, fails.
+pub fn strip_holds(frame_height: f64, content_layout_height: f64, hit: StripHit) -> bool {
+    frame_height - content_layout_height > header::HEIGHT && hit == StripHit::Control
 }
 
 #[cfg(test)]
@@ -163,6 +189,26 @@ mod tests {
         assert_eq!(launch_frame(Some(first), None).unwrap().width, 380.0);
     }
 
+    /// The finding this answers: the panel had been built at launch. It is
+    /// made at the first toggle, once, and later toggles reuse it.
+    #[test]
+    fn the_panel_is_made_at_the_first_toggle_and_only_once() {
+        let mut made = 0;
+        let mut slot: Option<u32> = None;
+        assert_eq!(slot, None, "the launch makes no window");
+        let first = panel_to_show(&mut slot, || {
+            made += 1;
+            7
+        });
+        let again = panel_to_show(&mut slot, || {
+            made += 1;
+            8
+        });
+        assert_eq!((first, again, made), (7, 7, 1));
+        // With no panel yet a toggle reads not visible, which shows.
+        assert_eq!(crate::system::panel::toggle_action(false, false, false), crate::system::panel::PanelAction::Show);
+    }
+
     #[test]
     fn each_toggle_is_logged_with_what_it_read() {
         assert_eq!(
@@ -175,10 +221,11 @@ mod tests {
         );
     }
 
-    // StripHostingTests.testHeaderButtonInTheTitleBarStripGetsItsClick, the
-    // geometry half: in the 380 by 452 window the test makes, the click
-    // point lies inside the header's button. The window half (hitTest on a
-    // real panel) runs in `--selftest` on macOS.
+    // StripHostingTests.testAHeaderButtonInsideTheTitleBarStripGetsTheClick,
+    // the geometry and its assertions: in the 380 by 452 window the test
+    // makes, the click point lies inside the header's button. The hit test
+    // itself needs a real AppKit window, which `cargo test` on Linux cannot
+    // make; `--selftest` runs it on macOS (`ui::shell::strip_check`).
     #[test]
     fn the_strip_click_point_lies_on_the_header_button() {
         let (w, h) = (380.0, 452.0);
@@ -187,8 +234,11 @@ mod tests {
         assert!(x >= b.x && x <= b.max_x() && y >= b.y && y <= b.y + b.height);
         assert_eq!(header::VERTICAL_PADDING * 2.0 + header::CONTROL_SIZE, header::HEIGHT);
         // A 32-point title bar holds the 29-point header; a 28-point one does not.
-        assert!(strip_holds(452.0, 420.0, false, true));
-        assert!(!strip_holds(448.0, 420.0, false, true));
-        assert!(!strip_holds(452.0, 420.0, true, true));
+        assert!(strip_holds(452.0, 420.0, StripHit::Control));
+        assert!(!strip_holds(448.0, 420.0, StripHit::Control));
+        // Anything but the control loses the click.
+        for hit in [StripHit::ContentView, StripHit::Other, StripHit::Nothing] {
+            assert!(!strip_holds(452.0, 420.0, hit), "{hit:?}");
+        }
     }
 }
