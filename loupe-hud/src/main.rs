@@ -56,6 +56,10 @@ mod projects;
 // and `ui/ask.rs` build their views.
 #[allow(dead_code)]
 mod today;
+// Slice V6: the screen cover's view and windows as plain tested values;
+// `ui/cover.rs` builds the view and runs the real cover system.
+#[allow(dead_code)]
+mod cover;
 // The real macOS side of the service traits the slices above left to the
 // system (`platform/mod.rs` maps each file to the Swift it replaces);
 // nothing in the binary uses it but `--selftest-platform`.
