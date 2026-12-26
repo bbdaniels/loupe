@@ -1172,6 +1172,8 @@ mod chart_font {
     #[cfg(feature = "font-programs")]
     mod with_the_feature {
         use super::*;
+        use crate::locator::{FontDataSource, FontOrigin};
+        use crate::parser::parse_and_collect_font_info;
         use config::chart::encode;
 
         fn shape(font: &LoadedFont, text: &str) -> Vec<GlyphInfo> {
@@ -1225,6 +1227,85 @@ mod chart_font {
             assert_eq!(levels(&font, &[7, 7, 7]), [32, 32, 32]);
             assert_eq!(levels(&font, &[0]), [32]);
             assert_eq!(levels(&font, &[32767]), [32]);
+        }
+
+        /// The glyphs Loupe's shaper gives for text in the one font of source.
+        fn glyphs_from(source: FontDataSource, text: &str) -> Vec<u32> {
+            let mut fonts = vec![];
+            parse_and_collect_font_info(&source, &mut fonts, FontOrigin::FontDirs).unwrap();
+            assert_eq!(fonts.len(), 1);
+            new_shaper(&ConfigHandle::default_config(), &fonts)
+                .unwrap()
+                .shape(
+                    text,
+                    12.,
+                    DPI as u32,
+                    &mut vec![],
+                    None,
+                    Direction::LeftToRight,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .iter()
+                .map(|g| g.glyph_pos)
+                .collect()
+        }
+
+        #[test]
+        fn another_font_does_not_run_its_program() {
+            let _turn = crate::shaper::harfbuzz::one_test_at_a_time();
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../deps/harfbuzz/tests/font-program/prefix-bars.ttf"
+            );
+            // Its cmap gives digit d glyph 2 + d and the space glyph 1. Its
+            // program would give 15, 12, 14, 13, 1, 14, 19.
+            let plain = [5, 9, 4, 11, 1, 3, 7];
+            let on_disk = FontDataSource::OnDisk(path.into());
+            assert_eq!(glyphs_from(on_disk, "3729 15"), plain);
+            let in_memory = FontDataSource::Memory {
+                name: "prefix-bars".to_string(),
+                data: Arc::new(std::fs::read(path).unwrap().into_boxed_slice()),
+            };
+            assert_eq!(glyphs_from(in_memory, "3729 15"), plain);
+        }
+
+        #[test]
+        fn a_copy_of_the_chart_font_does_not_run_its_program() {
+            let _turn = crate::shaper::harfbuzz::one_test_at_a_time();
+            let built_in = FontDatabase::with_built_in()
+                .unwrap()
+                .list_available()
+                .into_iter()
+                .find(|f| f.names().family == "Loupe Charts")
+                .unwrap()
+                .handle
+                .source;
+            let chart = encode(&[3, 5, 2, 8]);
+            assert_eq!(glyphs_from(built_in.clone(), &chart), [13, 34, 2, 65]);
+
+            // The same bytes from elsewhere, so the same family name and the
+            // same program, give the dot of the cmap for every point.
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/fonts/LoupeCharts.ttf"
+            );
+            let bytes = std::fs::read(path).unwrap().into_boxed_slice();
+            let name = built_in.name_or_path_str().to_string();
+            for copy in [
+                FontDataSource::OnDisk(path.into()),
+                FontDataSource::Memory {
+                    name: name.clone(),
+                    data: Arc::new(bytes.clone()),
+                },
+                FontDataSource::BuiltIn {
+                    name: Box::leak(name.into_boxed_str()),
+                    data: Box::leak(bytes),
+                },
+            ] {
+                assert_eq!(glyphs_from(copy.clone(), &chart), [1, 1, 1, 1], "{copy:?}");
+            }
         }
 
         #[test]

@@ -159,7 +159,8 @@ impl HarfbuzzShaper {
                     log::trace!("shaper wants {} {:?}", font_idx, handle);
                     let face = self.lib.face_from_locator(&handle.handle)?;
 
-                    let font = if USE_OT_FACE {
+                    #[allow(unused_mut)]
+                    let mut font = if USE_OT_FACE {
                         harfbuzz::Font::from_locator(&handle.handle)?
                     } else {
                         let (load_flags, _) = ftwrap::compute_load_flags_from_config(
@@ -172,6 +173,11 @@ impl HarfbuzzShaper {
                         font.set_load_flags(load_flags);
                         font
                     };
+
+                    #[cfg(feature = "font-programs")]
+                    if crate::parser::is_built_in_chart_font(&handle.handle.source) {
+                        font.allow_program();
+                    }
 
                     let features = match &handle.harfbuzz_features {
                         Some(features) => features

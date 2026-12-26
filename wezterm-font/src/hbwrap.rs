@@ -257,6 +257,9 @@ impl Face {
 
 pub struct Font {
     font: *mut hb_font_t,
+    /// Whether shaping may run the program the font carries, if any.
+    #[cfg(feature = "font-programs")]
+    program_allowed: bool,
 }
 
 impl Drop for Font {
@@ -276,6 +279,8 @@ impl Font {
         // test here.
         Font {
             font: unsafe { hb_ft_font_create_referenced(face as _) },
+            #[cfg(feature = "font-programs")]
+            program_allowed: false,
         }
     }
 
@@ -285,7 +290,11 @@ impl Font {
         if font.is_null() {
             anyhow::bail!("failed to create harfbuzz Font");
         }
-        Ok(Self { font })
+        Ok(Self {
+            font,
+            #[cfg(feature = "font-programs")]
+            program_allowed: false,
+        })
     }
 
     #[allow(dead_code)]
@@ -359,8 +368,46 @@ impl Font {
 
     /// Perform shaping.  On entry, Buffer holds the text to shape.
     /// Once done, Buffer holds the output glyph and position info
+    #[cfg(not(feature = "font-programs"))]
     pub fn shape(&mut self, buf: &mut Buffer, features: &[hb_feature_t]) {
         unsafe { hb_shape(self.font, buf.buf, features.as_ptr(), features.len() as u32) }
+    }
+
+    /// Perform shaping.  On entry, Buffer holds the text to shape.
+    /// Once done, Buffer holds the output glyph and position info.
+    /// hb_shape would run the program of any font that carries one, so name
+    /// the shapers: HarfBuzz's own list, without the WebAssembly shaper unless
+    /// this font was allowed its program.
+    #[cfg(feature = "font-programs")]
+    pub fn shape(&mut self, buf: &mut Buffer, features: &[hb_feature_t]) {
+        const PROGRAM: &CStr = c"wasm";
+        let mut shapers: Vec<*const c_char> = vec![];
+        if self.program_allowed {
+            shapers.push(PROGRAM.as_ptr());
+        }
+        unsafe {
+            let mut shaper = hb_shape_list_shapers();
+            while !(*shaper).is_null() {
+                if CStr::from_ptr(*shaper) != PROGRAM {
+                    shapers.push(*shaper);
+                }
+                shaper = shaper.add(1);
+            }
+            shapers.push(std::ptr::null());
+            hb_shape_full(
+                self.font,
+                buf.buf,
+                features.as_ptr(),
+                features.len() as u32,
+                shapers.as_ptr(),
+            );
+        }
+    }
+
+    /// Let shaping run the program this font carries.
+    #[cfg(feature = "font-programs")]
+    pub fn allow_program(&mut self) {
+        self.program_allowed = true;
     }
 
     /// Fetches a list of the caret positions defined for a ligature glyph in the GDEF table of the

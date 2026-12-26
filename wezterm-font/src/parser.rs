@@ -813,6 +813,18 @@ impl ParsedFont {
     }
 }
 
+/// The built-in chart font, the one font whose program is allowed to run.
+#[cfg(feature = "font-programs")]
+static LOUPE_CHARTS: &[u8] = include_bytes!("../../assets/fonts/LoupeCharts.ttf");
+
+/// Whether this is the chart font compiled into the binary. The test is the
+/// address of the bytes, which no font from elsewhere can share, whatever its
+/// name or contents.
+#[cfg(feature = "font-programs")]
+pub(crate) fn is_built_in_chart_font(source: &FontDataSource) -> bool {
+    matches!(source, FontDataSource::BuiltIn { data, .. } if std::ptr::eq(*data, LOUPE_CHARTS))
+}
+
 /// In case the user has a broken configuration, or no configuration,
 /// we bundle JetBrains Mono and Noto Color Emoji to act as reasonably
 /// sane fallback fonts.
@@ -866,7 +878,7 @@ pub(crate) fn load_built_in_fonts(font_info: &mut Vec<ParsedFont>) -> anyhow::Re
         #[cfg(any(test, feature = "vendor-nerd-font-symbols"))]
         &[font!("../../assets/fonts/SymbolsNerdFontMono-Regular.ttf")],
         #[cfg(feature = "font-programs")]
-        &[font!("../../assets/fonts/LoupeCharts.ttf")],
+        &[(LOUPE_CHARTS, "../../assets/fonts/LoupeCharts.ttf")],
     ];
     for bundle in built_ins {
         for (data, name) in bundle.iter() {
