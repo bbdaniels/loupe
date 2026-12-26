@@ -70,16 +70,16 @@ extern "C" fn changed(_s: FSEventStreamRef, info: *mut c_void, count: usize, pat
     }
 }
 
-/// `realpath(path)`, or the path itself when it does not resolve.
-fn resolved(path: &str) -> String {
-    let Ok(c) = CString::new(path) else { return path.to_string() };
+/// `realpath(path)`; None when it does not resolve.
+fn realpath(path: &str) -> Option<String> {
+    let c = CString::new(path).ok()?;
     let p = unsafe { libc::realpath(c.as_ptr(), std::ptr::null_mut()) };
     if p.is_null() {
-        return path.to_string();
+        return None;
     }
     let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
     unsafe { libc::free(p as *mut c_void) };
-    s
+    Some(s)
 }
 
 /// The FSEvents stream. Dropping it stops, invalidates and releases it.
@@ -93,8 +93,9 @@ impl VaultStream {
     /// calls `on_rescan` on the main queue when a batch needs a rescan.
     /// None, with the error logged, when FSEvents refuses the path.
     pub fn start(vault: &str, on_rescan: Box<dyn Fn()>) -> Option<Self> {
-        // FSEvents reports real paths, so compare against the resolved root.
-        let info = Box::into_raw(Box::new(Info { root: resolved(vault), on_rescan }));
+        // Swift's vault is a URL: FSEvents and realpath get its path.
+        let vault = watch::url_path(vault);
+        let info = Box::into_raw(Box::new(Info { root: watch::watched_root(vault, realpath), on_rescan }));
         let context = FSEventStreamContext {
             version: 0,
             info: info as *mut c_void,
@@ -117,7 +118,7 @@ impl VaultStream {
         if stream.is_null() {
             drop(unsafe { Box::from_raw(info) });
             Logger::new("com.bbdaniels.loupe.hud", "VaultProjectService")
-                .log(Level::Error, &format!("could not watch the vault at {vault}"));
+                .log_public(Level::Error, &format!("could not watch the vault at {vault}"));
             return None;
         }
         unsafe {

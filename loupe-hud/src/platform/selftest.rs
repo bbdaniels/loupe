@@ -101,7 +101,7 @@ pub fn run() -> i32 {
     }
 
     // os_log.
-    Logger::new("com.bbdaniels.loupe.hud", "Selftest").log(Level::Info, "loupe-hud platform selftest");
+    Logger::new("com.bbdaniels.loupe.hud", "Selftest").log_public(Level::Info, "loupe-hud platform selftest");
     r.info("os_log", "wrote one info line to com.bbdaniels.loupe.hud, category Selftest");
 
     // Accessibility, without the prompt.

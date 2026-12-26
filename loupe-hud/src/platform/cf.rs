@@ -7,7 +7,7 @@ use std::ffi::c_void;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSNumber, NSString};
 
 pub type CFTypeRef = *const c_void;
 pub type CFTypeID = usize;
@@ -18,8 +18,6 @@ unsafe extern "C" {
     pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
     pub fn CFStringGetTypeID() -> CFTypeID;
-    pub fn CFBooleanGetTypeID() -> CFTypeID;
-    pub fn CFBooleanGetValue(b: CFTypeRef) -> u8;
     pub fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
     pub fn CFDictionaryCreate(
         allocator: CFTypeRef,
@@ -81,17 +79,18 @@ pub fn bridge<T: ?Sized + objc2::Message>(obj: &T) -> CFTypeRef {
     obj as *const T as *const AnyObject as CFTypeRef
 }
 
-/// A borrowed CF value read as Swift's `as? Bool` reads a CFBoolean;
-/// None for null or any other type. (Swift would also take an NSNumber of
-/// 0 or 1; the values read here are CFBooleans.)
+/// A Foundation object read as Swift's `as? Bool`: an NSNumber (a
+/// CFBoolean or a CFNumber, both bridged to it) of exactly 1 or 0
+/// ([`crate::procs::number_as_bool`]); None for any other object.
+pub fn object_as_bool(object: &AnyObject) -> Option<bool> {
+    let n = object.downcast_ref::<NSNumber>()?;
+    crate::procs::number_as_bool(n.doubleValue())
+}
+
+/// A borrowed CF value read as Swift's `as? Bool`; None for null.
 pub fn as_bool(value: CFTypeRef) -> Option<bool> {
-    if value.is_null() {
-        return None;
-    }
-    unsafe {
-        if CFGetTypeID(value) != CFBooleanGetTypeID() {
-            return None;
-        }
-        Some(CFBooleanGetValue(value) != 0)
-    }
+    // SAFETY: a CF object is the Foundation object it bridges to, and the
+    // caller's reference outlives this call.
+    let object = unsafe { (value as *const AnyObject).as_ref() }?;
+    object_as_bool(object)
 }

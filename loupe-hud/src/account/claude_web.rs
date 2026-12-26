@@ -139,6 +139,14 @@ pub fn outcome(raw: Option<&str>) -> Result<FetchOutcome, ClaudeWebError> {
     })
 }
 
+/// The level of one of the fetcher's log lines (`logger.info`,
+/// `logger.error`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Error,
+}
+
 /// The hidden web view, one per app (Swift's `ClaudeWebFetcher.shared`).
 pub trait WebPage {
     /// Makes the web view and its panel the first time.
@@ -152,11 +160,64 @@ pub trait WebPage {
     fn run_script(&mut self, target: &str) -> Result<Option<String>, ClaudeWebError>;
     /// Waits between attempts.
     fn sleep(&mut self, d: Duration);
+    /// Writes one of the retry loop's lines to the `ClaudeWebFetcher`
+    /// category. Every value in them is a number, which os.Logger shows
+    /// publicly.
+    fn log(&mut self, level: LogLevel, line: String);
+}
+
+/// The priming load's waiters (Swift's `loadContinuation` and
+/// `loadTimeoutWork`). Swift keeps one continuation, so a second fetch that
+/// primes while the first one's load is in flight overwrites it, and the
+/// first fetch never returns. Here the second fetch joins the load in
+/// flight: the load's end, or its 30 s timeout, answers every waiter. A
+/// timeout acts only on the load it was scheduled for.
+#[derive(Debug)]
+pub struct PrimeLoad<W> {
+    waiters: Vec<W>,
+    generation: u64,
+}
+
+impl<W> Default for PrimeLoad<W> {
+    fn default() -> Self {
+        Self { waiters: Vec::new(), generation: 0 }
+    }
+}
+
+impl<W> PrimeLoad<W> {
+    /// Adds `w`. Some(generation) when no load was in flight: the caller
+    /// starts one and schedules its timeout for that generation.
+    pub fn join(&mut self, w: W) -> Option<u64> {
+        let start = self.waiters.is_empty();
+        self.waiters.push(w);
+        if start {
+            self.generation += 1;
+            Some(self.generation)
+        } else {
+            None
+        }
+    }
+
+    /// The load finished or failed: every waiter, to answer.
+    pub fn finish(&mut self) -> Vec<W> {
+        std::mem::take(&mut self.waiters)
+    }
+
+    /// The timeout of load `generation` fired: its waiters, or none when
+    /// that load has already ended.
+    pub fn time_out(&mut self, generation: u64) -> Vec<W> {
+        if generation == self.generation {
+            self.finish()
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// `json(path:sessionKey:)`: a claude.ai API path's JSON body. The cookie
 /// is set before every fetch; the challenge gets six tries, three seconds
-/// apart.
+/// apart, with Swift's log line before each wait, after a fetch that took
+/// more than one try, and when the sixth fails.
 pub fn json(page: &mut dyn WebPage, path: &str, session_key: &str) -> Result<Vec<u8>, ClaudeWebError> {
     page.ensure()?;
     page.inject_cookie(session_key)?;
@@ -164,11 +225,21 @@ pub fn json(page: &mut dyn WebPage, path: &str, session_key: &str) -> Result<Vec
     let target = format!("{ORIGIN}{path}");
     for attempt in 1..=MAX_ATTEMPTS {
         match outcome(page.run_script(&target)?.as_deref())? {
-            FetchOutcome::Ok(data) => return Ok(data),
+            FetchOutcome::Ok(data) => {
+                if attempt > 1 {
+                    page.log(LogLevel::Info, format!("claude.ai fetch cleared after {attempt} attempts"));
+                }
+                return Ok(data);
+            }
             FetchOutcome::Challenge => {
                 if attempt == MAX_ATTEMPTS {
+                    page.log(LogLevel::Error, format!("Cloudflare challenge unresolved after {MAX_ATTEMPTS} attempts"));
                     return Err(ClaudeWebError::CloudflareChallenge);
                 }
+                page.log(
+                    LogLevel::Info,
+                    format!("Cloudflare not cleared (attempt {attempt}/{MAX_ATTEMPTS}); waiting {}s", RETRY_DELAY.as_secs()),
+                );
                 page.sleep(RETRY_DELAY);
             }
             FetchOutcome::Auth => return Err(ClaudeWebError::AuthExpired),
@@ -248,6 +319,9 @@ mod tests {
         fn sleep(&mut self, d: Duration) {
             self.calls.push(format!("sleep {}", d.as_secs()));
         }
+        fn log(&mut self, level: LogLevel, line: String) {
+            self.calls.push(format!("{level:?}: {line}"));
+        }
     }
 
     #[test]
@@ -262,12 +336,45 @@ mod tests {
                 "cookie made-up-key",
                 "prime",
                 "fetch https://claude.ai/api/organizations",
+                "Info: Cloudflare not cleared (attempt 1/6); waiting 3s",
                 "sleep 3",
                 "fetch https://claude.ai/api/organizations",
+                "Info: Cloudflare not cleared (attempt 2/6); waiting 3s",
                 "sleep 3",
                 "fetch https://claude.ai/api/organizations",
+                "Info: claude.ai fetch cleared after 3 attempts",
             ]
         );
+    }
+
+    #[test]
+    fn a_second_prime_during_a_load_joins_it_and_the_load_answers_both() {
+        let mut load = PrimeLoad::default();
+        assert_eq!(load.join("first"), Some(1), "the first waiter starts the load");
+        assert_eq!(load.join("second"), None, "the second joins it rather than replace the first");
+        assert_eq!(load.finish(), ["first", "second"]);
+        // Load 1's timeout fires after it ended: nothing to answer.
+        assert!(load.time_out(1).is_empty());
+        // A later load times out on its own timer, not on an earlier one's.
+        assert_eq!(load.join("third"), Some(2));
+        assert!(load.time_out(1).is_empty());
+        assert_eq!(load.time_out(2), ["third"]);
+        assert!(load.finish().is_empty());
+    }
+
+    #[test]
+    fn a_fetch_that_clears_at_once_logs_nothing_and_one_that_never_clears_logs_the_give_up() {
+        let mut page = Page { answers: vec![Ok(Some(env(200, "application/json", "[]")))], calls: vec![] };
+        assert_eq!(json(&mut page, "/x", "k"), Ok(b"[]".to_vec()));
+        assert!(!page.calls.iter().any(|c| c.starts_with("Info") || c.starts_with("Error")));
+
+        let mut page = Page { answers: (0..6).map(|_| Ok(Some(env(0, "", "")))).collect(), calls: vec![] };
+        assert_eq!(json(&mut page, "/x", "k"), Err(ClaudeWebError::CloudflareChallenge));
+        let logs: Vec<&String> = page.calls.iter().filter(|c| c.starts_with("Info") || c.starts_with("Error")).collect();
+        assert_eq!(logs.len(), 6);
+        assert_eq!(logs[4], "Info: Cloudflare not cleared (attempt 5/6); waiting 3s");
+        assert_eq!(logs[5], "Error: Cloudflare challenge unresolved after 6 attempts");
+        assert_eq!(page.calls.last().unwrap(), "Error: Cloudflare challenge unresolved after 6 attempts");
     }
 
     #[test]

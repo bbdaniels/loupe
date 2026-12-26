@@ -57,7 +57,7 @@ impl SleepAssertion {
         let name = NSString::from_str(reason);
         let result = unsafe { IOPMAssertionCreateWithName(bridge(&*kind), LEVEL_ON, bridge(&*name), &mut self.assertion) };
         if result != IO_RETURN_SUCCESS {
-            logger().log(Level::Error, &format!("Display-sleep assertion failed: {result}"));
+            logger().log_public(Level::Error, &format!("Display-sleep assertion failed: {result}"));
             return;
         }
         self.active = true;
@@ -69,7 +69,7 @@ impl SleepAssertion {
         let name = NSString::from_str("LoupeHUD screen cover");
         let result = unsafe { IOPMAssertionDeclareUserActivity(bridge(&*name), USER_ACTIVE_LOCAL, &mut self.activity) };
         if result != IO_RETURN_SUCCESS {
-            logger().log(Level::Error, &format!("DeclareUserActivity failed: {result}"));
+            logger().log_public(Level::Error, &format!("DeclareUserActivity failed: {result}"));
         }
     }
 
@@ -79,7 +79,7 @@ impl SleepAssertion {
         }
         let result = unsafe { IOPMAssertionRelease(self.assertion) };
         if result != IO_RETURN_SUCCESS {
-            logger().log(Level::Error, &format!("Failed to release display-sleep assertion: {result}"));
+            logger().log_public(Level::Error, &format!("Failed to release display-sleep assertion: {result}"));
         }
         // Swift clears the flag even when the release failed.
         self.active = false;

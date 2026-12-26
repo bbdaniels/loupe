@@ -27,7 +27,7 @@ use objc2_foundation::{
 use super::accessibility;
 use super::logger::{Level, Logger};
 use crate::launcher::app::BUNDLE_ID;
-use crate::launcher::app_index::{DisplayNames, RunningApp};
+use crate::launcher::app_index::{observe_then_fire, DisplayNames, RunningApp};
 use crate::launcher::snap_layout::{Rect, Screen};
 use crate::launcher::snapper::{SnapSystem, MAGNET};
 use crate::launcher::window_mover::Window;
@@ -140,19 +140,26 @@ impl Drop for Observers {
 }
 
 /// The workspace's launch and quit notifications (AppIndex and Snapper
-/// both observe them): `on_change` runs after each.
+/// both observe them): `on_change` runs once when the watch starts, as
+/// both Swift callers do, and after each.
 pub struct RunningWatch {
     _observers: Observers,
 }
 
 impl RunningWatch {
     pub fn start(on_change: impl Fn() + Clone + 'static) -> Self {
-        let mut o = Observers::new(NSWorkspace::sharedWorkspace().notificationCenter());
-        unsafe {
-            o.add(NSWorkspaceDidLaunchApplicationNotification, None, on_change.clone());
-            o.add(NSWorkspaceDidTerminateApplicationNotification, None, on_change);
-        }
-        Self { _observers: o }
+        let observers = observe_then_fire(
+            |f| {
+                let mut o = Observers::new(NSWorkspace::sharedWorkspace().notificationCenter());
+                unsafe {
+                    o.add(NSWorkspaceDidLaunchApplicationNotification, None, f.clone());
+                    o.add(NSWorkspaceDidTerminateApplicationNotification, None, f);
+                }
+                o
+            },
+            on_change,
+        );
+        Self { _observers: observers }
     }
 }
 
@@ -202,7 +209,7 @@ impl SpotlightApps {
             o.add(name, Some(&query), move || f(result_paths(&q)));
         }
         if !query.startQuery() {
-            Logger::new(BUNDLE_ID, "Index").log(Level::Error, "the Spotlight query did not start");
+            Logger::new(BUNDLE_ID, "Index").log_public(Level::Error, "the Spotlight query did not start");
         }
         Self { query, _observers: o }
     }

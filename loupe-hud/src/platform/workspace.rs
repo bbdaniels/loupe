@@ -56,17 +56,17 @@ impl Workspace for AppKitWorkspace {
         let done = RcBlock::new(|_app: *mut NSRunningApplication, error: *mut NSError| {
             if let Some(error) = unsafe { error.as_ref() } {
                 Logger::new("com.bbdaniels.loupe.hud", "WezTerm")
-                    .log(Level::Error, &format!("WezTerm did not open: {}", error.localizedDescription()));
+                    .log_public(Level::Error, &format!("WezTerm did not open: {}", error.localizedDescription()));
             }
         });
         NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(&url, &config, Some(&done));
         true
     }
 
-    fn open(&self, url_or_path: &str) {
-        if let Some(url) = url_for(url_or_path) {
-            NSWorkspace::sharedWorkspace().openURL(&url);
-        }
+    fn open(&self, url_or_path: &str) -> bool {
+        let Some(url) = url_for(url_or_path) else { return false };
+        NSWorkspace::sharedWorkspace().openURL(&url);
+        true
     }
 
     /// A warning alert, run modally on the main thread; the caller waits

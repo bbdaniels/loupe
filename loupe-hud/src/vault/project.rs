@@ -191,6 +191,26 @@ pub mod watch {
     /// kFSEventStreamEventFlagItemIsDir.
     pub const ITEM_IS_DIR: u32 = 0x20000;
 
+    /// `URL.path` of a file URL made from `path`: every trailing slash
+    /// dropped, the root "/" kept. The vault is a URL in Swift, so this is
+    /// the string its watch hands FSEvents and `realpath`.
+    pub fn url_path(path: &str) -> &str {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() && path.starts_with('/') {
+            "/"
+        } else {
+            trimmed
+        }
+    }
+
+    /// The root batches are compared against (`watchedRoot`):
+    /// `realpath(vault.path)`, since FSEvents reports real paths, or
+    /// `vault.path` itself when it does not resolve.
+    pub fn watched_root(vault: &str, realpath: impl FnOnce(&str) -> Option<String>) -> String {
+        let path = url_path(vault);
+        realpath(path).unwrap_or_else(|| path.to_string())
+    }
+
     /// `vault` is the watched root as FSEvents reports it. `flags[i]` is the
     /// event of `paths[i]`; a path with no flag counts as a folder.
     pub fn needs_rescan(paths: &[String], flags: &[u32], vault: &str) -> bool {
@@ -288,6 +308,28 @@ mod tests {
         assert!(watch::needs_rescan(&p("/Old Name"), &[0x20800], &format!("{vault}/")));
         assert!(watch::needs_rescan(&p("/Gone"), &[0x20200], vault));
         assert!(watch::needs_rescan(&[format!("{vault}/log.md"), format!("{vault}/Loupe")], &[0x11000, 0x20100], vault));
+    }
+
+    #[test]
+    fn an_unresolvable_vault_with_trailing_slashes_is_watched_as_its_url_path() {
+        let vault = "/Users/b/Projects/obsidian";
+        let unresolved = |_: &str| None;
+        for given in [vault.to_string(), format!("{vault}/"), format!("{vault}//")] {
+            let root = watch::watched_root(&given, unresolved);
+            assert_eq!(root, vault, "{given}");
+            assert!(watch::needs_rescan(&[format!("{vault}/Loupe")], &[0x20800], &root), "{given}");
+        }
+        // Before the fix two trailing slashes left "{vault}/" after
+        // needs_rescan's one strip, and nothing under the vault matched.
+        assert!(!watch::needs_rescan(&[format!("{vault}/Loupe")], &[0x20800], &format!("{vault}//")));
+        assert_eq!(watch::url_path("/"), "/");
+        assert_eq!(watch::url_path("//"), "/");
+        // realpath is given the URL path, and its answer wins.
+        let root = watch::watched_root("/link/vault/", |p| {
+            assert_eq!(p, "/link/vault");
+            Some("/real/vault".into())
+        });
+        assert_eq!(root, "/real/vault");
     }
 
     #[test]

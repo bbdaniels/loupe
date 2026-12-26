@@ -74,7 +74,7 @@ impl PermissionCheck for SystemPermissions {
 /// `PermissionReport.log(subsystem:)`: the line, under category
 /// Permissions at notice level, its value public.
 pub fn log_permission_report(subsystem: &str) {
-    Logger::new(subsystem, permission_report::CATEGORY).log(Level::Notice, &permission_report::line(&SystemPermissions));
+    Logger::new(subsystem, permission_report::CATEGORY).log_public(Level::Notice, &permission_report::line(&SystemPermissions));
 }
 
 // MARK: - AXValue

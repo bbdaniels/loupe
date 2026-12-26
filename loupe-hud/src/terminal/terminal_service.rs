@@ -240,8 +240,9 @@ mod tests {
         fn activate_loupe(&self) -> bool {
             true
         }
-        fn open(&self, url_or_path: &str) {
+        fn open(&self, url_or_path: &str) -> bool {
             self.0.lock().unwrap().push(url_or_path.into());
+            true
         }
         fn alert(&self, _: &str, _: &str) {}
     }

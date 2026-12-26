@@ -18,7 +18,7 @@
 //! Swift's `os.Logger` lines are not ported.
 
 use super::arc_cookie::ArcCookieSource;
-use super::claude_web::{self, ClaudeWebError, WebPage};
+use super::claude_web::ClaudeWebError;
 use super::secrets_vault::{Key, SecretsVault};
 use super::usage_models::{input, object, required, string, CachedUsage, DecodeError, UsageResponse};
 use std::path::{Path, PathBuf};
@@ -130,14 +130,12 @@ pub fn usage_from(data: &[u8]) -> Result<UsageResponse, FetchError> {
 }
 
 /// claude.ai's JSON API, as `ClaudeWebFetcher.shared.json(path:sessionKey:)`.
+/// The real one is `platform::claude_web::ClaudeWebFetcher`, which holds
+/// the `userInitiated` activity around [`super::claude_web::json`]. A bare
+/// [`super::claude_web::WebPage`] is deliberately not a fetcher, so no
+/// caller can reach the web view without that activity.
 pub trait UsageFetcher {
     fn json(&mut self, path: &str, session_key: &str) -> Result<Vec<u8>, ClaudeWebError>;
-}
-
-impl<P: WebPage> UsageFetcher for P {
-    fn json(&mut self, path: &str, session_key: &str) -> Result<Vec<u8>, ClaudeWebError> {
-        claude_web::json(self, path, session_key)
-    }
 }
 
 /// The cookie's place in the secrets vault.
@@ -391,6 +389,48 @@ mod tests {
             self.calls.push((key.into(), path.into()));
             self.answers.get(&(key.into(), path.into())).cloned().unwrap_or(Err(ClaudeWebError::HttpError(404)))
         }
+    }
+
+    /// A web page that answers nothing, to ask the trait system about.
+    struct BarePage;
+
+    impl crate::account::claude_web::WebPage for BarePage {
+        fn ensure(&mut self) -> Result<(), ClaudeWebError> {
+            Ok(())
+        }
+        fn inject_cookie(&mut self, _: &str) -> Result<(), ClaudeWebError> {
+            Ok(())
+        }
+        fn prime(&mut self) -> Result<(), ClaudeWebError> {
+            Ok(())
+        }
+        fn run_script(&mut self, _: &str) -> Result<Option<String>, ClaudeWebError> {
+            Ok(None)
+        }
+        fn sleep(&mut self, _: std::time::Duration) {}
+        fn log(&mut self, _: crate::account::claude_web::LogLevel, _: String) {}
+    }
+
+    #[test]
+    fn a_bare_web_page_is_not_a_usage_fetcher_so_no_caller_skips_the_fetcher() {
+        // An inherent method bounded on UsageFetcher wins over the trait
+        // fallback exactly when the type is a UsageFetcher.
+        struct Probe<T>(std::marker::PhantomData<T>);
+        trait Fallback {
+            fn is_fetcher(&self) -> bool {
+                false
+            }
+        }
+        impl<T> Fallback for Probe<T> {}
+        impl<T: UsageFetcher> Probe<T> {
+            #[allow(dead_code)]
+            fn is_fetcher(&self) -> bool {
+                true
+            }
+        }
+        assert!(Probe::<Fetcher>(std::marker::PhantomData).is_fetcher());
+        assert!(!Probe::<BarePage>(std::marker::PhantomData).is_fetcher());
+        let _ = crate::account::claude_web::json(&mut BarePage, "/x", "made-up-key");
     }
 
     fn temp_cache(name: &str) -> PathBuf {

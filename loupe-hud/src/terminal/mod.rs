@@ -71,8 +71,11 @@ pub trait Workspace: Send + Sync {
     /// `WezTerm.activateApp`: open Loupe and bring it forward; false when it
     /// is not installed.
     fn activate_loupe(&self) -> bool;
-    /// `NSWorkspace.shared.open(url)` for a URL or a file path.
-    fn open(&self, url_or_path: &str);
+    /// `NSWorkspace.shared.open(url)` for a URL or a file path. False only
+    /// when the string is not a URL Foundation can read (Swift's
+    /// `URL(string:)` gave nil, so it never reached `open`); whether the
+    /// open itself worked is not reported, as Swift ignores it.
+    fn open(&self, url_or_path: &str) -> bool;
     /// `NSAlert` with a title and its text.
     fn alert(&self, title: &str, text: &str);
     /// AgentsService's `linkAlert`: the same alert, with the app activated

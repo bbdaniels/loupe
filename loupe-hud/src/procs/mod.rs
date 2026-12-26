@@ -58,6 +58,19 @@ pub(crate) fn json_f64(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 
+/// An NSNumber (a CFBoolean is one) read as Swift's `as? Bool` reads it:
+/// only a value of exactly 1 or 0 bridges, to true or false. `value` is
+/// the number's `doubleValue`.
+pub(crate) fn number_as_bool(value: f64) -> Option<bool> {
+    if value == 1.0 {
+        Some(true)
+    } else if value == 0.0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// `as? String`.
 pub(crate) fn json_str(v: &Value) -> Option<&str> {
     v.as_str()
@@ -166,6 +179,16 @@ pub(crate) fn json_decoder_input(data: &[u8]) -> Option<std::borrow::Cow<'_, [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_is_a_bool_only_when_it_is_exactly_one_or_zero() {
+        assert_eq!(number_as_bool(1.0), Some(true));
+        assert_eq!(number_as_bool(0.0), Some(false));
+        assert_eq!(number_as_bool(-0.0), Some(false));
+        for v in [2.0, -1.0, 0.5, f64::NAN, f64::INFINITY] {
+            assert_eq!(number_as_bool(v), None, "{v}");
+        }
+    }
 
     fn utf16(s: &str, big: bool) -> Vec<u8> {
         s.encode_utf16().flat_map(|u| if big { u.to_be_bytes() } else { u.to_le_bytes() }).collect()

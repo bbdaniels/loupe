@@ -5,7 +5,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::AnyThread;
-use objc2_foundation::{NSData, NSNumber, NSString, NSUserDefaults};
+use objc2_foundation::{NSData, NSString, NSUserDefaults};
 
 pub struct UserDefaults {
     inner: Retained<NSUserDefaults>,
@@ -33,18 +33,9 @@ impl UserDefaults {
     }
 }
 
-/// `object as? Bool`: a Boolean, or a number that is exactly 0 or 1 (an
-/// NSNumber bridges to Bool only then); anything else is None.
+/// `object as? Bool`: see [`super::cf::object_as_bool`].
 fn as_bool(object: Retained<AnyObject>) -> Option<bool> {
-    let n = object.downcast::<NSNumber>().ok()?;
-    let v = n.doubleValue();
-    if v == 1.0 {
-        Some(true)
-    } else if v == 0.0 {
-        Some(false)
-    } else {
-        None
-    }
+    super::cf::object_as_bool(&object)
 }
 
 impl crate::vault::access::Defaults for UserDefaults {

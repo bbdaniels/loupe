@@ -242,8 +242,41 @@ impl AppIndex {
     }
 }
 
+/// The order `AppIndex.start()` and `Snapper.init` keep: observe the
+/// workspace's launches and quits first, then run `on_change` once at
+/// once, so the state is right before the first notification and a launch
+/// between the two is not missed. `observe` registers its argument and
+/// returns what keeps the observers alive.
+pub fn observe_then_fire<F: Fn() + Clone, W>(observe: impl FnOnce(F) -> W, on_change: F) -> W {
+    let watch = observe(on_change.clone());
+    on_change();
+    watch
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_running_watch_observes_first_and_then_fires_once_at_once() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let log = Rc::new(RefCell::new(Vec::<&str>::new()));
+        let on_change = {
+            let log = log.clone();
+            move || log.borrow_mut().push("fired")
+        };
+        let watch = super::observe_then_fire(
+            |f| {
+                log.borrow_mut().push("observing");
+                f
+            },
+            on_change,
+        );
+        assert_eq!(*log.borrow(), ["observing", "fired"]);
+        // What was registered is the same callback a notification runs.
+        watch();
+        assert_eq!(*log.borrow(), ["observing", "fired", "fired"]);
+    }
+
     use super::*;
     use std::collections::HashMap;
 

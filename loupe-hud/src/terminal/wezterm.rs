@@ -902,7 +902,9 @@ mod tests {
             *self.activations.lock().unwrap() += 1;
             true
         }
-        fn open(&self, _url_or_path: &str) {}
+        fn open(&self, _url_or_path: &str) -> bool {
+            true
+        }
         fn alert(&self, _title: &str, _text: &str) {}
     }
 

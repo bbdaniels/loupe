@@ -1006,10 +1006,13 @@ impl AgentsService {
             return wezterm::open(self.deps.cli.clone(), self.deps.workspace.clone(), title, argv, dir, find);
         }
         if let Some(url) = &a.remote_control_url {
-            self.deps.workspace.open(url);
-            return true;
+            if self.deps.workspace.open(url) {
+                return true;
+            }
         }
-        if a.has_daemon_job() {
+        // A link Foundation cannot read was no URL in Swift, so the row had
+        // no Remote Control link and opened as a daemon job does.
+        if a.has_daemon_job() || a.remote_control_url.is_some() {
             if let Some(d) = &dir {
                 super::terminal_service::pre_trust_folder(d, home);
             }
@@ -1542,8 +1545,72 @@ mod tests {
         fn activate_loupe(&self) -> bool {
             false
         }
-        fn open(&self, _url_or_path: &str) {}
+        fn open(&self, _url_or_path: &str) -> bool {
+            true
+        }
         fn alert(&self, _title: &str, _text: &str) {}
+    }
+
+    /// A workspace that reads only the links in `readable`, and records
+    /// what it opened.
+    struct LinkWorkspace {
+        readable: Vec<&'static str>,
+        opened: Mutex<Vec<String>>,
+    }
+
+    impl Workspace for LinkWorkspace {
+        fn activate_loupe(&self) -> bool {
+            false
+        }
+        fn open(&self, url_or_path: &str) -> bool {
+            if !self.readable.contains(&url_or_path) {
+                return false;
+            }
+            self.opened.lock().unwrap().push(url_or_path.into());
+            true
+        }
+        fn alert(&self, _title: &str, _text: &str) {}
+    }
+
+    /// Loupe is not installed, so a daemon job cannot open.
+    struct NoLoupe;
+
+    impl WezTermCli for NoLoupe {
+        fn is_installed(&self) -> bool {
+            false
+        }
+        fn run(&self, _args: &[String]) -> Option<Vec<u8>> {
+            None
+        }
+        fn run_input(&self, _args: &[String], _input: &[u8]) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_phone_link_opens_in_the_browser_and_one_foundation_cannot_read_opens_as_a_daemon_job() {
+        let home = TempDir::new("link-open");
+        let workspace = Arc::new(LinkWorkspace { readable: vec!["https://claude.ai/code/b1"], opened: Mutex::new(vec![]) });
+        let service = AgentsService::new(AgentsDeps {
+            home: home.str(),
+            cli: Arc::new(NoLoupe),
+            workspace: workspace.clone(),
+            programs: Arc::new(FakeGate(Err("none".into()), Mutex::new(vec![]))),
+            gate_live: GateLive::new(Arc::new(NoGate)),
+            host_procs: HostProcs::new(Arc::new(NoGate), home.str()),
+            process_table: Arc::new(ProcessTable::default),
+            loupe_launch: Arc::new(|| None),
+        });
+        let mut phone = agent("p1");
+        phone.remote_control_url = Some("https://claude.ai/code/b1".into());
+        assert!(service.open(&phone));
+        assert_eq!(*workspace.opened.lock().unwrap(), ["https://claude.ai/code/b1"]);
+
+        // Unreadable: Swift's row had no URL, so it took the daemon job's
+        // way, which fails here since Loupe is not installed.
+        phone.remote_control_url = Some("https://claude.ai/code/[unreadable".into());
+        assert!(!service.open(&phone));
+        assert_eq!(workspace.opened.lock().unwrap().len(), 1);
     }
 
     #[test]

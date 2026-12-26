@@ -76,9 +76,12 @@ impl Logger {
         unsafe { loupe_os_log_write(self.log, level.os_log_type(), (privacy == Privacy::Public) as i32, m.as_ptr()) }
     }
 
-    /// A line whose text is public, as most of the helpers' lines mark
-    /// their values.
-    pub fn log(&self, level: Level, message: &str) {
+    /// A line shown in full. Named for its privacy so a caller cannot write
+    /// a private value publicly by default: use it only when Swift's line
+    /// is literal text, or every value in it is a number or is marked
+    /// `privacy: .public`; otherwise [`Logger::write`] with
+    /// [`Privacy::Private`].
+    pub fn log_public(&self, level: Level, message: &str) {
         self.write(level, Privacy::Public, message)
     }
 }

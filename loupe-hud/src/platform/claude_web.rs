@@ -11,7 +11,7 @@
 //! on the main thread it fails with [`ClaudeWebError::WebKit`] rather than
 //! wait on a completion that only the main thread could deliver.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ use objc2_web_kit::{
 use super::logger::{Level, Logger};
 use super::main_thread;
 use crate::account::claude_web::{
-    self, ClaudeWebError, WebPage, COOKIE_DOMAIN, COOKIE_LIFETIME, COOKIE_NAME, FETCH_SCRIPT, MAX_ATTEMPTS,
+    self, ClaudeWebError, LogLevel, PrimeLoad, WebPage, COOKIE_DOMAIN, COOKIE_LIFETIME, COOKIE_NAME, FETCH_SCRIPT,
     OFFSCREEN_ORIGIN, ORIGIN, PANEL_SIZE, PRIME_ACCEPT, PRIME_TIMEOUT, USER_AGENT,
 };
 use crate::account::usage_service::UsageFetcher;
@@ -57,16 +57,12 @@ struct Page {
     panel: Retained<NSPanel>,
     _delegate: Retained<Delegate>,
     primed: bool,
-    /// Swift's `loadContinuation`.
-    load: Option<mpsc::Sender<LoadResult>>,
-    /// Stands in for cancelling Swift's `loadTimeoutWork`: a timeout acts
-    /// only on the load it was scheduled for.
-    load_generation: u64,
+    /// Swift's `loadContinuation` and `loadTimeoutWork`, joinable.
+    load: PrimeLoad<mpsc::Sender<LoadResult>>,
 }
 
 thread_local! {
     static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-    static GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
 define_class!(
@@ -128,11 +124,15 @@ fn enforce_offscreen() {
     })
 }
 
-fn resume_load(result: LoadResult) {
-    let waiter = PAGE.with_borrow_mut(|page| page.as_mut().and_then(|p| p.load.take()));
-    if let Some(w) = waiter {
-        let _ = w.send(result);
+fn answer(waiters: Vec<mpsc::Sender<LoadResult>>, result: LoadResult) {
+    for w in waiters {
+        let _ = w.send(result.clone());
     }
+}
+
+fn resume_load(result: LoadResult) {
+    let waiters = PAGE.with_borrow_mut(|page| page.as_mut().map(|p| p.load.finish()).unwrap_or_default());
+    answer(waiters, result);
 }
 
 /// `ensureWebView()`.
@@ -183,9 +183,9 @@ fn ensure_on_main(mtm: MainThreadMarker) {
     panel.setFrameOrigin(offscreen());
     panel.orderBack(None);
     PAGE.with_borrow_mut(|p| {
-        *p = Some(Page { web_view, panel, _delegate: delegate, primed: false, load: None, load_generation: 0 })
+        *p = Some(Page { web_view, panel, _delegate: delegate, primed: false, load: PrimeLoad::default() })
     });
-    logger().log(Level::Info, "Hidden WKWebView created for claude.ai fetches");
+    logger().log_public(Level::Info, "Hidden WKWebView created for claude.ai fetches");
 }
 
 fn off_main() -> Result<(), ClaudeWebError> {
@@ -200,12 +200,9 @@ fn answered<T>(rx: mpsc::Receiver<Result<T, ClaudeWebError>>) -> Result<T, Claud
     rx.recv().unwrap_or(Err(ClaudeWebError::NoContext))
 }
 
-/// The real [`WebPage`]. `attempts` counts the script runs of the current
-/// fetch, for the log lines Swift writes inside its retry loop.
+/// The real [`WebPage`].
 #[derive(Debug, Default)]
-pub struct WebKitPage {
-    attempts: u32,
-}
+pub struct WebKitPage;
 
 impl WebPage for WebKitPage {
     fn ensure(&mut self) -> Result<(), ClaudeWebError> {
@@ -259,19 +256,14 @@ impl WebPage for WebKitPage {
                     .ok_or(ClaudeWebError::NoContext)?;
                 let request = NSMutableURLRequest::requestWithURL(&url);
                 request.setValue_forHTTPHeaderField(Some(&NSString::from_str(PRIME_ACCEPT)), &NSString::from_str("Accept"));
-                let generation = GENERATION.get() + 1;
-                GENERATION.set(generation);
-                page.load = Some(tx);
-                page.load_generation = generation;
+                // A load already in flight answers this fetch too.
+                let Some(generation) = page.load.join(tx) else { return Ok(true) };
                 main_thread::post_after(
                     PRIME_TIMEOUT.as_secs_f64(),
                     Box::new(move || {
-                        let waiter = PAGE.with_borrow_mut(|p| {
-                            p.as_mut().filter(|p| p.load_generation == generation).and_then(|p| p.load.take())
-                        });
-                        if let Some(w) = waiter {
-                            let _ = w.send(Err(ClaudeWebError::Timeout));
-                        }
+                        let waiters =
+                            PAGE.with_borrow_mut(|p| p.as_mut().map(|p| p.load.time_out(generation)).unwrap_or_default());
+                        answer(waiters, Err(ClaudeWebError::Timeout));
                     }),
                 );
                 unsafe { page.web_view.loadRequest(&request) };
@@ -288,7 +280,6 @@ impl WebPage for WebKitPage {
 
     fn run_script(&mut self, target: &str) -> Result<Option<String>, ClaudeWebError> {
         off_main()?;
-        self.attempts += 1;
         let target = target.to_owned();
         let (tx, rx) = mpsc::channel::<Result<Option<String>, ClaudeWebError>>();
         main_thread::sync(move |mtm| {
@@ -321,11 +312,15 @@ impl WebPage for WebKitPage {
     }
 
     fn sleep(&mut self, d: Duration) {
-        logger().log(
-            Level::Info,
-            &format!("Cloudflare not cleared (attempt {}/{MAX_ATTEMPTS}); waiting {}s", self.attempts, d.as_secs()),
-        );
         std::thread::sleep(d);
+    }
+
+    fn log(&mut self, level: LogLevel, line: String) {
+        let level = match level {
+            LogLevel::Info => Level::Info,
+            LogLevel::Error => Level::Error,
+        };
+        logger().log_public(level, &line);
     }
 }
 
@@ -342,17 +337,7 @@ impl UsageFetcher for ClaudeWebFetcher {
         let info = NSProcessInfo::processInfo();
         let activity =
             info.beginActivityWithOptions_reason(NSActivityOptions::UserInitiated, &NSString::from_str("claude.ai usage fetch"));
-        self.page.attempts = 0;
         let result = claude_web::json(&mut self.page, path, session_key);
-        match &result {
-            Ok(_) if self.page.attempts > 1 => {
-                logger().log(Level::Info, &format!("claude.ai fetch cleared after {} attempts", self.page.attempts))
-            }
-            Err(ClaudeWebError::CloudflareChallenge) => {
-                logger().log(Level::Error, &format!("Cloudflare challenge unresolved after {MAX_ATTEMPTS} attempts"))
-            }
-            _ => {}
-        }
         unsafe { info.endActivity(&activity) };
         result
     }
