@@ -64,14 +64,18 @@
 #
 # Checked on the iMac (2026-12-26): `cargo test -p loupe-hud` runs this on
 # made-up binaries and checks the layout and every property list
-# (tests/make_bundles.rs); the documented run on real binaries is
-#   loupe-hud/bundle/make-bundles.sh /data/loupe-try/bin-46befa2b8 /tmp/loupe-bundles
+# (tests/make_bundles.rs); the documented run on real binaries, both cross
+# built (debug) for aarch64-apple-darwin at 5051d02ba, so the HUD binary
+# holds slice B1's loader of Contents/Resources (it names LoupeLogo, which
+# the earlier bin-46befa2b8 binary does not), is
+#   loupe-hud/bundle/make-bundles.sh /data/loupe-try/bin-5051d02ba /tmp/loupe-bundles
 #   python3 -I -c 'import plistlib,sys; [plistlib.load(open(p,"rb")) for p in sys.argv[1:]]' \
 #     /tmp/loupe-bundles/*.app/Contents/Info.plist
-# which exits 3, as that folder predates the loupe-launcher binary, and
-# makes LoupeHUD.app alone. With that folder's loupe-hud and a loupe-launcher
-# cross built from aarch64-apple-darwin in one folder it exits 0 and makes
-# both (run on 2026-12-26: 18 and 12 keys, both Mach-O arm64 executables).
+# which exits 0 and makes both bundles: Info.plists of 18 and 12 keys,
+# entitlements of 4, both executables Mach-O arm64, the HUD's a byte copy
+# of the binary, and 14 files in its Resources. Rerun into the same output
+# folder from a binaries folder holding loupe-hud alone, it exits 3 and
+# leaves LoupeHUD.app alone, the earlier Loupe Launcher.app removed.
 # What a Mac alone can show is unproven here: that LaunchServices reads the
 # bundles as the Swift ones (the agent app, the loupe: scheme, the
 # .loupeedit type), that NSImage loads the PNG files at each scale, that
