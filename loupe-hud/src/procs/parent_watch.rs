@@ -25,7 +25,7 @@ pub fn parent_pid(environment: &HashMap<String, String>) -> Option<i32> {
 }
 
 /// `CharacterSet.whitespaces`: Unicode general category Zs and the tab.
-fn is_swift_whitespace(c: char) -> bool {
+pub(crate) fn is_swift_whitespace(c: char) -> bool {
     matches!(
         c,
         '\t' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'

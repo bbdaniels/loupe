@@ -25,6 +25,11 @@ mod askbox;
 // panel.
 #[allow(dead_code)]
 mod account;
+// System services: Remote Control, menu bar hiding, screen cover, hotkeys and
+// the panel rules (slice S7), ported and tested ahead of the panel; only the
+// `--remote-control on|off|status` command is wired in.
+#[allow(dead_code)]
+mod system;
 #[cfg(target_os = "macos")]
 mod ui;
 
@@ -73,6 +78,10 @@ fn parse_args() -> Args {
 
 #[cfg(target_os = "macos")]
 fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(c) = system::launch::cli_command(&argv) {
+        std::process::exit(system::launch::run_cli_command(&c));
+    }
     let args = parse_args();
     if args.selftest {
         std::process::exit(ui::selftest(&args.path));
@@ -82,6 +91,10 @@ fn main() {
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(c) = system::launch::cli_command(&argv) {
+        std::process::exit(system::launch::run_cli_command(&c));
+    }
     let args = parse_args();
     // Off macOS there is no panel; print what the panel would list.
     match lights::read(&args.path) {

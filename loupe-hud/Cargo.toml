@@ -6,6 +6,9 @@ publish = false
 description = "LoupeHUD rebuilt in Rust: a separate program on AppKit through objc2 (in progress; the Swift helper stays in use until full parity)"
 
 [dependencies]
+# The Remote Control launchd agent: PropertyListSerialization (XML) to write its
+# definition and NSDictionary(contentsOf:) (XML or binary) to compare it.
+plist.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # kill (signals and the liveness check), access (is the claude binary

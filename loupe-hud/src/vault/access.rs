@@ -95,6 +95,10 @@ pub(crate) fn standardized(path: &str) -> String {
 pub trait Defaults {
     /// `bool(forKey:)`: false when the key is unset.
     fn bool(&self, key: &str) -> bool;
+    /// `object(forKey:) as? Bool`: None when the key is unset or holds no
+    /// Boolean, so a caller can default an absent key to true (slice S7's
+    /// `hideOtherMenuBarItems` and `coverRequireAuth`).
+    fn bool_object(&self, key: &str) -> Option<bool>;
     fn set_bool(&mut self, key: &str, value: bool);
     fn data(&self, key: &str) -> Option<Vec<u8>>;
     fn set_data(&mut self, key: &str, value: Vec<u8>);
@@ -117,6 +121,9 @@ pub struct MemoryDefaults {
 impl Defaults for MemoryDefaults {
     fn bool(&self, key: &str) -> bool {
         self.bools.get(key).copied().unwrap_or(false)
+    }
+    fn bool_object(&self, key: &str) -> Option<bool> {
+        self.bools.get(key).copied()
     }
     fn set_bool(&mut self, key: &str, value: bool) {
         self.data.remove(key);

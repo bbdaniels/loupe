@@ -498,6 +498,9 @@ mod tests {
         fn bool(&self, key: &str) -> bool {
             self.0.lock().unwrap().bool(key)
         }
+        fn bool_object(&self, key: &str) -> Option<bool> {
+            self.0.lock().unwrap().bool_object(key)
+        }
         fn set_bool(&mut self, key: &str, value: bool) {
             self.0.lock().unwrap().set_bool(key, value)
         }
