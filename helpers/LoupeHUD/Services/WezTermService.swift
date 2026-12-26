@@ -57,6 +57,20 @@ enum WezTerm {
         try? JSONDecoder().decode([Pane].self, from: data)
     }
 
+    /// Each tab's number as the tab bar shows it: its place in its window,
+    /// from 1, in the order `wezterm cli list` gives the tabs, which is the
+    /// bar's. The HUD prints it on the session's line, so the line and the
+    /// tab can be matched before one is closed (Ben, 2026-12-26).
+    static func tabNumbers(_ panes: [Pane]) -> [Int: Int] {
+        var count: [Int: Int] = [:]
+        var out: [Int: Int] = [:]
+        for p in panes where out[p.tabId] == nil {
+            count[p.windowId, default: 0] += 1
+            out[p.tabId] = count[p.windowId]
+        }
+        return out
+    }
+
     /// "/dev/ttys003" as ps prints it: "ttys003".
     static func psTTY(_ ttyName: String) -> String {
         ttyName.hasPrefix("/dev/") ? String(ttyName.dropFirst(5)) : ttyName
@@ -202,12 +216,17 @@ enum WezTerm {
     static let paintCommand = "/usr/bin/python3 ~/.config/wezterm/sessions.py --paint \"$PWD\" 2>/dev/null; "
 
     /// One tab's dot as LoupeHUD lights it: the WezTerm pane, its tab's
-    /// title, the session's `SessionLight` and working directory.
+    /// title, the session's `SessionLight` and working directory, and the
+    /// name of the row the panel files the session under (`project`: a
+    /// project's folder, or "General"; nil until the session is filed), which
+    /// the tab shows as its name (Ben, 2026-12-26: "the tab should always
+    /// show the project name").
     struct TabLight: Equatable {
         let paneId: Int
         let tabTitle: String
         let light: SessionLight
         let cwd: String
+        var project: String? = nil
     }
 
     /// The lights file the WezTerm config reads (bbdaniels/personal
@@ -217,7 +236,9 @@ enum WezTerm {
     /// stopped writing from a current one.
     static func lightsJSON(_ tabs: [TabLight], at: Date) -> Data {
         let rows: [[String: Any]] = tabs.sorted { $0.paneId < $1.paneId }.map {
-            ["pane": $0.paneId, "tab": $0.tabTitle, "light": $0.light.name, "cwd": $0.cwd]
+            var row: [String: Any] = ["pane": $0.paneId, "tab": $0.tabTitle, "light": $0.light.name, "cwd": $0.cwd]
+            if let project = $0.project { row["project"] = project }
+            return row
         }
         let obj: [String: Any] = ["at": Int(at.timeIntervalSince1970), "tabs": rows]
         return (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data()

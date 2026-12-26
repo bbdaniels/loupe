@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import os
 
 private let logger = Logger(subsystem: "com.bbdaniels.loupe.hud", category: "AppState")
@@ -20,6 +21,7 @@ class AppState: ObservableObject {
     /// The session box's session: what was asked and answered, and the
     /// sending (the box and the Ask tab share it).
     let askSession = AskSession()
+    private var tabNames: AnyCancellable?
 
     init() {
         self.screenCoverService = ScreenCoverService(agents: agentsService)
@@ -47,6 +49,31 @@ class AppState: ObservableObject {
         vaultProjectService.start(vaultPath: vaultURL)
         Task { await vaultManager.ensureDailyNote(for: Date(), projects: vaultProjectService) }
         sessionHistoryService.vaultProjects = vaultProjectService
+
+        // Each tab is named for the project the panel files its session
+        // under (`WezTerm.TabLight.project`). The filing is primed here, not
+        // only while the Projects tab is shown, so a tab has its name with
+        // the panel hidden: again whenever the roster's sessions, the claims,
+        // the transcript tallies or the vault's claims change.
+        agentsService.tabProject = { [weak vaultProjectService] a in
+            vaultProjectService?.tabProject(forSession: a.sessionId, cwd: a.cwd)
+        }
+        tabNames = agentsService.$agents
+            .map { agents -> Int in
+                var h = Hasher()
+                h.combine(Set(agents.map { "\($0.sessionId ?? "")\u{0}\($0.cwd)" }))
+                h.combine(SessionFiling.claimsSignature())
+                return h.finalize()
+            }
+            .removeDuplicates()
+            .combineLatest(vaultProjectService.$filingGeneration, sessionHistoryService.$transcriptCwdGeneration)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                Task { @MainActor in
+                    await self.vaultProjectService.primeLive(
+                        self.agentsService.agents, cwdCounts: self.sessionHistoryService.transcriptCwdCounts)
+                }
+            }
         sessionHistoryService.liveSessionIds = { [weak agentsService] in
             Set(agentsService?.agents.filter(\.isAlive).compactMap(\.sessionId) ?? [])
         }

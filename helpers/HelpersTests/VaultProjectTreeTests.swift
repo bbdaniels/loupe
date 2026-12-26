@@ -20,6 +20,18 @@ final class VaultProjectTreeTests: XCTestCase {
 
     func day(_ n: Int) -> Date { Date(timeIntervalSince1970: Double(n) * 86_400) }
 
+    // MARK: The dropdown
+
+    /// A folded family still lists a child with something running, so a
+    /// session is never hidden; an open one lists every child.
+    func testAFoldedFamilyKeepsItsBusyChildren() {
+        let kids = [project("A"), project("B"), project("C")]
+        let busy: (VaultProject) -> Bool = { $0.name == "B" }
+        XCTAssertEqual(ProjectTree.Node.shownChildren(kids, open: false, busy: busy).map(\.name), ["B"])
+        XCTAssertEqual(ProjectTree.Node.shownChildren(kids, open: true, busy: busy).map(\.name), ["A", "B", "C"])
+        XCTAssertEqual(ProjectTree.Node.shownChildren(kids, open: false, busy: { _ in false }), [])
+    }
+
     // MARK: Frontmatter
 
     func testParentIsReadFromTasksFrontmatter() {

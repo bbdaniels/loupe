@@ -61,7 +61,12 @@ final class AgentsService: ObservableObject {
 
     /// The last scan, when it was made, and whether Loupe answered it with
     /// a window: at least one pane.
-    private var attachCache: (map: [String: AttachInfo], at: Date, windowed: Bool)?
+    private var attachCache: (map: [String: AttachInfo], numbers: [Int: Int], at: Date, windowed: Bool)?
+
+    /// The row of the Projects tab a session is filed under, for its tab's
+    /// name (`WezTerm.TabLight.project`); set by `AppState`, which also keeps
+    /// the filing primed (`VaultProjectService.tabProject`).
+    var tabProject: ((AgentSession) -> String?)?
 
     private func attachScan() -> [String: AttachInfo] {
         if let c = attachCache, Date().timeIntervalSince(c.at) < 5 {
@@ -69,7 +74,7 @@ final class AgentsService: ObservableObject {
         }
         let panes = WezTerm.panes()
         let map = Self.scanAttaches(panes: panes ?? [])
-        attachCache = (map, Date(), !(panes ?? []).isEmpty)
+        attachCache = (map, WezTerm.tabNumbers(panes ?? []), Date(), !(panes ?? []).isEmpty)
         return map
     }
 
@@ -195,6 +200,7 @@ final class AgentsService: ObservableObject {
         // Honest open-ness: a session is open iff a `claude attach <short>`
         // process exists for it. Scanned once per refresh (throttled).
         let attaches = attachScan()
+        let tabNumbers = attachCache?.numbers ?? [:]
 
         // The CLI's own record of each running session
         // (~/.claude/sessions/<pid>.json) is the one source of a live
@@ -270,6 +276,7 @@ final class AgentsService: ObservableObject {
                 inFlightTasks: inFlightTasks,
                 isOpen: attach != nil,
                 attachedTab: attach?.tabTitle,
+                tabNumber: attach.flatMap { tabNumbers[$0.tabId] },
                 transcriptMtime: transcriptMtime,
                 worktreePath: worktreePath,
                 sessionId: (s["sessionId"] as? String)
@@ -360,6 +367,7 @@ final class AgentsService: ObservableObject {
                     inFlightTasks: 0,
                     isOpen: true,
                     attachedTab: attach?.tabTitle,
+                    tabNumber: attach.flatMap { tabNumbers[$0.tabId] },
                     transcriptMtime: transcriptMtime,
                     worktreePath: nil,
                     sessionId: r.sessionId,
@@ -397,7 +405,8 @@ final class AgentsService: ObservableObject {
         let now = Date()
         WezTerm.publishLights(result.compactMap { a in
             guard a.isAlive, let key = Self.attachKey(a), let pane = attaches[key] else { return nil }
-            return WezTerm.TabLight(paneId: pane.paneId, tabTitle: pane.tabTitle, light: a.light(now: now), cwd: a.cwd)
+            return WezTerm.TabLight(paneId: pane.paneId, tabTitle: pane.tabTitle, light: a.light(now: now), cwd: a.cwd,
+                                    project: self.tabProject?(a))
         }, now: now)
 
         self.agents = result

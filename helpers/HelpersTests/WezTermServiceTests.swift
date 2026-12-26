@@ -22,6 +22,29 @@ final class WezTermServiceTests: XCTestCase {
         XCTAssertNil(WezTerm.parsePanes(Data("not json".utf8)))
     }
 
+    /// The HUD numbers a session's line as the tab bar numbers its tab: by
+    /// place in its window, from 1, a tab of two panes counted once.
+    func testTabsAreNumberedInTheBarsOrder() {
+        func pane(_ window: Int, _ tab: Int, _ pane: Int) -> WezTerm.Pane {
+            .init(windowId: window, tabId: tab, paneId: pane, tabTitle: "", ttyName: "")
+        }
+        let numbers = WezTerm.tabNumbers([pane(0, 7, 1), pane(0, 7, 9), pane(0, 3, 2), pane(1, 5, 3), pane(0, 4, 4)])
+        XCTAssertEqual(numbers, [7: 1, 3: 2, 4: 3, 5: 1])
+        XCTAssertEqual(WezTerm.tabNumbers([]), [:])
+    }
+
+    /// The lights file names the project a tab's session is filed under, and
+    /// leaves the key out while it is not filed yet.
+    func testTheLightsFileNamesEachTabsProject() throws {
+        let data = WezTerm.lightsJSON([
+            .init(paneId: 1, tabTitle: "rc-a", light: .running, cwd: "/Users/u/Projects", project: "Loupe"),
+            .init(paneId: 2, tabTitle: "b", light: .running, cwd: "/Users/u"),
+        ], at: Date(timeIntervalSince1970: 10))
+        let tabs = try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [String: Any])?["tabs"] as? [[String: Any]])
+        XCTAssertEqual(tabs[0]["project"] as? String, "Loupe")
+        XCTAssertNil(tabs[1]["project"])
+    }
+
     func testTheTTYIsAsPsPrintsIt() {
         XCTAssertEqual(WezTerm.psTTY("/dev/ttys003"), "ttys003")
         XCTAssertEqual(WezTerm.psTTY("ttys003"), "ttys003")

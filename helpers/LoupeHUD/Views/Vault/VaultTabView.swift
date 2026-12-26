@@ -4,8 +4,10 @@ import AppKit
 /// Projects tab — one row per project (top-level vault folder with a
 /// `Tasks.md`): name, live-session badges, age, and the launch controls. A
 /// project whose `Tasks.md` declares `parent:` is not a top-level row; it
-/// renders inset beneath its parent, always visible, and travels with the
-/// parent into its recency section. Rows do not expand: the tree comes from
+/// renders inset beneath its parent and travels with the parent into its
+/// recency section. A first-level project with children folds them away
+/// behind the chevron after its name; a child with something running stays
+/// listed (`ProjectTree.Node.shownChildren`). The tree comes from
 /// `ProjectTree.build`, the only reader of `parent:`.
 struct VaultTabView: View {
     @EnvironmentObject var projectService: VaultProjectService
@@ -18,6 +20,10 @@ struct VaultTabView: View {
 
     @State private var collapsedSections: Set<String> = []
     @State private var searchText = ""
+    /// The first-level projects whose children are listed, by folder name,
+    /// one per line; kept across restarts. A family starts folded
+    /// (`ProjectTree.Node.shownChildren`).
+    @AppStorage("openProjectFamilies") private var openFamiliesRaw = ""
     @State private var showNewProject = false
     /// folder name → most-recent session timestamp for that project (resolved
     /// via the canonical cwds: resolver). Drives "real activity" recency so a
@@ -83,6 +89,10 @@ struct VaultTabView: View {
                             )
                             if !collapsedSections.contains(section.title) {
                                 ForEach(section.nodes) { node in
+                                    let ordered = node.childrenByRecency(effectiveUpdated)
+                                    let shown = ProjectTree.Node.shownChildren(
+                                        ordered, open: isOpen(node.project.name) || !searchText.isEmpty,
+                                        busy: { !(lines[$0.name] ?? []).isEmpty || !(lost[$0.name] ?? []).isEmpty })
                                     // Parent row: badge and click-to-focus span
                                     // the family.
                                     ProjectRowView(
@@ -93,9 +103,13 @@ struct VaultTabView: View {
                                         liveSessions: node.liveCounts(in: live),
                                         sessionLines: lines[node.project.name] ?? [],
                                         lostTrees: lost[node.project.name] ?? [],
-                                        badgeSessionsProvider: { liveSessions(forFolders: node.folderNames) }
+                                        badgeSessionsProvider: { liveSessions(forFolders: node.folderNames) },
+                                        fold: ordered.isEmpty ? nil : ProjectRowView.Fold(
+                                            open: isOpen(node.project.name),
+                                            hidden: ordered.count - shown.count,
+                                            toggle: { toggleFamily(node.project.name) })
                                     )
-                                    ForEach(node.childrenByRecency(effectiveUpdated)) { child in
+                                    ForEach(shown) { child in
                                         ProjectRowView(
                                             project: child,
                                             isChild: true,
@@ -368,6 +382,20 @@ struct VaultTabView: View {
         .hudTip(collapsed ? "Expand section" : "Collapse section")
     }
 
+    private var openFamilies: Set<String> {
+        Set(openFamiliesRaw.split(separator: "\n").map(String.init))
+    }
+
+    private func isOpen(_ family: String) -> Bool { openFamilies.contains(family) }
+
+    private func toggleFamily(_ family: String) {
+        var open = openFamilies
+        if open.contains(family) { open.remove(family) } else { open.insert(family) }
+        withAnimation(.easeInOut(duration: 0.15)) {
+            openFamiliesRaw = open.sorted().joined(separator: "\n")
+        }
+    }
+
     private func toggleSection(_ title: String) {
         withAnimation(.easeInOut(duration: 0.15)) {
             if collapsedSections.contains(title) { collapsedSections.remove(title) }
@@ -494,6 +522,15 @@ private struct ProjectRowView: View {
     /// the roster is walked on click only — holding the sessions here would
     /// re-diff every row on the 2s republish this list is built to avoid.
     let badgeSessionsProvider: () -> [AgentSession]
+    /// On a first-level project with children: whether they are listed, how
+    /// many are folded away, and the toggle (Ben, 2026-12-26: "dropdown on
+    /// first-level projects"). nil on a child and on a project with none.
+    struct Fold {
+        let open: Bool
+        let hidden: Int
+        let toggle: () -> Void
+    }
+    var fold: Fold? = nil
     @Environment(\.fontScale) private var scale
     @EnvironmentObject private var terminalService: TerminalService
     @State private var launchHovering = false
@@ -525,6 +562,24 @@ private struct ProjectRowView: View {
     private var header: some View {
         HStack(spacing: 6) {
             DancingText(text: project.name, size: 14 * scale, weight: isChild ? .regular : .semibold)
+            if let fold {
+                Button(action: fold.toggle) {
+                    HStack(spacing: 2) {
+                        Image(systemName: fold.open ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9 * scale, weight: .semibold))
+                        if !fold.open, fold.hidden > 0 {
+                            Text("\(fold.hidden)").font(.custom("Fira Code", size: 10 * scale))
+                        }
+                    }
+                    .foregroundColor(.secondary.opacity(0.6))
+                    .padding(.horizontal, 3)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .hudTip(fold.open ? "Fold its projects away" : "List its projects")
+                .accessibilityLabel(fold.open ? "Fold \(project.name)" : "Unfold \(project.name)")
+            }
             if let light = liveSessions.light {
                 HeaderLight(light: light, onTap: focusNextLiveSession)
             }
@@ -726,12 +781,13 @@ extension LiveSessionLine {
                   isIMac: a.isIMac,
                   light: a.light(now: now),
                   hasWindow: a.hasWindow,
-                  cwd: a.cwd)
+                  cwd: a.cwd,
+                  tabNumber: a.tabNumber)
     }
 
     /// The lines of these sessions in their order, those with no tab last.
     static func lines(_ sessions: [AgentSession], now: Date) -> [LiveSessionLine] {
-        SessionLight.tabbedFirst(sessions.map { LiveSessionLine($0, now: now) }, light: \.light)
+        SessionLight.tabbedFirst(byTab(sessions.map { LiveSessionLine($0, now: now) }), light: \.light)
     }
 }
 
@@ -793,6 +849,14 @@ struct SessionLineView: View {
             .accessibilityLabel("Stop this session")
             Button(action: onOpen) {
                 HStack(spacing: 6) {
+                    // The tab's number in the tab bar, so the line names the
+                    // tab a stop would close (Ben, 2026-12-26).
+                    if let n = line.tabNumber {
+                        Text("\(n)")
+                            .font(.custom("Fira Code", size: 10 * scale).weight(.semibold))
+                            .foregroundColor(onPanel ? PaneStyle.ink : .primary.opacity(0.85))
+                            .accessibilityLabel("Tab \(n)")
+                    }
                     Text(line.name)
                         .font(.system(size: 11.5 * scale))
                         .strikethrough(stopping)

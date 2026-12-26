@@ -208,6 +208,8 @@ struct AgentSession: Identifiable, Equatable {
     /// Title of the WezTerm tab the session is open in
     /// (`AgentsService.scanAttaches`), nil when it is in none.
     let attachedTab: String?
+    /// That tab's number in the tab bar, from 1 (`WezTerm.tabNumbers`).
+    var tabNumber: Int? = nil
     /// Last-write time of the session's `.jsonl` transcript, when readable.
     /// The daemon flushes `state.json` event-driven and can fall minutes
     /// behind for active sessions; the transcript ticks on every model

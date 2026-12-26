@@ -312,6 +312,18 @@ final class VaultProjectService: ObservableObject {
         return repo.isEmpty ? nil : folderName(forCwd: repo)
     }
 
+    /// The name a session's tab shows: the row the panel files it under, a
+    /// project's folder or "General" (`SessionMenu.generalTitle`); nil while
+    /// the session is not filed yet (`primeLive` has not seen it), so the
+    /// tab never shows "General" for a session a claim files a moment later.
+    func tabProject(forSession sessionId: String?, cwd: String) -> String? {
+        if let sessionId, let filed = sessionFolderCache[sessionId] { return filed ?? SessionMenu.generalTitle }
+        let repo = SessionFiling.repoCwd(cwd)
+        if repo.isEmpty { return SessionMenu.generalTitle }
+        guard let resolved = cwdFolderCache[repo] else { return nil }
+        return resolved ?? SessionMenu.generalTitle
+    }
+
     // MARK: - Live sessions per project
 
     /// folder name → every running session among `agents`, attached to a

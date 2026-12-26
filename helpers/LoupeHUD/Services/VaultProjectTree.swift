@@ -602,6 +602,17 @@ struct LiveSessionLine: Identifiable, Equatable {
     /// The session's directory, which names its pane's color
     /// (`PaneColor.folder(of:)`); nil when it has none.
     var cwd: String? = nil
+    /// Its tab's number in the tab bar, from 1; nil with no tab here.
+    var tabNumber: Int? = nil
+
+    /// `lines` with those in a tab first, in the tab bar's order, then the
+    /// rest in the order given.
+    static func byTab(_ lines: [LiveSessionLine]) -> [LiveSessionLine] {
+        let tabbed = lines.enumerated().filter { $0.element.tabNumber != nil }
+            .sorted { ($0.element.tabNumber ?? 0, $0.offset) < ($1.element.tabNumber ?? 0, $1.offset) }
+            .map(\.element)
+        return tabbed + lines.filter { $0.tabNumber == nil }
+    }
 }
 
 // MARK: - The menu bar's Open Sessions
@@ -672,6 +683,15 @@ enum ProjectTree {
         /// family up with it.
         func recency(_ activity: (VaultProject) -> Date) -> Date {
             children.reduce(activity(project)) { max($0, activity($1)) }
+        }
+
+        /// The children listed under the row: all of them when it is open,
+        /// else only those with something running (`busy`: a live session or
+        /// a process left out), so folding a family never hides a session
+        /// (Ben, 2026-12-26: "dropdown on first-level projects").
+        static func shownChildren(_ ordered: [VaultProject], open: Bool,
+                                  busy: (VaultProject) -> Bool) -> [VaultProject] {
+            open ? ordered : ordered.filter(busy)
         }
 
         /// The parent or any child has an overdue task.

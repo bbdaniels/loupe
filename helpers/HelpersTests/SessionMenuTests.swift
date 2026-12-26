@@ -12,6 +12,15 @@ final class SessionMenuTests: XCTestCase {
                         isIMac: machine == "iMac", light: light, hasWindow: false)
     }
 
+    /// A project's lines follow the tab bar: tabbed sessions by their tab's
+    /// number, then those with no tab in the order given.
+    func testLinesFollowTheTabBar() {
+        var a = line("a", "A"), b = line("b", "B"), d = line("d", "D")
+        let c = line("c", "C", light: .noTab)
+        a.tabNumber = 3; b.tabNumber = 1; d.tabNumber = 2
+        XCTAssertEqual(LiveSessionLine.byTab([a, c, b, d]).map(\.id), ["b", "d", "a", "c"])
+    }
+
     func testEmptyRosterListsNothing() {
         XCTAssertEqual(SessionMenu.entries(general: [], byFolder: [:]), [])
         XCTAssertEqual(SessionMenu.entries(general: [], byFolder: ["ai-med": []]), [])
