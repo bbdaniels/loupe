@@ -6,6 +6,9 @@ mod lights;
 // will use it; nothing in the binary calls it yet.
 #[allow(dead_code)]
 mod procs;
+// Claude Code sessions (slice S2), ported and tested ahead of the panel.
+#[allow(dead_code)]
+mod sessions;
 #[cfg(target_os = "macos")]
 mod ui;
 

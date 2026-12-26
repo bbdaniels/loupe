@@ -15,6 +15,10 @@ libc.workspace = true
 # compares the NFC forms.
 unicode-segmentation.workspace = true
 unicode-normalization.workspace = true
+# The transcript index (`sessions::history::TranscriptIndex`): the Swift
+# helper's SQLite file with its FTS5 table. Bundled, because FTS5 must be
+# there on every machine and Linux has no system SQLite to link here.
+rusqlite = { workspace = true, features = ["bundled"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
