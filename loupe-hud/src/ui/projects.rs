@@ -778,7 +778,7 @@ impl ProjectsTarget {
         for (view, h) in tracked {
             let p = view.convertPoint_fromView(in_window, None);
             let r = view.visibleRect();
-            if model::under_pointer((r.origin.x, r.origin.y), (r.size.width, r.size.height), (p.x, p.y)) {
+            if model::under_pointer((r.origin.x, r.origin.y), (r.size.width, r.size.height), (p.x, p.y), view.isFlipped()) {
                 apply_hover(&h, true);
             }
         }

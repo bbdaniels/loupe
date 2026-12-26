@@ -106,18 +106,18 @@ pub fn shows_close(hovering: bool, stop_enabled: bool) -> bool {
 
 /// Whether a view rebuilt under a still pointer starts hovered: the point,
 /// in the view's own coordinates, lies in its visible rectangle (origin
-/// and size), the near edges in and the far edges out, as `NSMouseInRect`
-/// counts them. SwiftUI keeps a line's `hovering` across a republish since
-/// the line keeps its identity; AppKit's tracking areas on a rebuilt line
-/// fire nothing until the pointer moves, so the look is restored from
-/// where the pointer is.
-pub fn under_pointer(origin: (f64, f64), size: (f64, f64), point: (f64, f64)) -> bool {
-    size.0 > 0.0
-        && size.1 > 0.0
-        && point.0 >= origin.0
-        && point.0 < origin.0 + size.0
-        && point.1 >= origin.1
-        && point.1 < origin.1 + size.1
+/// and size) as `NSMouseInRect(point, rect, flipped)` counts it, which is
+/// how a tracking area counts the pointer in. The left edge is in and the
+/// right edge out; the top edge is in and the bottom edge out, so in a
+/// flipped view (y down) the low y edge is in, and in an unflipped one
+/// (y up) the high y edge is. SwiftUI keeps a line's `hovering` across a
+/// republish since the line keeps its identity; AppKit's tracking areas on
+/// a rebuilt line fire nothing until the pointer moves, so the look is
+/// restored from where the pointer is.
+pub fn under_pointer(origin: (f64, f64), size: (f64, f64), point: (f64, f64), flipped: bool) -> bool {
+    let (min_y, max_y) = (origin.1, origin.1 + size.1);
+    let y_in = if flipped { point.1 >= min_y && point.1 < max_y } else { point.1 > min_y && point.1 <= max_y };
+    size.0 > 0.0 && size.1 > 0.0 && point.0 >= origin.0 && point.0 < origin.0 + size.0 && y_in
 }
 
 /// A lost tree line's ×: the ink on a panel, else `.secondary`, at 0.6, and
@@ -730,11 +730,24 @@ mod tests {
 
     #[test]
     fn a_rebuilt_line_under_a_still_pointer_starts_hovered() {
-        assert!(under_pointer((0.0, 0.0), (100.0, 20.0), (0.0, 0.0)));
-        assert!(under_pointer((0.0, 0.0), (100.0, 20.0), (99.5, 19.5)));
-        assert!(!under_pointer((0.0, 0.0), (100.0, 20.0), (100.0, 10.0)), "the far edge is out");
-        assert!(!under_pointer((0.0, 0.0), (100.0, 20.0), (50.0, -0.5)));
-        assert!(!under_pointer((0.0, 0.0), (0.0, 20.0), (0.0, 0.0)), "an empty rectangle holds nothing");
+        for flipped in [true, false] {
+            assert!(under_pointer((0.0, 0.0), (100.0, 20.0), (0.0, 10.0), flipped), "the left edge is in");
+            assert!(under_pointer((0.0, 0.0), (100.0, 20.0), (99.5, 10.0), flipped));
+            assert!(!under_pointer((0.0, 0.0), (100.0, 20.0), (100.0, 10.0), flipped), "the right edge is out");
+            assert!(!under_pointer((0.0, 0.0), (100.0, 20.0), (50.0, -0.5), flipped));
+            assert!(!under_pointer((0.0, 0.0), (100.0, 20.0), (50.0, 20.5), flipped));
+            assert!(!under_pointer((0.0, 0.0), (0.0, 20.0), (0.0, 0.0), flipped), "an empty rectangle holds nothing");
+        }
+    }
+
+    #[test]
+    fn the_top_edge_is_in_and_the_bottom_edge_out_as_ns_mouse_in_rect_counts() {
+        // Flipped (y down): the top edge is y = 0.
+        assert!(under_pointer((0.0, 0.0), (100.0, 20.0), (50.0, 0.0), true));
+        assert!(!under_pointer((0.0, 0.0), (100.0, 20.0), (50.0, 20.0), true));
+        // Unflipped (y up): the top edge is y = 20.
+        assert!(under_pointer((0.0, 0.0), (100.0, 20.0), (50.0, 20.0), false));
+        assert!(!under_pointer((0.0, 0.0), (100.0, 20.0), (50.0, 0.0), false));
     }
     use crate::sessions::test_support::TempDir;
     use crate::vault::midnight;
