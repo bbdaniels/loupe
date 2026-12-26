@@ -446,7 +446,7 @@ pub fn selftest() -> i32 {
         "panel",
         frame.size.width == plain::WIDTH
             && frame.size.height == plain::FIELD_HEIGHT
-            && window.panel.level() == plain::LEVEL
+            && window.panel.level() == plain::LEVEL_AFTER_FLOATING
             && window.panel.styleMask().0 == plain::STYLE_MASK
             && window.panel.collectionBehavior().0 == plain::COLLECTION_BEHAVIOR
             && !window.panel.isVisible(),

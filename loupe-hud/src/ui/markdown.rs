@@ -93,8 +93,14 @@ fn with_traits(font: &NSFont, bold: bool, italic: bool) -> Retained<NSFont> {
     if italic {
         traits |= NSFontDescriptorSymbolicTraits::TraitItalic;
     }
-    let d = d.fontDescriptorWithSymbolicTraits(traits);
-    NSFont::fontWithDescriptor_size(&d, font.pointSize()).unwrap_or_else(|| font.retain())
+    // AppKit returns nil here for a family with no such face (seen on the
+    // MacBook, 2026-12-26), though the header says nonnull; the generated
+    // binding panics on that, so the message is sent by hand.
+    let d: Option<Retained<objc2_app_kit::NSFontDescriptor>> = unsafe { msg_send![&*d, fontDescriptorWithSymbolicTraits: traits] };
+    match d {
+        Some(d) => NSFont::fontWithDescriptor_size(&d, font.pointSize()).unwrap_or_else(|| font.retain()),
+        None => font.retain(),
+    }
 }
 
 pub(super) fn tint(t: Tint) -> Retained<NSColor> {

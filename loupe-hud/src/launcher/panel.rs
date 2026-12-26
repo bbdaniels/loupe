@@ -61,6 +61,10 @@ pub const TIMING_CATEGORY: &str = "Timing";
 pub const STYLE_MASK: usize = 1 << 7 | 1 << 15;
 /// `NSWindow.Level.modalPanel`, `kCGModalPanelWindowLevel`.
 pub const LEVEL: isize = 8;
+/// The level the panel really has: `isFloatingPanel = true`, which Swift
+/// and this port both set after the level, puts an NSPanel at
+/// `NSWindow.Level.floating` (seen on the MacBook, 2026-12-26).
+pub const LEVEL_AFTER_FLOATING: isize = 3;
 /// `NSWindowCollectionBehavior`: canJoinAllSpaces (1 << 0), transient
 /// (1 << 3), ignoresCycle (1 << 6) and fullScreenAuxiliary (1 << 8).
 pub const COLLECTION_BEHAVIOR: usize = 1 | 1 << 3 | 1 << 6 | 1 << 8;
