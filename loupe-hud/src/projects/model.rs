@@ -70,9 +70,10 @@ pub const SECTION_TITLE_PAINT: Paint = Paint::Secondary(0.7);
 pub const COUNT_PAINT: Paint = Paint::Secondary(0.6);
 pub const COUNT_FILL: Paint = Paint::Secondary(0.1);
 pub const AGE_PAINT: Paint = Paint::Secondary(0.5);
-/// The Manuscriptor button and the launch button at rest; Swift raises the
-/// launch button to 0.95 under the pointer (a hover, deferred).
+/// The Manuscriptor button and the launch button at rest.
 pub const CONTROL_PAINT: Paint = Paint::Secondary(0.45);
+/// The launch button under the pointer (`launchHovering`).
+pub const CONTROL_HOVER_PAINT: Paint = Paint::Secondary(0.95);
 pub const LAUNCHED_PAINT: Paint = Paint::System(DotColor::Green, 1.0);
 /// The session line's × on a plain line (`.primary.opacity(0.8)`) and on a
 /// panel (the ink).
@@ -84,12 +85,53 @@ pub fn stop_mark_paint(on_panel: bool) -> Paint {
     }
 }
 /// The launch button's symbol and color: the check mark in green for
-/// `LAUNCHED_SECONDS` after a launch.
-pub fn launch_symbol(launched: bool) -> (&'static str, Paint) {
+/// `LAUNCHED_SECONDS` after a launch, else the pencil, brighter under the
+/// pointer.
+pub fn launch_symbol(launched: bool, hovering: bool) -> (&'static str, Paint) {
     if launched {
         (SYMBOL_LAUNCHED, LAUNCHED_PAINT)
+    } else if hovering {
+        (SYMBOL_LAUNCH, CONTROL_HOVER_PAINT)
     } else {
         (SYMBOL_LAUNCH, CONTROL_PAINT)
+    }
+}
+
+/// `showsClose`: the stop control shows its × in place of the dot only
+/// while the pointer is on it and the session can be stopped from here
+/// (`stop_enabled`: not stopping, and it has a session id).
+pub fn shows_close(hovering: bool, stop_enabled: bool) -> bool {
+    hovering && stop_enabled
+}
+
+/// A lost tree line's ×: the ink on a panel, else `.secondary`, at 0.6, and
+/// at 1 while the pointer is on the line.
+pub fn lost_stop_paint(on_panel: bool, hovering: bool) -> Paint {
+    let a = if hovering { 1.0 } else { 0.6 };
+    if on_panel {
+        Paint::Rgb(INK, a)
+    } else {
+        Paint::Secondary(a)
+    }
+}
+
+/// The black wash `paneLine` lays over a panel's pastel under the pointer,
+/// and the `.primary` wash of a plain line.
+pub const PANEL_HOVER_WASH: f64 = 0.06;
+pub const PLAIN_HOVER_WASH: f64 = 0.08;
+
+/// The fill behind a line (`paneLine`): on a panel its pastel, darkened by
+/// the black wash under the pointer (black at 0.06 over an opaque color is
+/// the color times 0.94, rounded to the nearest 8 bit value); on a plain
+/// line nothing at rest and the `.primary` wash under the pointer.
+pub fn line_fill(pane: Option<&PaneLook>, hovering: bool) -> Option<Paint> {
+    match pane {
+        Some(p) if hovering => {
+            let dim = |c: u8| (c as f64 * (1.0 - PANEL_HOVER_WASH)).round() as u8;
+            Some(Paint::Rgb(Rgb { r: dim(p.fill.r), g: dim(p.fill.g), b: dim(p.fill.b) }, 1.0))
+        }
+        Some(p) => Some(Paint::Rgb(p.fill, 1.0)),
+        None => hovering.then_some(Paint::Primary(PLAIN_HOVER_WASH)),
     }
 }
 
@@ -223,7 +265,7 @@ pub struct LostLineModel {
     /// "iMac · 12m".
     pub meta: String,
     pub meta_paint: Paint,
-    /// The ×, at its resting opacity (hover brightens it to 1 in Swift).
+    /// The ×, at rest (`lost_stop_paint` under the pointer).
     pub stop_paint: Paint,
     pub stopping: bool,
     pub opacity: f64,
@@ -271,7 +313,7 @@ pub fn lost_line(tree: &StrayTree, inset: f64, project_pane: Option<Rgb>, stoppi
         command_paint: if on_panel { Paint::Rgb(MUTED, 1.0) } else { Paint::Primary(0.6) },
         meta: format!("{machine} · {}", tree_age(tree.seconds)),
         meta_paint: if on_panel { Paint::Rgb(MUTED, 1.0) } else { Paint::Secondary(0.7) },
-        stop_paint: if on_panel { Paint::Rgb(INK, 0.6) } else { Paint::Secondary(0.6) },
+        stop_paint: lost_stop_paint(on_panel, false),
         stopping,
         opacity: if stopping { LOST_STOPPING_OPACITY } else { 1.0 },
         tip: lost_tip(tree),
@@ -292,6 +334,9 @@ pub fn header_light_tip(light: &Light) -> &'static str {
 }
 
 /// `DateFormatter.dateStyle = .full` in en_US: "Saturday, December 26, 2026".
+/// Known difference, as for every date string in this crate
+/// (`active_tasks::due_label`, `header::relative`): Swift's formatter
+/// follows the user's locale, these are the names an en_US Mac shows.
 pub fn full_date(t: f64) -> String {
     let c = civil(t, Zone::Local);
     format!("{}, {} {}, {}", WEEKDAYS[c.weekday], MONTHS[(c.month - 1).clamp(0, 11) as usize], c.day, c.year)
@@ -332,8 +377,9 @@ pub fn due_chip(due: &NextDue, today: f64) -> DueChipModel {
     }
 }
 
-/// `relativeAge`: whole days from `date` to `today` (not to the start of
-/// today, as Swift), "today" at none or fewer, then "3d", "2w", "4mo".
+/// `relativeAge`: whole elapsed days from `date` to the instant `today`
+/// (`today.timeIntervalSince(date) / 86400`, as Swift; not counted to the
+/// start of the day), "today" at none or fewer, then "3d", "2w", "4mo".
 pub fn relative_age(date: f64, today: f64) -> String {
     let days = ((today - date) / 86_400.0) as i64;
     if days <= 0 {
@@ -668,10 +714,41 @@ mod tests {
 
     #[test]
     fn the_launch_button_shows_the_green_check_after_a_launch() {
-        assert_eq!(launch_symbol(false), ("pencil.and.outline", Paint::Secondary(0.45)));
-        assert_eq!(launch_symbol(true), ("checkmark.circle.fill", Paint::System(DotColor::Green, 1.0)));
+        assert_eq!(launch_symbol(false, false), ("pencil.and.outline", Paint::Secondary(0.45)));
+        assert_eq!(launch_symbol(true, false), ("checkmark.circle.fill", Paint::System(DotColor::Green, 1.0)));
         assert_eq!(stop_mark_paint(true), Paint::Rgb(INK, 1.0));
         assert_eq!(stop_mark_paint(false), Paint::Primary(0.8));
+    }
+
+    #[test]
+    fn the_pointer_brightens_the_launch_button_but_not_the_check_mark() {
+        assert_eq!(launch_symbol(false, true), ("pencil.and.outline", Paint::Secondary(0.95)));
+        assert_eq!(launch_symbol(true, true), launch_symbol(true, false));
+    }
+
+    #[test]
+    fn the_dot_turns_into_the_x_only_under_the_pointer_and_when_it_can_stop() {
+        assert!(shows_close(true, true));
+        assert!(!shows_close(false, true), "at rest the dot shows");
+        assert!(!shows_close(true, false), "stopping, or no session id: the dot stays");
+    }
+
+    #[test]
+    fn the_pointer_brightens_a_lost_lines_x() {
+        assert_eq!(lost_stop_paint(false, false), Paint::Secondary(0.6));
+        assert_eq!(lost_stop_paint(false, true), Paint::Secondary(1.0));
+        assert_eq!(lost_stop_paint(true, false), Paint::Rgb(INK, 0.6));
+        assert_eq!(lost_stop_paint(true, true), Paint::Rgb(INK, 1.0));
+    }
+
+    #[test]
+    fn the_pointer_darkens_a_panel_and_washes_a_plain_line() {
+        let look = PaneLook { fill: Rgb { r: 200, g: 100, b: 0 }, plate: None };
+        assert_eq!(line_fill(Some(&look), false), Some(Paint::Rgb(look.fill, 1.0)));
+        // 200 * 0.94 = 188, 100 * 0.94 = 94.
+        assert_eq!(line_fill(Some(&look), true), Some(Paint::Rgb(Rgb { r: 188, g: 94, b: 0 }, 1.0)));
+        assert_eq!(line_fill(None, false), None);
+        assert_eq!(line_fill(None, true), Some(Paint::Primary(0.08)));
     }
 
     fn agent(id: &str, cwd: &str, state: &str, sid: Option<&str>) -> AgentSession {
@@ -713,6 +790,10 @@ mod tests {
         assert_eq!(relative_age(today - 29.0 * 86_400.0, today), "4w");
         assert_eq!(relative_age(today - 30.0 * 86_400.0, today), "1mo");
         assert_eq!(relative_age(today - 95.0 * 86_400.0, today), "3mo");
+        // Elapsed time, not calendar days: two hours back across midnight is
+        // still "today".
+        let one_am = day(2026, 12, 26) + 3_600.0;
+        assert_eq!(relative_age(one_am - 7_200.0, one_am), "today");
     }
 
     #[test]

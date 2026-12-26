@@ -15,8 +15,10 @@
 //! period) reads them and rebuilds the list only when the model changed.
 //! Where AppKit cannot draw what SwiftUI draws alike, the nearest AppKit is
 //! used and the difference named where it is made (listed as deferred in
-//! the slice's report): the hover effects, the section toggle animation,
-//! `hudTip` (AppKit's tool tip stands in) and the sheet's presentation.
+//! the slice's report): the section toggle animation, `hudTip` (AppKit's
+//! tool tip stands in) and the sheet's presentation. The hover looks (the
+//! dot's ×, the launch button, the line washes and a lost line's ×) are
+//! tracking areas whose looks the model decides.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -33,8 +35,8 @@ use objc2_app_kit::{
     NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightRegular, NSFontWeightSemibold,
     NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute,
     NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSPopUpButton, NSStackView, NSStackViewDistribution,
-    NSStrikethroughStyleAttributeName, NSTextField, NSTextFieldDelegate, NSView, NSWindow, NSWindowStyleMask,
-    NSWorkspace,
+    NSEvent, NSStrikethroughStyleAttributeName, NSTextField, NSTextFieldDelegate, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSEdgeInsets, NSNotification, NSNotificationCenter, NSNumber, NSObject,
@@ -228,6 +230,20 @@ enum Click {
     Open(usize),
 }
 
+/// What the pointer changes on a view (SwiftUI's `onHover` states).
+#[derive(Clone, Debug)]
+enum Hover {
+    /// A session line's stop control: the dot, or the × while the pointer
+    /// is on it and the session can be stopped (`dotHovering`).
+    Stop { dot: Retained<NSView>, mark: Retained<NSView>, enabled: bool },
+    /// A session or lost tree line (`hovering`): the panel darkened or the
+    /// plain line washed, and a lost line's × brightened.
+    Line { fill: Retained<NSBox>, pane: Option<PaneLook>, lost_stop: Option<Retained<NSButton>> },
+    /// The launch button brightened (`launchHovering`), unless it shows the
+    /// check mark.
+    Launch { button: Retained<NSButton>, launched: bool },
+}
+
 /// A drawn row: its sessions' folders (None for General), its launch and
 /// its manuscript.
 struct RowEntry {
@@ -244,6 +260,7 @@ struct Tables {
     lines: Vec<(SessionLineModel, usize)>,
     lost: Vec<LostLineModel>,
     clicks: Vec<(Retained<NSView>, Click)>,
+    hovers: Vec<(Retained<NSTrackingArea>, Hover)>,
 }
 
 /// The new project sheet's window and controls.
@@ -351,6 +368,16 @@ define_class!(
             }
         }
 
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.hover_event(event, true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, event: &NSEvent) {
+            self.hover_event(event, false);
+        }
+
         #[unsafe(method(clearSearch:))]
         fn clear_search(&self, _sender: Option<&AnyObject>) {
             if let Some(f) = self.ivars().search_field.borrow().as_ref() {
@@ -451,8 +478,8 @@ impl ProjectsTarget {
     // MARK: Reading the services
 
     /// Reads the services and redraws the list when what it shows changed
-    /// (always when `force`). The vault service is only ever tried: a
-    /// filing holds it across git lookups, and the tick is skipped then.
+    /// (always when `force`). The vault service is only ever tried: the
+    /// tick is skipped while a filing or a scan merges into it.
     fn refresh(&self, force: bool) {
         let Some(deps) = self.ivars().deps.clone() else { return };
         let (agents, lost_trees, waiting) = match &deps.agents {
@@ -482,11 +509,16 @@ impl ProjectsTarget {
             let (agents, lost_cwds) = (agents.clone(), lost_trees.iter().map(|t| t.cwd.clone()).collect::<Vec<_>>());
             let (sessions, counts, home) = (history.sessions.clone(), history.tallies.counts.clone(), home.clone());
             std::thread::spawn(move || {
-                let latest = {
-                    let mut p = projects.lock().unwrap_or_else(|e| e.into_inner());
-                    p.prime_live(&agents, &lost_cwds, filing::history_to_file(&sessions), counts, &home);
-                    filing::folder_latest_session(&p, &sessions)
-                };
+                // Locked only to start and merge, never across git.
+                VaultProjectService::prime_live_shared(
+                    &projects,
+                    &agents,
+                    &lost_cwds,
+                    filing::history_to_file(&sessions),
+                    counts,
+                    &home,
+                );
+                let latest = filing::folder_latest_session(&projects.lock().unwrap_or_else(|e| e.into_inner()), &sessions);
                 main_thread::post(Box::new(move || {
                     with_projects(|t| {
                         *t.ivars().folder_latest.borrow_mut() = latest;
@@ -720,6 +752,40 @@ impl ProjectsTarget {
         self.ivars().tables.borrow_mut().clicks.push((view.retain(), c));
     }
 
+    /// `onHover`: a tracking area over `view`, its bounds as laid out, live
+    /// while the panel is not key (the HUD rarely is).
+    fn track(&self, view: &NSView, h: Hover) {
+        let options = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveAlways
+            | NSTrackingAreaOptions::InVisibleRect;
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                options,
+                Some(self.any()),
+                None,
+            )
+        };
+        view.addTrackingArea(&area);
+        self.ivars().tables.borrow_mut().hovers.push((area, h));
+    }
+
+    fn hover_event(&self, event: &NSEvent, inside: bool) {
+        let Some(area) = event.trackingArea() else { return };
+        let found = self
+            .ivars()
+            .tables
+            .borrow()
+            .hovers
+            .iter()
+            .find(|(a, _)| std::ptr::eq(&**a, &*area))
+            .map(|(_, h)| h.clone());
+        if let Some(h) = found {
+            apply_hover(&h, inside);
+        }
+    }
+
     /// `sectionHeader`: chevron, uppercase title, count chip, one button.
     fn section_header(&self, mtm: MainThreadMarker, s: &SectionModel) -> Retained<NSView> {
         let k = scale();
@@ -827,8 +893,10 @@ impl ProjectsTarget {
     /// `magicLaunchButton`: a click starts on the iMac; the right-click
     /// menu chooses the machine.
     fn launch_button(&self, mtm: MainThreadMarker, l: &LaunchModel, row: usize, k: f64) -> Retained<NSButton> {
-        let (name, color) = model::launch_symbol(self.ivars().launched.borrow().contains(&l.project_name));
+        let launched = self.ivars().launched.borrow().contains(&l.project_name);
+        let (name, color) = model::launch_symbol(launched, false);
         let b = symbol_button(mtm, name, CONTROL_SYMBOL_SIZE * k, semibold(), &paint(color), self.any(), sel!(launchClicked:), row as isize);
+        self.track(&b, Hover::Launch { button: b.retain(), launched });
         tip(&b, l.tip);
         let menu = NSMenu::new(mtm);
         for (i, title) in [LAUNCH_ON_IMAC, LAUNCH_ON_MACBOOK].iter().enumerate() {
@@ -859,13 +927,23 @@ impl ProjectsTarget {
         };
         let on_panel = l.pane.is_some();
         let line_row = row_stack(mtm, LINE_SPACING);
-        // The stop control shows the dot; Swift swaps in the × under the
-        // pointer (a hover, deferred), so the dot is what shows at rest.
+        // The stop control: the dot, and the × in its place while the
+        // pointer is on it (`showsClose`).
         let stop = dot(mtm, &paint(l.dot), LINE_DOT, STOP_FRAME_W, STOP_FRAME_H);
+        let mark = symbol_view(mtm, SYMBOL_STOP, LINE_STOP_SIZE * k, semibold(), &paint(model::stop_mark_paint(on_panel)));
+        mark.setTranslatesAutoresizingMaskIntoConstraints(false);
+        mark.setHidden(true);
+        stop.addSubview(&mark);
+        mark.centerXAnchor().constraintEqualToAnchor(&stop.centerXAnchor()).setActive(true);
+        mark.centerYAnchor().constraintEqualToAnchor(&stop.centerYAnchor()).setActive(true);
+        let dot_box = stop.subviews().firstObject().expect("the dot");
         tip(&stop, STOP_SESSION);
+        // VoiceOver never hovers: named for its action, dot or ×.
+        stop.setAccessibilityLabel(Some(&NSString::from_str(STOP_SESSION)));
         if l.stop_enabled {
             self.record(&stop, Click::Stop(index));
         }
+        self.track(&stop, Hover::Stop { dot: dot_box, mark: as_view(&mark), enabled: l.stop_enabled });
         add(&line_row, &stop);
         let open = row_stack(mtm, LINE_SPACING);
         let font = system(LINE_NAME_SIZE * k, regular());
@@ -882,7 +960,9 @@ impl ProjectsTarget {
         tip(&open, l.tip);
         self.record(&open, Click::Open(index));
         add(&line_row, &open);
-        pane_line(mtm, &line_row, &l.frame, l.pane.as_ref())
+        let (v, fill) = pane_line(mtm, &line_row, &l.frame, l.pane.as_ref());
+        self.track(&v, Hover::Line { fill, pane: l.pane, lost_stop: None });
+        v
     }
 
     /// `LostTreeLineView`.
@@ -903,7 +983,8 @@ impl ProjectsTarget {
         b.setEnabled(!l.stopping);
         tip(&b, STOP_TREE_TIP);
         add(&r, &b);
-        let v = pane_line(mtm, &r, &l.frame, l.pane.as_ref());
+        let (v, fill) = pane_line(mtm, &r, &l.frame, l.pane.as_ref());
+        self.track(&v, Hover::Line { fill, pane: l.pane, lost_stop: Some(b) });
         v.setAlphaValue(l.opacity);
         tip(&v, &l.tip);
         v
@@ -917,8 +998,10 @@ impl ProjectsTarget {
         if self.ivars().sheet.borrow().is_some() {
             return;
         }
-        // The sheet reads the projects as they stand; a busy service (a
-        // filing in flight) is waited for, as Swift's main actor would.
+        // The sheet reads the projects as they stand. A filing or a scan
+        // holds the lock only to start and to merge, never across git or
+        // the disk (`prime_live_shared`, `actions::rescan`), so this waits
+        // at most on in-memory work, as Swift's main actor would.
         let (existing, candidates, vault) = {
             let p = deps.projects.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -987,7 +1070,7 @@ impl ProjectsTarget {
 }
 
 /// The stop failed: the mark cleared and the list redrawn, then the alert
-/// (a warning in Swift; `run_alert` shows AppKit's default style), run on
+/// in the warning style, as Swift's (`run_alert` sets `.warning`), run on
 /// the main thread while this one waits.
 fn unmark_then_alert(id: String, alert: actions::Alert) {
     main_thread::post(Box::new(move || {
@@ -997,6 +1080,30 @@ fn unmark_then_alert(id: String, alert: actions::Alert) {
         });
     }));
     AppKitWorkspace.alert(alert.message, &alert.informative);
+}
+
+/// The pointer entered (`inside`) or left a tracked view: each look as
+/// [`crate::projects::model`] decides it.
+fn apply_hover(h: &Hover, inside: bool) {
+    match h {
+        Hover::Stop { dot, mark, enabled } => {
+            let close = model::shows_close(inside, *enabled);
+            mark.setHidden(!close);
+            dot.setHidden(close);
+        }
+        Hover::Line { fill, pane, lost_stop } => {
+            match model::line_fill(pane.as_ref(), inside) {
+                Some(p) => fill.setFillColor(&paint(p)),
+                None => fill.setFillColor(&NSColor::clearColor()),
+            }
+            if let Some(b) = lost_stop {
+                b.setContentTintColor(Some(&paint(model::lost_stop_paint(pane.is_some(), inside))));
+            }
+        }
+        Hover::Launch { button, launched } => {
+            button.setContentTintColor(Some(&paint(model::launch_symbol(*launched, inside).1)));
+        }
+    }
 }
 
 fn rescan_then_redraw(projects: Arc<Mutex<VaultProjectService>>) {
@@ -1031,8 +1138,15 @@ fn empty_text(mtm: MainThreadMarker, text: &str) -> Retained<NSView> {
 
 /// `paneLine`: the line on its session's panel (the pastel, the ink
 /// outline and, while a tab shows it, the plate offset below and right),
-/// else the plain line, at the frame's insets.
-fn pane_line(mtm: MainThreadMarker, content: &NSView, f: &LineFrame, pane: Option<&PaneLook>) -> Retained<NSView> {
+/// else the plain line with its hover wash behind the whole line, at the
+/// frame's insets. Returns the line and the box whose fill the pointer
+/// changes ([`model::line_fill`]): the panel, or the plain line's wash.
+fn pane_line(
+    mtm: MainThreadMarker,
+    content: &NSView,
+    f: &LineFrame,
+    pane: Option<&PaneLook>,
+) -> (Retained<NSView>, Retained<NSBox>) {
     let wrapper = NSView::new(mtm);
     content.setTranslatesAutoresizingMaskIntoConstraints(false);
     let pin = |v: &NSView, leading: f64, top: f64, trailing: f64, bottom: f64| {
@@ -1041,7 +1155,7 @@ fn pane_line(mtm: MainThreadMarker, content: &NSView, f: &LineFrame, pane: Optio
         v.trailingAnchor().constraintEqualToAnchor_constant(&wrapper.trailingAnchor(), -trailing).setActive(true);
         v.bottomAnchor().constraintEqualToAnchor_constant(&wrapper.bottomAnchor(), -bottom).setActive(true);
     };
-    if let Some(p) = pane {
+    let fill = if let Some(p) = pane {
         let panel = custom_box(mtm, Tint::Clear, None, 0.0, f.radius);
         panel.setFillColor(&rgb_color(p.fill));
         panel.setBorderColor(&rgb_color(model::INK));
@@ -1056,10 +1170,18 @@ fn pane_line(mtm: MainThreadMarker, content: &NSView, f: &LineFrame, pane: Optio
         }
         wrapper.addSubview(&panel);
         pin(&panel, f.leading, f.top, f.trailing, f.bottom);
-    }
+        panel
+    } else {
+        let wash = custom_box(mtm, Tint::Clear, None, 0.0, f.radius);
+        wash.setFillColor(&NSColor::clearColor());
+        wash.setTranslatesAutoresizingMaskIntoConstraints(false);
+        wrapper.addSubview(&wash);
+        pin(&wash, 0.0, 0.0, 0.0, 0.0);
+        wash
+    };
     wrapper.addSubview(content);
     pin(content, f.leading + f.inner_h, f.top + f.inner_v, f.trailing + f.inner_h, f.bottom + f.inner_v);
-    wrapper
+    (wrapper, fill)
 }
 
 // MARK: - The header bar
@@ -1310,6 +1432,46 @@ fn sample_model(now: f64) -> TabModel {
     }
 }
 
+/// The struck through text fields under `view`, by their text.
+fn struck_names(view: &NSView) -> Vec<String> {
+    let mut out = vec![];
+    if let Ok(f) = view.retain().downcast::<NSTextField>() {
+        let text = f.attributedStringValue();
+        if text.length() > 0 {
+            let mut range = objc2_foundation::NSRange::new(0, 1);
+            let attrs = unsafe { text.attributesAtIndex_effectiveRange(0, &mut range) };
+            let strike = attrs
+                .objectForKey(unsafe { NSStrikethroughStyleAttributeName })
+                .and_then(|o| o.downcast::<NSNumber>().ok())
+                .map_or(0, |n| n.integerValue());
+            if strike != 0 {
+                out.push(text.string().to_string());
+            }
+        }
+    }
+    for sub in view.subviews().to_vec() {
+        out.extend(struck_names(&sub));
+    }
+    out
+}
+
+/// A tracked view's look as drawn now, one phrase.
+fn hover_look(h: &Hover) -> String {
+    let color = |c: Option<Retained<NSColor>>| c.map(|c| format!("{:.2}", c.alphaComponent())).unwrap_or_else(|| "none".into());
+    match h {
+        Hover::Stop { dot, mark, enabled } => {
+            format!("stop enabled={enabled} dot={} x={}", !dot.isHidden(), !mark.isHidden())
+        }
+        Hover::Line { fill, pane, lost_stop } => format!(
+            "line panel={} fill_alpha={:.2} lost_x_alpha={}",
+            pane.is_some(),
+            fill.fillColor().alphaComponent(),
+            lost_stop.as_ref().map(|b| color(b.contentTintColor())).unwrap_or_else(|| "-".into())
+        ),
+        Hover::Launch { button, launched } => format!("launch launched={launched} alpha={}", color(button.contentTintColor())),
+    }
+}
+
 /// Each V4 view built off screen from sample values (no service runs, no
 /// window is shown), one line each.
 pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
@@ -1339,8 +1501,21 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     out.push(format!("projects session line: pane={} plate={} text=\"{}\"", alpha.lines[0].pane.is_some(), alpha.lines[0].pane.and_then(|p| p.plate).is_some(), summary(&line)));
     let lost = target.lost_line(mtm, &alpha.lost[0]);
     out.push(format!("projects lost line: text=\"{}\"", summary(&lost)));
-    let struck = &m.general.as_ref().expect("sample general").lines[0];
-    out.push(format!("projects stopping line: struck={} name=\"{}\"", struck.stopping, struck.name));
+    let stopping = &m.general.as_ref().expect("sample general").lines[0];
+    let stopping_view = target.session_line(mtm, stopping, 0);
+    out.push(format!(
+        "projects stopping line: struck={} text=\"{}\"",
+        struck_names(&stopping_view).join(","),
+        summary(&stopping_view)
+    ));
+    // Every tracked look, under the pointer and after it leaves.
+    let hovers: Vec<Hover> = target.ivars().tables.borrow().hovers.iter().map(|(_, h)| h.clone()).collect();
+    for h in &hovers {
+        apply_hover(h, true);
+        let under = hover_look(h);
+        apply_hover(h, false);
+        out.push(format!("projects hover: {under} / left: {}", hover_look(h)));
+    }
     out.push(format!("projects empty: text=\"{}\"", summary(&empty_text(mtm, NO_PROJECTS))));
     let sheet = new_project_sheet(mtm, &target, actions::parent_choices(&["Alpha".into(), "Beta".into()]), HashSet::new(), None);
     out.push(format!(
