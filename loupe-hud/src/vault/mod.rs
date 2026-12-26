@@ -16,15 +16,15 @@
 //! only. Swift's `Int(_:)` parses ASCII digits only, so a non-ASCII digit
 //! never made a valid date there either.
 
-// pub mod access;
+pub mod access;
 pub mod active_tasks;
 pub mod frontmatter;
-// pub mod ingest;
-// pub mod manager;
+pub mod ingest;
+pub mod manager;
 pub mod pane_color;
 pub mod project;
 pub mod resolver;
-// pub mod service;
+pub mod service;
 pub mod tree;
 
 /// ICU's `\s` (NSRegularExpression): `[\t\n\f\r\p{Z}]`, which is Rust's
