@@ -19,6 +19,12 @@
 #   ./loupe-build.sh               build, then install as --install does
 #   ./loupe-build.sh --update      first merge upstream main and update Rust
 #   ./loupe-build.sh --stage       build and sign into target/loupe/Loupe.app only
+#   ./loupe-build.sh --prebuilt <folder>
+#                                  as --stage, but take Loupe's four binaries
+#                                  from <folder> and compile no Rust here: they
+#                                  are cross-built on the iMac (Technical
+#                                  Notes, 2026-12-25) and must be arm64 and
+#                                  report this checkout's commit
 #   ./loupe-build.sh --install     install the staged app: quit Loupe, replace
 #                                  /Applications/Loupe.app, install the config
 #                                  from ~/Projects/personal, reopen Loupe
@@ -312,6 +318,9 @@ case ${1:-} in
   --helper)
     [[ ${2:-} == (hud|launcher) ]] || { echo "usage: $0 --helper hud|launcher" >&2; exit 2; }
     install_helper $2; exit 0 ;;
+  --prebuilt)
+    PREBUILT=${2:?usage: $0 --prebuilt <folder>}
+    [[ -d $PREBUILT ]] || { echo "$PREBUILT is not a folder" >&2; exit 2; } ;;
   --update)
     git fetch -q upstream main
     git merge --no-edit upstream/main
@@ -323,7 +332,20 @@ build_helpers
 
 BINS=(wezterm wezterm-mux-server wezterm-gui strip-ansi-escapes)
 PKGS=(); for b in $BINS; do PKGS+=(-p $b); done
-nice -n 10 cargo build --release -j 2 $PKGS
+if [[ -n ${PREBUILT:-} ]]; then
+  # The binaries must be this commit's, built for this Mac.
+  HEAD8=$(git rev-parse --short=8 HEAD)
+  for b in $BINS; do
+    [[ -f $PREBUILT/$b ]] || { echo "$PREBUILT has no $b" >&2; exit 1; }
+    lipo -archs $PREBUILT/$b | grep -qx arm64 || { echo "$PREBUILT/$b is not an arm64 binary" >&2; exit 1; }
+  done
+  BUILT=$($PREBUILT/wezterm --version)
+  [[ $BUILT == *-$HEAD8 ]] || { echo "$PREBUILT holds '$BUILT', and this checkout is at $HEAD8" >&2; exit 1; }
+  BIN_DIR=$PREBUILT
+else
+  nice -n 10 cargo build --release -j 2 $PKGS
+  BIN_DIR=target/release
+fi
 
 rm -rf target/loupe && mkdir -p target/loupe
 cp -R assets/macos/WezTerm.app $STAGE
@@ -339,13 +361,13 @@ mkdir -p $STAGE/Contents/MacOS $STAGE/Contents/Resources
 cp -R assets/shell-integration/* $STAGE/Contents/Resources
 cp -R assets/shell-completion $STAGE/Contents/Resources
 tic -xe wezterm -o $STAGE/Contents/Resources/terminfo termwiz/data/wezterm.terminfo
-for bin in $BINS; do cp target/release/$bin $STAGE/Contents/MacOS/$bin; done
+for bin in $BINS; do cp $BIN_DIR/$bin $STAGE/Contents/MacOS/$bin; done
 nest_hud $STAGE
 nest_launcher $STAGE
 sign_loupe $STAGE
 verify $STAGE
 
-if [[ ${1:-} == --stage ]]; then
+if [[ ${1:-} == (--stage|--prebuilt) ]]; then
   echo "Staged $(git rev-parse --short HEAD) at $PWD/$STAGE; install with ./loupe-build.sh --install."
   exit 0
 fi
