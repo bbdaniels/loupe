@@ -50,7 +50,7 @@ use crate::sessions::history::SessionSearchResult;
 use crate::sessions::host::GateLive;
 use crate::sessions::refresh::SessionHistory;
 use crate::sessions::scan::SessionInfo;
-use crate::system::remote_control::LaunchPermissionMode;
+use crate::system::remote_control::{LaunchPermissionMode, RemoteControlServer};
 use crate::vault::service::VaultProjectService;
 use crate::vault::Zone;
 
@@ -236,6 +236,8 @@ pub struct Ivars {
     search_extras: RefCell<Option<Retained<NSStackView>>>,
     cookie_field: RefCell<Option<Retained<NSTextField>>>,
     popover: RefCell<Option<Retained<NSPopover>>>,
+    /// The open info popover's Remote Control row, which follows the server.
+    server_row: RefCell<Option<ServerRow>>,
     ui: RefCell<SessionsUi>,
     scale: Cell<f64>,
     /// TabBar's `draggingTab`, with where its slot sat when the drag began.
@@ -389,6 +391,12 @@ define_class!(
             UserDefaults::standard().set_string(LaunchPermissionMode::DEFAULTS_KEY, mode.raw_value());
         }
 
+        /// The Remote Control switch: `server.setEnabled($0)`.
+        #[unsafe(method(remoteControlToggled:))]
+        fn remote_control_toggled(&self, sender: &objc2_app_kit::NSSwitch) {
+            super::remote_server::set_enabled(sender.state() == 1);
+        }
+
         /// Save: what was typed, through the secrets vault.
         #[unsafe(method(cookieSave:))]
         fn cookie_save(&self, _sender: Option<&AnyObject>) {
@@ -432,6 +440,7 @@ impl HeaderTarget {
             search_extras: RefCell::new(None),
             cookie_field: RefCell::new(None),
             popover: RefCell::new(None),
+            server_row: RefCell::new(None),
             ui: RefCell::new(SessionsUi::default()),
             scale: Cell::new(1.0),
             dragging: Cell::new(None),
@@ -858,6 +867,21 @@ impl HeaderTarget {
             unsafe { p.performClose(None) };
         }
         *self.ivars().cookie_field.borrow_mut() = None;
+        *self.ivars().server_row.borrow_mut() = None;
+    }
+
+    /// `@EnvironmentObject server`: the open popover's row redrawn from the
+    /// server's state now, and the popover resized to fit its status line.
+    fn refresh_server_row(&self) {
+        let Some(row) = self.ivars().server_row.borrow().clone() else { return };
+        let server = super::remote_server::state();
+        fill_server_row(&row, &server);
+        if let Some(p) = self.ivars().popover.borrow().as_ref() {
+            if let Some(view) = p.contentViewController().map(|vc| vc.view()) {
+                view.layoutSubtreeIfNeeded();
+                p.setContentSize(view.fittingSize());
+            }
+        }
     }
 
     /// The cookie row's Save follows the field.
@@ -1502,6 +1526,32 @@ pub struct InfoInputs {
     pub hidden: std::collections::BTreeSet<String>,
     pub mode: LaunchPermissionMode,
     pub has_cookie: bool,
+    /// The Remote Control server's state.
+    pub server: RemoteControlServer,
+}
+
+/// The Remote Control row's views that follow the server.
+#[derive(Clone)]
+struct ServerRow {
+    glyph: Retained<objc2_app_kit::NSImageView>,
+    status: Retained<NSTextField>,
+    switch: Retained<objc2_app_kit::NSSwitch>,
+}
+
+/// The glyph's color, the status line and the switch (`isOn`, disabled
+/// while `isBusy`).
+fn fill_server_row(row: &ServerRow, server: &RemoteControlServer) {
+    row.glyph.setContentTintColor(Some(&named_color(info::server_color(server.pid, server.is_enabled))));
+    row.status.setStringValue(&NSString::from_str(&server.status()));
+    row.switch.setState(if server.is_on() { 1 } else { 0 });
+    row.switch.setEnabled(!server.is_busy);
+}
+
+/// Called by the server's driver on every change.
+pub(super) fn remote_control_changed() {
+    if let Some(t) = HEADER.with(|h| h.borrow().clone()) {
+        t.refresh_server_row();
+    }
 }
 
 impl InfoInputs {
@@ -1519,8 +1569,40 @@ impl InfoInputs {
             hidden: tabs::hidden_tabs(&d),
             mode: LaunchPermissionMode::current(&d),
             has_cookie: s.has_cookie,
+            server: super::remote_server::state(),
         }
     }
+}
+
+/// LaunchSection's Remote Control row: the glyph (11 semibold, 14 wide),
+/// the name over the status line (Fira 12 and 10, spacing 1, the status
+/// wrapping), a spacer and a mini switch.
+fn server_row(mtm: MainThreadMarker, target: &HeaderTarget, server: &RemoteControlServer, width: f64) -> Retained<NSStackView> {
+    let row = stack(mtm, false, 8.0);
+    let img = symbol_image(info::REMOTE_CONTROL_SYMBOL, Some(11.0));
+    let glyph = match img {
+        Some(img) => objc2_app_kit::NSImageView::imageViewWithImage(&img, mtm),
+        None => objc2_app_kit::NSImageView::new(mtm),
+    };
+    pin_size(&glyph, NSSize::new(14.0, 14.0));
+    add(&row, &glyph);
+    let text = stack(mtm, true, 1.0);
+    add(&text, &label(mtm, info::REMOTE_CONTROL, &sans(12.0, Weight::Regular), &NSColor::labelColor()));
+    let status = wrapping(mtm, &server.status(), &sans(10.0, Weight::Regular), &NSColor::secondaryLabelColor(), width - 80.0);
+    add(&text, &status);
+    add(&row, &text);
+    add(&row, &spacer(mtm));
+    let sw = objc2_app_kit::NSSwitch::new(mtm);
+    sw.setControlSize(NSControlSize::Mini);
+    unsafe {
+        sw.setTarget(Some(target.any()));
+        sw.setAction(Some(sel!(remoteControlToggled:)));
+    }
+    add(&row, &sw);
+    let views = ServerRow { glyph, status, switch: sw };
+    fill_server_row(&views, server);
+    *target.ivars().server_row.borrow_mut() = Some(views);
+    row
 }
 
 fn section_title(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
@@ -1579,8 +1661,8 @@ fn info_popover_content(mtm: MainThreadMarker, target: &HeaderTarget, inp: &Info
     add(&v, &tabs_s);
     add(&v, &divider(mtm, 1.0, width));
 
-    // Launch: the permission mode picker. The Remote Control row (the
-    // server's light and switch) waits for the server's wiring (deferred).
+    // Launch: the permission mode picker and the Remote Control server's
+    // row, whose glyph color carries its state.
     let launch_s = stack(mtm, true, 6.0);
     add(&launch_s, &section_title(mtm, info::LAUNCH));
     let row = stack(mtm, false, 8.0);
@@ -1604,6 +1686,7 @@ fn info_popover_content(mtm: MainThreadMarker, target: &HeaderTarget, inp: &Info
     }
     add(&row, &picker);
     add(&launch_s, &row);
+    add(&launch_s, &server_row(mtm, target, &inp.server, width));
     add(&v, &launch_s);
     add(&v, &divider(mtm, 1.0, width));
 
@@ -1835,8 +1918,22 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     lines.push(format!("usage popover: text=\"{}\"", summary(&usage_popover_content(mtm, &target, &sample))));
     let none = UsageSnapshot { has_cookie: false, usage: None, ..sample.clone() };
     lines.push(format!("usage popover, no cookie: text=\"{}\"", summary(&usage_popover_content(mtm, &target, &none))));
-    let inp = InfoInputs { cli: true, fira: false, hidden: Default::default(), mode: LaunchPermissionMode::Inherit, has_cookie: false };
+    // A made-up server state: the selftest never starts the server, so no
+    // launchd agent is loaded or unloaded.
+    let mut server = RemoteControlServer::new();
+    server.is_enabled = true;
+    server.pid = Some(4242);
+    server.live_sessions = 1;
+    let inp = InfoInputs { cli: true, fira: false, hidden: Default::default(), mode: LaunchPermissionMode::Inherit, has_cookie: false, server };
     let info_v = info_popover_content(mtm, &target, &inp);
+    if let Some(row) = target.ivars().server_row.borrow().as_ref() {
+        lines.push(format!(
+            "remote control row: status=\"{}\" switch on={} enabled={}",
+            row.status.stringValue(),
+            row.switch.state() == 1,
+            row.switch.isEnabled()
+        ));
+    }
     lines.push(format!("info popover: sections={} text=\"{}\"", info_v.arrangedSubviews().count(), summary(&info_v)));
     let root = build_root(mtm, &target, None, &FixedTab::ALL);
     lines.push(format!("panel content: active={} views={}", target.ivars().active.get().raw_value(), root.subviews().count()));

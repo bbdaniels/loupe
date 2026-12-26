@@ -16,11 +16,11 @@
 //! and std::fs. Swift's `@MainActor` service with its detached tasks is
 //! [`RemoteControlServer`], a state machine that hands back [`Job`]s for the
 //! driver to run off the main thread and report back. [`RemoteControlServer::drive`]
-//! is a blocking driver that runs them in order. The 15 second poll and the
-//! `UserDefaults.didChangeNotification` observer are the app shell's run
-//! loop (deferred with it): each tick calls `refresh()`, each defaults
-//! change calls `sync_with_permission_mode()`. The os.Logger lines are not
-//! ported.
+//! is a blocking driver that runs them in order. The HUD's driver, with the
+//! 15 second poll (each tick calls `refresh()`) and the
+//! `UserDefaults.didChangeNotification` observer (each change calls
+//! `sync_with_permission_mode()`), is `ui/remote_server.rs`. The os.Logger
+//! lines are not ported.
 
 use crate::procs::classifier::{ClaudeProcKind, ProcessTable};
 use crate::procs::parent_watch::is_swift_whitespace;

@@ -1269,9 +1269,16 @@ impl launch::SetupSteps for AppSetup {
     }
 
     // The session history (its scan runs the titler, which calls claude,
-    // and the iMac mirror), Remote Control and the Touch ID unlock belong
-    // to their own slices and are not started here.
-    fn start_remote_control(&mut self) {}
+    // and the iMac mirror) and the Touch ID unlock belong to their own
+    // slices and are not started here.
+
+    /// `remoteControlServer.start()`: observe the launchd agent, and keep
+    /// its permission mode in step with the picker.
+    fn start_remote_control(&mut self) {
+        if let Some(mtm) = MainThreadMarker::new() {
+            super::remote_server::start(mtm);
+        }
+    }
 
     /// `sessionHistoryService.vaultProjects = vaultProjectService` and its
     /// `liveSessionIds`: the history files its sessions through the vault's

@@ -42,6 +42,7 @@ mod katex;
 mod markdown;
 mod note;
 mod projects;
+mod remote_server;
 mod shell;
 mod today;
 
