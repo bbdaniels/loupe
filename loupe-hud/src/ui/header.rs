@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSBox, NSButton, NSClickGestureRecognizer, NSColor, NSControlSize, NSControlTextEditingDelegate,
     NSFont, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
@@ -27,7 +27,9 @@ use objc2_app_kit::{
     NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSStackView, NSStackViewDistribution,
     NSTextField, NSTextFieldDelegate, NSView, NSViewController,
 };
-use objc2_foundation::{NSEdgeInsets, NSNotification, NSObject, NSObjectProtocol, NSRect, NSRectEdge, NSSize, NSString};
+use objc2_app_kit::{NSAnimationContext, NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventType};
+use objc2_foundation::{NSEdgeInsets, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString};
+use objc2_quartz_core::{kCAMediaTimingFunctionEaseInEaseOut, CAMediaTimingFunction};
 
 use super::markdown::{custom_box, divider, family_font, highlighted_text, pin_size, stack, symbol_image};
 use crate::header::info::{self, CookieRow};
@@ -236,6 +238,8 @@ pub struct Ivars {
     popover: RefCell<Option<Retained<NSPopover>>>,
     ui: RefCell<SessionsUi>,
     scale: Cell<f64>,
+    /// TabBar's `draggingTab`, with where its slot sat when the drag began.
+    dragging: Cell<Option<(FixedTab, NSPoint)>>,
 }
 
 define_class!(
@@ -269,6 +273,8 @@ define_class!(
     unsafe impl NSTextFieldDelegate for HeaderTarget {}
 
     impl HeaderTarget {
+        /// The slot's button action: reached only by an accessibility
+        /// press, since [`TabPressView`] takes the pointer's.
         #[unsafe(method(tabClicked:))]
         fn tab_clicked(&self, sender: &NSButton) {
             if let Some(tab) = FixedTab::ALL.get(sender.tag() as usize) {
@@ -428,6 +434,7 @@ impl HeaderTarget {
             popover: RefCell::new(None),
             ui: RefCell::new(SessionsUi::default()),
             scale: Cell::new(1.0),
+            dragging: Cell::new(None),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -486,6 +493,77 @@ impl HeaderTarget {
                 button.setContentTintColor(Some(&color));
             }
         }
+    }
+
+    fn tab_slot(&self, tab: FixedTab) -> Option<Retained<NSBox>> {
+        self.ivars().tab_slots.borrow().iter().find(|(t, _, _)| *t == tab).map(|(_, s, _)| s.clone())
+    }
+
+    /// DragGesture's first `onChanged`: `draggingTab = tab`, drawn at 0.6
+    /// and above its neighbors (`zIndex(1)`).
+    fn begin_drag(&self, tab: FixedTab) {
+        let Some(slot) = self.tab_slot(tab) else { return };
+        self.ivars().dragging.set(Some((tab, slot.frame().origin)));
+        slot.setAlphaValue(tabs::DRAGGING_OPACITY);
+        slot.setWantsLayer(true);
+        if let Some(layer) = slot.layer() {
+            layer.setZPosition(1.0);
+        }
+    }
+
+    /// `dragOffset = value.translation.width`: the slot follows the
+    /// pointer sideways (`offset(x:)`), outside the stack's layout.
+    fn drag_to(&self, dx: f64) {
+        let Some((tab, origin)) = self.ivars().dragging.get() else { return };
+        if let Some(slot) = self.tab_slot(tab) {
+            slot.setFrameOrigin(NSPoint::new(origin.x + dx, origin.y));
+        }
+    }
+
+    /// `onEnded`: the slots moved, rounded; the order rewritten and saved
+    /// (`tabOrder`) when it moves, the strip reordered over 0.18 s eased
+    /// in and out. As Swift's, `draggingTab = nil` and `dragOffset = 0` sit
+    /// outside the `withAnimation`, so the dragged slot drops its offset at
+    /// once and only the reorder slides.
+    fn end_drag(&self, dx: f64) {
+        let Some((tab, origin)) = self.ivars().dragging.take() else { return };
+        if let Some(slot) = self.tab_slot(tab) {
+            slot.setAlphaValue(1.0);
+            if let Some(layer) = slot.layer() {
+                layer.setZPosition(0.0);
+            }
+            slot.setFrameOrigin(origin);
+        }
+        let slots = tabs::slots_for_drag(dx);
+        if slots == 0 {
+            return;
+        }
+        let mut d = UserDefaults::standard();
+        let Some(order) = tabs::move_tab(&tabs::ordered_tabs(&d), &tabs::hidden_tabs(&d), tab, slots) else { return };
+        tabs::set_order(&mut d, &order);
+        self.reorder_tab_strip();
+    }
+
+    /// The strip's slots put in the saved order, the move animated
+    /// (`withAnimation(.easeInOut(duration: 0.18))`).
+    fn reorder_tab_strip(&self) {
+        let visible = current_tabs();
+        let Some(strip) = self.ivars().tab_slots.borrow().first().and_then(|(_, s, _)| unsafe { s.superview() }) else { return };
+        let Some(strip) = strip.downcast::<NSStackView>().ok() else { return };
+        let mut slots = std::mem::take(&mut *self.ivars().tab_slots.borrow_mut());
+        slots.sort_by_key(|(t, _, _)| visible.iter().position(|v| v == t).unwrap_or(usize::MAX));
+        NSAnimationContext::beginGrouping();
+        let ctx = NSAnimationContext::currentContext();
+        ctx.setDuration(tabs::REORDER_ANIMATION);
+        ctx.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseInEaseOut })));
+        ctx.setAllowsImplicitAnimation(true);
+        for (i, (_, slot, _)) in slots.iter().enumerate() {
+            strip.removeArrangedSubview(slot);
+            strip.insertArrangedSubview_atIndex(slot, i as isize);
+        }
+        strip.layoutSubtreeIfNeeded();
+        NSAnimationContext::endGrouping();
+        *self.ivars().tab_slots.borrow_mut() = slots;
     }
 
     /// The tab strip again, after a tab was hidden or shown.
@@ -795,9 +873,84 @@ fn current_tabs() -> Vec<FixedTab> {
 
 // MARK: - The header row
 
+define_class!(
+    // A tab slot's press: TabBar's `onTapGesture` and its
+    // `DragGesture(minimumDistance: 6)`, laid over the slot's icon. A press
+    // that moves 6 points is a drag that reorders; one that does not is a
+    // tap that switches the tab. Swift's tabs are not buttons for the same
+    // reason (a button's press competed with the drag), so this view takes
+    // the press and the icon under it only draws.
+    #[unsafe(super(NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudTabPressView"]
+    #[ivars = Cell<FixedTab>]
+    struct TabPressView;
+
+    impl TabPressView {
+        /// The HUD panel does not take focus before a click (it is a
+        /// non-activating panel), and a SwiftUI gesture acts on the first.
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, down: &NSEvent) {
+            self.track(down);
+        }
+    }
+);
+
+impl TabPressView {
+    fn new(mtm: MainThreadMarker, tab: FixedTab) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Cell::new(tab));
+        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
+    }
+
+    /// The press followed until the button is let go, in the window's
+    /// coordinates (a drag's translation, as DragGesture's).
+    fn track(&self, down: &NSEvent) {
+        let Some(window) = self.window() else { return };
+        let tab = self.ivars().get();
+        let start = down.locationInWindow();
+        let mut dragging = false;
+        loop {
+            let Some(e) = window.nextEventMatchingMask(NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp) else {
+                break;
+            };
+            let p = e.locationInWindow();
+            let (dx, dy) = (p.x - start.x, p.y - start.y);
+            if e.r#type() == NSEventType::LeftMouseUp {
+                if dragging {
+                    with_header(|t| t.end_drag(dx));
+                } else {
+                    with_header(|t| t.select(tab));
+                }
+                break;
+            }
+            if !dragging && tabs::is_drag(dx, dy) {
+                dragging = true;
+                with_header(|t| t.begin_drag(tab));
+            }
+            if dragging {
+                with_header(|t| t.drag_to(dx));
+            }
+        }
+    }
+}
+
+/// The press view laid over a slot's icon, filling it.
+fn press_over(mtm: MainThreadMarker, button: &NSButton, tab: FixedTab) -> Retained<TabPressView> {
+    let press = TabPressView::new(mtm, tab);
+    press.setFrame(button.bounds());
+    press.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+    button.addSubview(&press);
+    press
+}
+
 /// TabBar: a slot per visible tab, 28 by 24, the active one on the accent
-/// color at 0.12. Clicks switch tabs; the drag that reorders them and its
-/// 0.18 s animation are not ported (deferred). Projects wears the
+/// color at 0.12. A tap switches tabs and a sideways drag of 6 points or
+/// more reorders them ([`TabPressView`]). Projects wears the
 /// LoupeLogo asset, 15 points times the font scale, from the bundle's
 /// Resources (slice B1); outside a bundle its slot shows its SF symbol.
 fn fill_tab_strip(mtm: MainThreadMarker, target: &HeaderTarget, strip: &NSStackView, visible: &[FixedTab]) {
@@ -818,7 +971,8 @@ fn fill_tab_strip(mtm: MainThreadMarker, target: &HeaderTarget, strip: &NSStackV
             None => symbol_button(mtm, tab.icon(), AppFont::Caption.size(scale), &NSColor::secondaryLabelColor(), target.any(), sel!(tabClicked:)),
         };
         b.setTag(FixedTab::ALL.iter().position(|t| t == tab).unwrap_or(0) as isize);
-        b.setToolTip(Some(&NSString::from_str(tab.help())));
+        let press = press_over(mtm, &b, *tab);
+        press.setToolTip(Some(&NSString::from_str(tab.help())));
         let v: &NSView = &b;
         slot.setContentView(Some(v));
         pin_size(&slot, NSSize::new(SLOT_WIDTH, SLOT_HEIGHT));
@@ -1475,6 +1629,16 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         bar.arrangedSubviews().count(),
         summary(&bar)
     ));
+    // Each slot's press view over its icon; the drag itself is not run,
+    // since its end saves the order in the app's defaults.
+    let pressed = target
+        .ivars()
+        .tab_slots
+        .borrow()
+        .iter()
+        .filter(|(_, _, b)| b.subviews().iter().any(|v| v.isKindOfClass(TabPressView::class())))
+        .count();
+    lines.push(format!("tab strip: press views={pressed}"));
     let (list, ids) = sections_view(mtm, &target, &sample_rows(now), &HashMap::new(), &HashSet::new(), &HashSet::new(), &HashMap::new(), 1.0);
     lines.push(format!("sessions tab: rows={} text=\"{}\"", ids.len(), summary(&list)));
     let (search, _, _) = search_bar(mtm, &target, 1.0);
