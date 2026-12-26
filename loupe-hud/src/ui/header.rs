@@ -459,6 +459,9 @@ impl HeaderTarget {
     }
 
     fn select(&self, tab: FixedTab) {
+        if !crate::header::tabs::shows_anew(self.ivars().active.get(), tab) {
+            return;
+        }
         self.ivars().active.set(tab);
         self.restyle_tab_slots();
         self.show_body();

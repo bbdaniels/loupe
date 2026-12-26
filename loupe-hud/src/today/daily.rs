@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use crate::sessions::filing::{civil_from_days, days_from_civil};
 use crate::sessions::trim_spaces;
 use crate::vault::access::NoteFile;
+use crate::projects::actions::rescan;
 use crate::vault::project::VaultProject;
 use crate::vault::service::VaultProjectService;
 use crate::vault::{civil, midnight, same_local_day, start_of_day, write_atomically, Zone, MONTHS, WEEKDAYS};
@@ -124,16 +125,30 @@ pub fn load(store: &dyn NoteStore, path: Option<&Path>) -> Option<String> {
 }
 
 /// `vaultManager.ensureDailyNote(for:projects:)` for the Today tab and the
-/// launch: today's note made from the projects when missing. The projects
-/// are the service's when it has published some, else the vault scanned
-/// here (Swift's `currentProjects()` scans once when it has none); the
-/// service's lock is not held across the scan. Returns the note written and
-/// how many projects it listed.
+/// launch: today's note made from the projects when missing, the projects
+/// read as `currentProjects()` reads them. The service's when it has
+/// published some; when it has none but knows its vault, it is scanned and
+/// the result published (`refresh()`), with the lock not held across the
+/// scan ([`rescan`]); when it knows no vault yet, the app's launch scan is
+/// still running on a service of its own that will be swapped in, so the
+/// vault is scanned here, in place of Swift's wait for that scan. Returns
+/// the note written and how many projects it listed.
 pub fn ensure(vault: &Path, date: f64, now: f64, service: &Mutex<VaultProjectService>) -> Option<(PathBuf, usize)> {
     let mut count = 0;
     let path = crate::vault::manager::ensure_daily_note(vault, date, now, || {
-        let published = service.lock().unwrap_or_else(|e| e.into_inner()).projects().to_vec();
-        let projects = if published.is_empty() { VaultProject::scan(vault) } else { published };
+        let lock = || service.lock().unwrap_or_else(|e| e.into_inner());
+        let (published, has_vault) = {
+            let s = lock();
+            (s.projects().to_vec(), s.vault_path().is_some())
+        };
+        let projects = if !published.is_empty() {
+            published
+        } else if has_vault {
+            rescan(service);
+            lock().projects().to_vec()
+        } else {
+            VaultProject::scan(vault)
+        };
         count = projects.len();
         projects
     })?;
@@ -162,13 +177,21 @@ pub fn appended(existing: Option<&str>, line: &str) -> String {
     }
 }
 
+/// `DailyNoteSection.isToday`: `Calendar.isDateInToday(date)` for the date
+/// the section was last drawn for. The section keeps that date until the
+/// tab draws it again, so once midnight passes the capture is hidden and
+/// refused for the day before, never written into the new day's note.
+pub fn shows_capture(shown_date: f64, now: f64) -> bool {
+    same_local_day(shown_date, now)
+}
+
 /// `append()`: the capture, trimmed of spaces (not line breaks), added to
 /// the note when it is not empty and the day is today. True when it was
 /// written, when the field is cleared and the note read again.
 pub fn append(store: &dyn NoteStore, path: Option<&Path>, capture: &str, date: f64, now: f64) -> bool {
     let text = trim_spaces(capture);
     let Some(path) = path else { return false };
-    if text.is_empty() || !same_local_day(date, now) {
+    if text.is_empty() || !shows_capture(date, now) {
         return false;
     }
     let line = capture_line(text, now);
@@ -264,6 +287,19 @@ mod tests {
     }
 
     #[test]
+    fn after_midnight_the_day_last_drawn_takes_no_capture() {
+        let store = MemoryStore::default();
+        let drawn = selected_date(at(2026, 12, 26, 23.9), 0);
+        let after = at(2026, 12, 27, 0.05);
+        assert!(shows_capture(drawn, at(2026, 12, 26, 23.95)));
+        assert!(!shows_capture(drawn, after));
+        let path = note_path(Some(Path::new("/v")), drawn).unwrap();
+        assert!(!append(&store, Some(&path), "late", drawn, after));
+        assert_eq!(store.read(&path), None);
+        assert_eq!(store.read(Path::new("/v/Daily Notes/2026-12-27.md")), None);
+    }
+
+    #[test]
     fn the_file_store_reads_utf8_and_writes_in_place() {
         let dir = TempDir::new("today-store");
         let path = dir.path().join("n.md");
@@ -290,6 +326,22 @@ mod tests {
         // Already there: nothing is written again.
         assert_eq!(ensure(dir.path(), now, now, &service), None);
         assert_eq!(created_log_line(now, 3), "Created daily note: 2026-12-26 from 3 projects");
+    }
+
+    #[test]
+    fn a_started_service_with_no_projects_is_scanned_and_publishes_them() {
+        let dir = TempDir::new("today-ensure-publish");
+        let service = Mutex::new(VaultProjectService::shared_locator());
+        service.lock().unwrap().start(Some(dir.path().to_path_buf()));
+        assert!(service.lock().unwrap().projects().is_empty());
+        let folder = dir.path().join("Made Up");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Tasks.md"), "---\nproject: Made Up\nstatus: active\n---\n\n## Active\n- [ ] a made-up task\n").unwrap();
+        let now = at(2026, 12, 26, 10.0);
+        let (path, projects) = ensure(dir.path(), now, now, &service).unwrap();
+        assert_eq!(projects, 1);
+        assert_eq!(service.lock().unwrap().projects().len(), 1);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("### Made Up"));
     }
 
     #[test]

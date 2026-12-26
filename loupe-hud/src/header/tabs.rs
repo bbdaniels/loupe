@@ -197,9 +197,24 @@ pub fn is_drag(dx: f64, dy: f64) -> bool {
     (dx * dx + dy * dy).sqrt() >= DRAG_MINIMUM_DISTANCE
 }
 
+/// Whether choosing `chosen` while `active` is shown builds its body anew.
+/// HUDContentView's `switch activeFixedTab` makes a new view, with fresh
+/// `@State` and its `onAppear`, only when the tab changes; a click on the
+/// tab already shown sets the same value, and the view and what was typed
+/// in it stay.
+pub fn shows_anew(active: FixedTab, chosen: FixedTab) -> bool {
+    active != chosen
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_different_tab_is_shown_anew() {
+        assert!(shows_anew(FixedTab::Today, FixedTab::Ask));
+        assert!(!shows_anew(FixedTab::Ask, FixedTab::Ask));
+    }
     use crate::vault::access::MemoryDefaults;
     use FixedTab::*;
 

@@ -100,6 +100,11 @@ pub fn words(draft: &str) -> Option<&str> {
     (!w.is_empty()).then_some(w)
 }
 
+/// The question field each time the tab is shown: HUDContentView's switch
+/// builds a new AskTabView, so its `@State draft` starts over, and Send is
+/// disabled with it.
+pub const DRAFT_WHEN_SHOWN: &str = "";
+
 /// Whether the entries changed so the view must be built again (and
 /// scrolled to the last, as `onChange(of: entries.last)` does).
 pub fn last_changed(before: &[Entry], after: &[Entry]) -> bool {
@@ -164,6 +169,12 @@ mod tests {
     fn only_words_that_are_not_blank_are_sent() {
         assert_eq!(words("  what next?\n"), Some("what next?"));
         assert_eq!(words(" \n\t"), None);
+    }
+
+    #[test]
+    fn the_tab_shown_again_starts_with_an_empty_question_and_send_disabled() {
+        assert_eq!(DRAFT_WHEN_SHOWN, "");
+        assert_eq!(words(DRAFT_WHEN_SHOWN), None);
     }
 
     #[test]

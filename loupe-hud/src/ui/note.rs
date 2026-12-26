@@ -90,9 +90,7 @@ define_class!(
         fn text_did_change(&self, _n: &NSNotification) {
             let Some(text) = self.ivars().text_view.borrow().as_ref().map(|t| t.string().to_string()) else { return };
             let generation = self.ivars().model.borrow_mut().edited(text);
-            if let Some(g) = generation {
-                self.schedule_autosave(g);
-            }
+            self.schedule_autosave(generation);
             self.show_status();
         }
     }
@@ -457,9 +455,7 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     let generation = target.ivars().model.borrow_mut().edited("# A made-up note, edited\n".into());
     target.show_status();
     let saving = summary(&target.ivars().status.borrow().clone().expect("status"));
-    if let Some(g) = generation {
-        target.autosave_fired(g);
-    }
+    target.autosave_fired(generation);
     out.push(format!(
         "note editor: editing={} before=\"{saving}\" after=\"{}\" text=\"{}\"",
         target.ivars().text_view.borrow().is_some(),

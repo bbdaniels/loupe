@@ -185,8 +185,14 @@ impl AskTarget {
         });
     }
 
-    /// The tab was chosen (`onAppear`): read, and to the last exchange.
+    /// The tab was chosen: SwiftUI's AskTabView is new, so the question
+    /// starts over (Send disabled with it), and its `onAppear` reads and
+    /// scrolls to the last exchange.
     fn appeared(&self) {
+        if let Some(f) = self.ivars().field.borrow().as_ref() {
+            f.setStringValue(&NSString::from_str(plain::DRAFT_WHEN_SHOWN));
+        }
+        self.show_send();
         self.refresh();
         self.scroll_to_last();
     }

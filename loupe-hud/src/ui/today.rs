@@ -232,6 +232,8 @@ pub(super) fn ensure_daily_note(projects: Arc<Mutex<VaultProjectService>>, date:
     std::thread::spawn(move || {
         if let Some((_, count)) = daily::ensure(&vault, date, crate::vault::now(), &projects) {
             vault_logger().write(Level::Info, Privacy::Private, &daily::created_log_line(date, count));
+            // The projects may have been scanned and published for it.
+            super::projects::changed();
         }
         if let Some(then) = then {
             main_thread::post(then);
@@ -292,6 +294,18 @@ define_class!(
         /// The send button shows while the capture is not empty.
         #[unsafe(method(controlTextDidChange:))]
         fn control_text_did_change(&self, _n: &NSNotification) {
+            // The capture changed, so SwiftUI draws the section again: past
+            // midnight its date is no longer today and the field goes.
+            // Drawn after the edit has returned, the field being removed.
+            if !self.shows_capture() {
+                let weak = objc2::rc::Weak::from_retained(&self.retain());
+                crate::platform::main_thread::post_local(self.mtm(), move || {
+                    if let Some(t) = weak.load() {
+                        t.rebuild();
+                    }
+                });
+                return;
+            }
             self.show_send();
         }
     }
@@ -346,7 +360,7 @@ define_class!(
 
         #[unsafe(method(openInWindow:))]
         fn open_in_window(&self, _sender: Option<&AnyObject>) {
-            let Some(path) = daily::note_path(vault_path().as_deref(), self.date()) else { return };
+            let Some(path) = daily::note_path(vault_path().as_deref(), self.shown_date()) else { return };
             let Some(mtm) = MainThreadMarker::new() else { return };
             super::note::open_note(mtm, daily::window_note(&path, daily::modification_date(&path)));
         }
@@ -382,8 +396,21 @@ impl TodayTarget {
         daily::selected_date(crate::vault::now(), self.ivars().day_offset.get())
     }
 
+    /// TodayView's `isToday`, for the navigator: the offset is zero.
     fn is_today(&self) -> bool {
         self.ivars().day_offset.get() == 0
+    }
+
+    /// The date the section was last drawn for (DailyNoteSection's `date`),
+    /// which the capture and "Open in window" use; `selectedDate` before
+    /// the first draw.
+    fn shown_date(&self) -> f64 {
+        self.ivars().content_date.get().unwrap_or_else(|| self.date())
+    }
+
+    /// DailyNoteSection's `isToday`: the date drawn is still today.
+    fn shows_capture(&self) -> bool {
+        daily::shows_capture(self.shown_date(), crate::vault::now())
     }
 
     fn record(&self, mtm: MainThreadMarker, view: &NSView, click: Click) {
@@ -450,7 +477,7 @@ impl TodayTarget {
     /// again. The write's error is ignored (`try?`).
     fn append(&self) {
         let Some(field) = self.ivars().capture_field.borrow().clone() else { return };
-        let date = self.date();
+        let date = self.shown_date();
         let path = daily::note_path(vault_path().as_deref(), date);
         let text = field.stringValue().to_string();
         if daily::append(&FileNoteStore, path.as_deref(), &text, date, crate::vault::now()) {
@@ -573,7 +600,7 @@ impl TodayTarget {
         if self.ivars().collapsed.get() {
             return;
         }
-        if self.is_today() {
+        if self.shows_capture() {
             add(&section, &self.capture_row(mtm));
         }
         let content = self.ivars().content.borrow().clone();

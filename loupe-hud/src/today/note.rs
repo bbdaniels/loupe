@@ -103,33 +103,7 @@ pub fn obsidian_url(vault_name: Option<&str>, relative_path: &str) -> Option<Str
 /// `loadContent()`: the text with Windows line ends made Unix ones, or the
 /// reason it was not read.
 pub fn load(path: &Path) -> Result<String, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(s) => Ok(s.replace("\r\n", "\n")),
-            Err(_) => Err(not_read_reason(path)),
-        },
-        Err(e) => Err(io_reason(path, &e)),
-    }
-}
-
-/// Foundation's descriptions of a file it could not read, the ones a user
-/// meets; others take the system's text.
-fn io_reason(path: &Path, e: &std::io::Error) -> String {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            format!("The file “{name}” couldn’t be opened because there is no such file.")
-        }
-        std::io::ErrorKind::PermissionDenied => {
-            format!("The file “{name}” couldn’t be opened because you don’t have permission to view it.")
-        }
-        _ => format!("The file “{name}” couldn’t be opened."),
-    }
-}
-
-fn not_read_reason(path: &Path) -> String {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    format!("The file “{name}” couldn’t be opened because the text encoding of its contents can’t be determined.")
+    super::read_utf8(path).map(|s| s.replace("\r\n", "\n"))
 }
 
 /// What the window holds: the text, the text last saved, the save error and
@@ -168,31 +142,30 @@ impl NoteModel {
         }
     }
 
-    /// `onChange(of: content)` from the editor: the new text, and the
-    /// generation the autosave scheduled now must still hold when it fires.
-    /// Setting the same text again does not count as a change.
-    pub fn edited(&mut self, text: String) -> Option<u64> {
-        if text == self.content {
-            return None;
-        }
+    /// The editor binding's `set`: the new text, and the generation the
+    /// autosave scheduled now must still hold when it fires. Swift's binding
+    /// schedules a save on every set, whatever the text, so this does too.
+    pub fn edited(&mut self, text: String) -> u64 {
         self.content = text;
         self.generation += 1;
-        Some(self.generation)
+        self.generation
     }
 
-    /// The preview's checkbox change: written straight away, so the text and
-    /// the saved text move together and no autosave is scheduled. Swift
-    /// sets `lastSavedContent` first, so its `onChange` sees no difference.
+    /// The preview's checkbox change: the markdown view wrote the file, so
+    /// the text and the saved text move together. Swift neither cancels an
+    /// autosave already waiting nor clears the save error here, so the
+    /// generation is left alone: a waiting autosave still fires and writes.
     pub fn checkbox_changed(&mut self, text: String) {
         self.last_saved = text.clone();
         self.content = text;
-        self.generation += 1;
     }
 
     /// The text to save when the autosave of `generation` fires; None when a
-    /// later change replaced it, or nothing changed.
+    /// later change replaced it. Swift's `saveContent()` writes whether or
+    /// not the text differs from what was saved, which is how a save that
+    /// succeeds clears an earlier failure's error.
     pub fn due(&self, generation: u64) -> Option<String> {
-        (generation == self.generation && self.content != self.last_saved).then(|| self.content.clone())
+        (generation == self.generation).then(|| self.content.clone())
     }
 
     /// `saveContent()`'s outcome for the text it wrote.
@@ -207,20 +180,25 @@ impl NoteModel {
     }
 }
 
-/// `saveContent()`'s write, atomic as `write(to:atomically: true)`.
+/// `saveContent()`'s write, atomic as `write(to:atomically: true)`, and
+/// the error's `localizedDescription` as Foundation writes it: a write
+/// refused names the file and its folder (error 513), and a missing folder
+/// is reported, as Foundation does, under the file's name (error 4).
 pub fn save(path: &Path, text: &str) -> Result<(), String> {
-    crate::vault::write_atomically(path, text).map_err(|e| {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match e.kind() {
-            std::io::ErrorKind::PermissionDenied => {
-                format!("You don’t have permission to save the file “{name}”.")
-            }
-            std::io::ErrorKind::NotFound => {
-                format!("The folder “{name}” doesn’t exist.")
-            }
-            _ => format!("The file “{name}” couldn’t be saved."),
+    crate::vault::write_atomically(path, text).map_err(|e| save_error_text(path, e.kind()))
+}
+
+fn save_error_text(path: &Path, kind: std::io::ErrorKind) -> String {
+    let last = |p: Option<&Path>| p.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = last(Some(path));
+    match kind {
+        std::io::ErrorKind::PermissionDenied => {
+            let folder = last(path.parent());
+            format!("You don’t have permission to save the file “{name}” in the folder “{folder}”.")
         }
-    })
+        std::io::ErrorKind::NotFound => format!("The folder “{name}” doesn’t exist."),
+        _ => format!("The file “{name}” couldn’t be saved."),
+    }
 }
 
 #[cfg(test)]
@@ -274,7 +252,7 @@ mod tests {
         // The oddity kept: an unread note reads as being saved.
         assert_eq!(missing.status(), Some(SAVING_TEXT));
         std::fs::write(&path, [0xffu8]).unwrap();
-        assert!(load(&path).unwrap_err().contains("text encoding"));
+        assert!(load(&path).unwrap_err().ends_with("using text encoding Unicode (UTF-8)."));
     }
 
     #[test]
@@ -285,20 +263,40 @@ mod tests {
     #[test]
     fn only_the_last_change_s_autosave_writes() {
         let mut m = NoteModel::loaded(Ok("a".into()));
-        let first = m.edited("ab".into()).unwrap();
-        let second = m.edited("abc".into()).unwrap();
-        assert_eq!(m.edited("abc".into()), None);
+        let first = m.edited("ab".into());
+        let second = m.edited("abc".into());
         assert_eq!(m.due(first), None);
         assert_eq!(m.due(second).as_deref(), Some("abc"));
         m.saved("abc", Ok(()));
         assert_eq!(m.status(), Some(SAVED_TEXT));
-        assert_eq!(m.due(second), None);
+    }
+
+    #[test]
+    fn setting_the_same_text_again_still_schedules_a_save() {
+        let mut m = NoteModel::loaded(Ok("a".into()));
+        let g = m.edited("a".into());
+        assert_eq!(m.due(g).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn editing_back_to_the_saved_text_after_a_failed_save_clears_the_error() {
+        let mut m = NoteModel::loaded(Ok("a".into()));
+        let g = m.edited("b".into());
+        let text = m.due(g).unwrap();
+        m.saved(&text, Err("disk full".into()));
+        assert!(m.save_error.is_some());
+        // Back to the text last saved: Swift's autosave still writes it.
+        let g = m.edited("a".into());
+        let text = m.due(g).expect("the autosave writes even an unchanged text");
+        m.saved(&text, Ok(()));
+        assert_eq!(m.save_error, None);
+        assert_eq!(m.status(), Some(SAVED_TEXT));
     }
 
     #[test]
     fn a_failed_save_keeps_the_text_unsaved_and_says_why() {
         let mut m = NoteModel::loaded(Ok("a".into()));
-        let g = m.edited("b".into()).unwrap();
+        let g = m.edited("b".into());
         let text = m.due(g).unwrap();
         m.saved(&text, Err("disk full".into()));
         assert_eq!(m.save_error.as_deref(), Some("Failed to save: disk full"));
@@ -312,7 +310,14 @@ mod tests {
         let mut m = NoteModel::loaded(Ok("- [ ] a".into()));
         m.checkbox_changed("- [x] a".into());
         assert_eq!(m.status(), Some(SAVED_TEXT));
-        assert_eq!(m.due(m.generation), None);
+    }
+
+    #[test]
+    fn a_checkbox_change_leaves_a_waiting_autosave_to_write() {
+        let mut m = NoteModel::loaded(Ok("- [ ] a".into()));
+        let g = m.edited("- [ ] a\nb".into());
+        m.checkbox_changed("- [x] a\nb".into());
+        assert_eq!(m.due(g).as_deref(), Some("- [x] a\nb"));
     }
 
     #[test]
@@ -322,5 +327,17 @@ mod tests {
         save(&path, "x").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "x");
         assert!(save(&dir.path().join("none/n.md"), "x").is_err());
+    }
+
+    #[test]
+    fn a_refused_save_names_the_file_and_its_folder() {
+        assert_eq!(
+            save_error_text(Path::new("/v/Daily Notes/2026-12-26.md"), std::io::ErrorKind::PermissionDenied),
+            "You don’t have permission to save the file “2026-12-26.md” in the folder “Daily Notes”."
+        );
+        assert_eq!(
+            save_error_text(Path::new("/v/none/n.md"), std::io::ErrorKind::NotFound),
+            "The folder “n.md” doesn’t exist."
+        );
     }
 }

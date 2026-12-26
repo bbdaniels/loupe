@@ -140,7 +140,7 @@ pub fn request_path(url: &str) -> Result<String, String> {
 /// holds (so a request is never shown twice, and a bad one does not pile up
 /// in the requests folder), then parsed. The request, or the log line.
 pub fn take_request(path: &str) -> Result<EditRequest, String> {
-    let data = std::fs::read(path).map_err(|e| format!("Edit request not read: {path}: {}", describe(&e)))?;
+    let data = std::fs::read(path).map_err(|e| format!("Edit request not read: {path}: {}", super::read_error_text(Path::new(path), &e)))?;
     let _ = std::fs::remove_file(path);
     let name = crate::procs::last_path_component(path);
     edit_request::parse(&data).map_err(|f| match f {
@@ -150,24 +150,11 @@ pub fn take_request(path: &str) -> Result<EditRequest, String> {
 }
 
 /// The text a panel opens on, or the log line (and a beep) when it is not
-/// read as UTF-8.
+/// read as UTF-8: the error's `localizedDescription`, as the note window
+/// shows it.
 pub fn read_text(request: &EditRequest) -> Result<String, String> {
     let file = &request.file;
-    match std::fs::read(file) {
-        Ok(bytes) => String::from_utf8(bytes).map_err(|_| {
-            format!("Edit text not read: {file}: The file couldn’t be opened because it isn’t in the correct format.")
-        }),
-        Err(e) => Err(format!("Edit text not read: {file}: {}", describe(&e))),
-    }
-}
-
-/// An error's text for the log, in place of `localizedDescription`.
-fn describe(e: &std::io::Error) -> String {
-    match e.kind() {
-        std::io::ErrorKind::NotFound => "The file doesn’t exist.".to_string(),
-        std::io::ErrorKind::PermissionDenied => "You don’t have permission.".to_string(),
-        _ => e.to_string(),
-    }
+    super::read_utf8(std::path::Path::new(file)).map_err(|e| format!("Edit text not read: {file}: {e}"))
 }
 
 // MARK: - Send
@@ -313,7 +300,11 @@ mod tests {
         assert_eq!(take_request(bad.to_str().unwrap()), Err("Malformed edit request, ignored: b.loupeedit".into()));
 
         let gone = dir.path().join("gone.loupeedit");
-        assert!(take_request(gone.to_str().unwrap()).unwrap_err().starts_with("Edit request not read: "));
+        let gone = gone.to_str().unwrap();
+        assert_eq!(
+            take_request(gone),
+            Err(format!("Edit request not read: {gone}: The file “gone.loupeedit” couldn’t be opened because there is no such file."))
+        );
     }
 
     #[test]
@@ -323,7 +314,17 @@ mod tests {
         std::fs::write(&f, "hello\n").unwrap();
         assert_eq!(read_text(&request(f.to_str().unwrap())).as_deref(), Ok("hello\n"));
         std::fs::write(&f, [0xffu8]).unwrap();
-        assert!(read_text(&request(f.to_str().unwrap())).unwrap_err().starts_with("Edit text not read: "));
+        let file = f.to_str().unwrap();
+        assert_eq!(
+            read_text(&request(file)),
+            Err(format!("Edit text not read: {file}: The file “a.edit.md” couldn’t be opened using text encoding Unicode (UTF-8)."))
+        );
+        let gone = dir.path().join("gone.edit.md");
+        let gone = gone.to_str().unwrap();
+        assert_eq!(
+            read_text(&request(gone)),
+            Err(format!("Edit text not read: {gone}: The file “gone.edit.md” couldn’t be opened because there is no such file."))
+        );
     }
 
     #[test]
