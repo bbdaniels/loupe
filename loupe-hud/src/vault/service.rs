@@ -65,6 +65,10 @@ pub struct FilingResult {
     pub resolved: HashMap<String, Option<String>>,
 }
 
+/// Swift publishes `projects` and `filingGeneration`. This service is a
+/// plain value behind the app's lock, replaced whole at a start, so it holds
+/// no listeners (they would be lost at each replacement); every writer in
+/// the app calls `ui::projects::changed` after its write instead (slice D1).
 pub struct VaultProjectService {
     vault_path: Option<PathBuf>,
     projects: Vec<VaultProject>,

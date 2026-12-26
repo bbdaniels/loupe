@@ -425,12 +425,17 @@ struct OpenWaitState {
 
 /// `IMacOpenWait`: the iMac opens under way, one per session, and which of
 /// them wait for a turn to end. Swift is an `ObservableObject` on the main
-/// actor that publishes `waiting`; here a lock guards it and the caller
-/// reads [`IMacOpenWait::waiting`] (the Projects tab reads it each tick and
-/// draws the clock on the waiting session's line, `ui/projects.rs`).
+/// actor that publishes `waiting`; here a lock guards it, the caller reads
+/// [`IMacOpenWait::waiting`], and [`IMacOpenWait::on_change`]'s listeners
+/// are told after each assignment Swift's `@Published` would announce (the
+/// Projects tab redraws then and draws the clock on the waiting session's
+/// line, `ui/projects.rs`). Swift's `waiting.insert` and `waiting.remove`
+/// announce even when the set is unchanged (a `finish` of a session that
+/// was not waiting), and so do these.
 #[derive(Default)]
 pub struct IMacOpenWait {
     state: Mutex<OpenWaitState>,
+    listeners: crate::observe::Listeners,
 }
 
 impl IMacOpenWait {
@@ -441,6 +446,11 @@ impl IMacOpenWait {
     /// The session ids whose wait has met a working refusal.
     pub fn waiting(&self) -> BTreeSet<String> {
         self.state.lock().unwrap().waiting.clone()
+    }
+
+    /// `objectWillChange`'s observers, told after each write of `waiting`.
+    pub fn on_change(&self, listener: crate::observe::Listener) {
+        self.listeners.add(listener);
     }
 
     /// The flag of a new open of `session_id`, or nil when one is under way.
@@ -455,31 +465,105 @@ impl IMacOpenWait {
     }
 
     pub fn mark_waiting(&self, session_id: &str) {
-        let mut st = self.state.lock().unwrap();
-        if st.flags.contains_key(session_id) {
-            st.waiting.insert(session_id.to_string());
+        let wrote = {
+            let mut st = self.state.lock().unwrap();
+            let has = st.flags.contains_key(session_id);
+            if has {
+                st.waiting.insert(session_id.to_string());
+            }
+            has
+        };
+        if wrote {
+            self.listeners.notify();
         }
     }
 
     /// Call off the wait for `session_id`; false when it was not waiting (an
     /// open still on its first ask is left to finish).
     pub fn cancel(&self, session_id: &str) -> bool {
-        let mut st = self.state.lock().unwrap();
-        if !st.waiting.contains(session_id) {
-            return false;
+        {
+            let st = self.state.lock().unwrap();
+            if !st.waiting.contains(session_id) {
+                return false;
+            }
+            if let Some(f) = st.flags.get(session_id) {
+                f.set();
+            }
         }
-        if let Some(f) = st.flags.get(session_id) {
-            f.set();
-        }
-        st.flags.remove(session_id);
-        st.waiting.remove(session_id);
+        self.finish(session_id);
         true
     }
 
     pub fn finish(&self, session_id: &str) {
-        let mut st = self.state.lock().unwrap();
-        st.flags.remove(session_id);
-        st.waiting.remove(session_id);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.flags.remove(session_id);
+            st.waiting.remove(session_id);
+        }
+        self.listeners.notify();
+    }
+}
+
+#[cfg(test)]
+mod open_wait_change_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn counted() -> (IMacOpenWait, Arc<AtomicUsize>) {
+        let w = IMacOpenWait::new();
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        w.on_change(Arc::new(move || {
+            n2.fetch_add(1, Ordering::SeqCst);
+        }));
+        (w, n)
+    }
+
+    #[test]
+    fn marking_a_session_with_an_open_under_way_tells_the_listeners() {
+        let (w, n) = counted();
+        w.mark_waiting("s");
+        assert_eq!(n.load(Ordering::SeqCst), 0, "no open under way: waiting is not written");
+        w.begin("s");
+        assert_eq!(n.load(Ordering::SeqCst), 0, "begin writes only the flags, which are not published");
+        w.mark_waiting("s");
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn finish_tells_the_listeners_even_when_nothing_was_waiting_as_swifts_remove_does() {
+        let (w, n) = counted();
+        w.finish("s");
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cancel_tells_the_listeners_once_and_only_when_it_called_off_a_wait() {
+        let (w, n) = counted();
+        assert!(!w.cancel("s"));
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+        let flag = w.begin("s").unwrap();
+        w.mark_waiting("s");
+        assert!(w.cancel("s"));
+        assert!(flag.is_set());
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+        assert!(w.waiting().is_empty());
+    }
+
+    #[test]
+    fn a_listener_may_read_the_waiting_set_it_hears() {
+        let w = Arc::new(IMacOpenWait::new());
+        let seen = Arc::new(Mutex::new(vec![]));
+        let (w2, seen2) = (Arc::downgrade(&w), seen.clone());
+        w.on_change(Arc::new(move || {
+            if let Some(w) = w2.upgrade() {
+                seen2.lock().unwrap().push(w.waiting().len());
+            }
+        }));
+        w.begin("s");
+        w.mark_waiting("s");
+        w.finish("s");
+        assert_eq!(*seen.lock().unwrap(), vec![1, 0]);
     }
 }
 

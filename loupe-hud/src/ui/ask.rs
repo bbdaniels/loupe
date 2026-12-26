@@ -3,10 +3,10 @@
 //! with its date and status, question, what was in front, answer and the
 //! permission buttons, and the line to type a question.
 //!
-//! SwiftUI redraws when the session publishes its log; the session here has
-//! no change callback, so a half second timer reads the log and draws the
-//! exchanges again only when they changed, scrolling to the last when the
-//! last changed (`onChange(of: entries.last)`). Where AppKit cannot draw
+//! SwiftUI redraws when the session publishes its log; here the session's
+//! `on_change` (slice D1) posts a read of the log to the main thread, and
+//! the exchanges are drawn again only when they changed, scrolling to the
+//! last when the last changed (`onChange(of: entries.last)`). Where AppKit cannot draw
 //! what SwiftUI draws alike, the nearest AppKit is used and the difference
 //! named where it is made (listed as deferred in the slice's report): the
 //! question field keeps one line's height rather than growing to five,
@@ -31,12 +31,8 @@ use super::today::{as_view, row_stack, rule, scale, tip};
 use crate::askbox::ask_log::{Entry, State};
 use crate::askbox::session::AskSession;
 use crate::header::scale::{AppFont, REFERENCE_WIDTH};
-use crate::platform::timers::RunLoopTimer;
 use crate::terminal::agents::AgentsService;
 use crate::today::ask as plain;
-
-/// How often the tab reads the session's log.
-const POLL_SECONDS: f64 = 0.5;
 
 /// The width the exchanges wrap at: the panel's reference width less the
 /// list's 14 at each side.
@@ -57,7 +53,6 @@ pub struct Ivars {
     last_view: RefCell<Option<Retained<NSView>>>,
     field: RefCell<Option<Retained<NSTextField>>>,
     send_button: RefCell<Option<Retained<NSButton>>>,
-    timer: RefCell<Option<RunLoopTimer>>,
 }
 
 define_class!(
@@ -117,7 +112,6 @@ impl AskTarget {
             last_view: RefCell::new(None),
             field: RefCell::new(None),
             send_button: RefCell::new(None),
-            timer: RefCell::new(None),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -319,14 +313,17 @@ impl AskTarget {
         row
     }
 
-    fn start_polling(&self) {
-        let weak = Weak::from_retained(&self.retain());
-        let timer = RunLoopTimer::repeating(self.mtm(), POLL_SECONDS, Some(POLL_SECONDS / 2.0), move || {
-            if let Some(t) = weak.load() {
-                t.refresh();
-            }
-        });
-        *self.ivars().timer.borrow_mut() = Some(timer);
+    /// The session's listener: each write of the log, on whatever thread
+    /// wrote it, posts a read to the main thread.
+    fn start_watching(&self) {
+        let Some(session) = self.ivars().deps.as_ref().and_then(|d| d.session.clone()) else { return };
+        session.on_change(Arc::new(|| {
+            crate::platform::main_thread::post(Box::new(|| {
+                if let Some(t) = ASK.with(|a| a.borrow().clone()) {
+                    t.refresh();
+                }
+            }));
+        }));
     }
 }
 
@@ -353,12 +350,12 @@ thread_local! {
 }
 
 /// The Ask tab, wired to the session box's session: built once with the
-/// panel and its log read every half second.
+/// panel and its log read again each time the session writes it.
 pub fn ask_view(mtm: MainThreadMarker, deps: AskDeps) -> Retained<NSView> {
     let target = AskTarget::new(mtm, Some(deps));
     let view = root(mtm, &target);
     target.refresh();
-    target.start_polling();
+    target.start_watching();
     ASK.with(|a| *a.borrow_mut() = Some(target));
     view
 }

@@ -1304,7 +1304,12 @@ impl launch::SetupSteps for AppSetup {
                         .filter_map(|s| p.folder_for_session(Some(&s.id), &s.project_path).map(|f| (s.id.clone(), f)))
                         .collect()
                 }),
-                changed: Box::new(super::header::history_changed),
+                // The header's search and the Projects tab both read the
+                // history (SwiftUI's two observers of the one object).
+                changed: Box::new(|| {
+                    super::header::history_changed();
+                    super::projects::changed();
+                }),
             },
         );
         with_shell(|s| s.history = Some(history));

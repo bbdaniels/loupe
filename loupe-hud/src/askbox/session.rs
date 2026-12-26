@@ -12,6 +12,11 @@
 //! `[weak self]`, a worker holds only a weak reference: once the session is
 //! gone, the gate is still run to its end but nothing is recorded or
 //! reported. Swift's os `Logger` lines go to stderr.
+//!
+//! Swift publishes `log`, and the Ask tab redraws on each write of it; here
+//! [`AskSession::on_change`]'s listeners are told after each write, once the
+//! lock is released (slice D1). The read at start is written before any
+//! listener can be added, so it tells none.
 
 use super::ask_box::{self, Asked, Outcome};
 use super::ask_log::{AskLog, Entry};
@@ -41,6 +46,7 @@ pub struct AskSession {
     file: Option<PathBuf>,
     gate: Arc<dyn GateRunner>,
     clock: Arc<dyn Clock>,
+    listeners: crate::observe::Listeners,
 }
 
 /// `~/Library/Application Support/Loupe/ask-log.json`.
@@ -69,6 +75,7 @@ impl AskSession {
             file,
             gate,
             clock,
+            listeners: crate::observe::Listeners::new(),
         };
         let read = session.file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|d| AskLog::decode(&d));
         if let Some(read) = read {
@@ -82,6 +89,12 @@ impl AskSession {
 
     pub fn log(&self) -> AskLog {
         self.state.lock().unwrap().log.clone()
+    }
+
+    /// `objectWillChange`'s observers: `listener` runs after each write of
+    /// the log, on the writing thread (a worker's, for the gate's answers).
+    pub fn on_change(&self, listener: crate::observe::Listener) {
+        self.listeners.add(listener);
     }
 
     /// Send `words` to the session and record the exchange. `context` is
@@ -101,6 +114,7 @@ impl AskSession {
             self.save(&state.log);
             id
         };
+        self.listeners.notify();
         let weak = Arc::downgrade(self);
         let (gate, clock) = (self.gate.clone(), self.clock.clone());
         let words = words.to_string();
@@ -122,6 +136,8 @@ impl AskSession {
         let mut state = self.state.lock().unwrap();
         state.log.note(id, in_front);
         self.save(&state.log);
+        drop(state);
+        self.listeners.notify();
     }
 
     fn settle(&self, id: i64, outcome: Outcome, report: Option<&Report>) {
@@ -137,6 +153,7 @@ impl AskSession {
             state.log.settle(id, outcome.clone());
             self.save(&state.log);
         }
+        self.listeners.notify();
         if let Outcome::Failed(reason) = &outcome {
             eprintln!("AskSession: ask {id}: {reason}");
         }
@@ -163,6 +180,7 @@ impl AskSession {
             self.save(&state.log);
             waiting
         };
+        self.listeners.notify();
         let weak: Weak<Self> = Arc::downgrade(self);
         let gate = self.gate.clone();
         let rid = request_id.to_string();
@@ -190,6 +208,7 @@ impl AskSession {
             }
             self.save(&state.log);
         }
+        self.listeners.notify();
         if let Some(refused) = refused {
             refused(said);
         }
@@ -455,6 +474,24 @@ mod tests {
         assert_eq!(e.in_front.as_deref(), Some("Preview"));
         let on_disk = AskLog::decode(&std::fs::read(dir.path().join("Loupe/ask-log.json")).unwrap()).unwrap();
         assert_eq!(on_disk, s.log());
+    }
+
+    #[test]
+    fn each_write_of_the_log_tells_the_listeners_after_the_lock_is_released() {
+        let dir = TempDir::new("ask-listen");
+        let gate = Arc::new(ScriptedGate::new(&[("ask", vec![Some((0, ASKED))]), ("result", vec![Some((0, REPLIED))])]));
+        let s = session(&dir, gate);
+        let seen = Arc::new(Mutex::new(vec![]));
+        let (weak, seen2) = (Arc::downgrade(&s), seen.clone());
+        s.on_change(Arc::new(move || {
+            // Reading the log here would deadlock were the lock still held.
+            if let Some(s) = weak.upgrade() {
+                seen2.lock().unwrap().push(s.log().entries()[0].state);
+            }
+        }));
+        s.send("what is this", None, false, None).join().unwrap();
+        // The add, the note of what was in front, then each outcome settled.
+        assert_eq!(*seen.lock().unwrap(), [EntryState::Sending, EntryState::Sending, EntryState::Working, EntryState::Reply]);
     }
 
     #[test]

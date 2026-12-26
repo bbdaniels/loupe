@@ -742,7 +742,7 @@ pub struct AgentsService {
     reloading: Mutex<()>,
     /// Told after each write of the published state, as SwiftUI's views
     /// observing the `@Published` properties redraw on each assignment.
-    listeners: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    listeners: crate::observe::Listeners,
 }
 
 impl AgentsService {
@@ -761,7 +761,7 @@ impl AgentsService {
             open_wait: Arc::new(IMacOpenWait::new()),
             poll: Mutex::new(None),
             reloading: Mutex::new(()),
-            listeners: Mutex::new(Vec::new()),
+            listeners: crate::observe::Listeners::new(),
         })
     }
 
@@ -778,17 +778,14 @@ impl AgentsService {
     /// wrote, after each write of the published state (a reload's list, an
     /// error). It is kept for the service's life.
     pub fn on_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
-        self.listeners.lock().unwrap_or_else(|e| e.into_inner()).push(listener);
+        self.listeners.add(listener);
     }
 
     /// One write of the published state, then the listeners, outside the
     /// state's lock so a listener may read it.
     fn publish(&self, write: impl FnOnce(&mut AgentsState)) {
         write(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
-        let listeners = self.listeners.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        for listener in listeners {
-            listener();
-        }
+        self.listeners.notify();
     }
 
     fn set_error(&self, e: Option<String>) {

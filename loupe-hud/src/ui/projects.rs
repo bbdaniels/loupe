@@ -10,9 +10,15 @@
 //! hands clicks to [`crate::projects::actions`] through the platform's
 //! [`ProjectEffects`].
 //!
-//! SwiftUI redraws when a published value changes; the services here have
-//! no change callback, so a 2 second timer (the roster's own republish
-//! period) reads them and rebuilds the list only when the model changed.
+//! SwiftUI redraws when a published value changes; here each service the
+//! tab reads tells [`changed`] after each write (slice D1): the roster's
+//! `on_change` (which also republishes every 2 seconds while it polls, so
+//! the ages move as Swift's do on each republish), the iMac open wait's
+//! `on_change`, the session history's `changed` hook, and every writer of
+//! the vault service (the shell's start and watcher, this tab's start,
+//! rescan and new project, the Today tab's daily note), which call
+//! [`changed`] after the write since the service is a plain value behind a
+//! lock. The list is rebuilt only when the model changed.
 //! Where AppKit cannot draw what SwiftUI draws alike, the nearest AppKit is
 //! used and the difference named where it is made (listed as deferred in
 //! the slice's report): the section toggle animation, `hudTip` (AppKit's
@@ -50,7 +56,6 @@ use crate::lights::Light;
 use crate::markdown::layout::Tint;
 use crate::platform::defaults::UserDefaults;
 use crate::platform::main_thread;
-use crate::platform::timers::RunLoopTimer;
 use crate::platform::workspace::AppKitWorkspace;
 use crate::procs::gate::SessionHost;
 use crate::procs::host_procs::StrayTree;
@@ -71,7 +76,11 @@ use crate::vault::tree::LiveSessionLine;
 
 /// How often the tab reads the roster, the history and the vault: the
 /// roster's own republish period (`AgentsService`'s 2 s poll).
-const POLL_SECONDS: f64 = 2.0;
+/// How soon a redraw skipped because the vault service was locked (a
+/// filing or a scan merging) is tried again. Swift's main actor never meets
+/// a held lock, so this has no Swift value; without it a change told while
+/// the lock was held would be lost now that no poll follows it.
+const LOCKED_RETRY_SECONDS: f64 = 0.25;
 
 /// `labelColor` and `secondaryLabelColor` are drawn at these alphas; SwiftUI's
 /// `.primary.opacity(a)` multiplies them, while AppKit's
@@ -308,7 +317,10 @@ pub struct Ivars {
     clear_button: RefCell<Option<Retained<NSButton>>>,
     list: RefCell<Option<Retained<NSStackView>>>,
     sheet: RefCell<Option<Sheet>>,
-    timer: RefCell<Option<RunLoopTimer>>,
+    /// The services' listeners are added once.
+    watching: Cell<bool>,
+    /// A retry of a redraw the vault service's lock skipped is posted.
+    retry_posted: Cell<bool>,
     observers: RefCell<Observers>,
 }
 
@@ -458,7 +470,8 @@ impl ProjectsTarget {
             clear_button: RefCell::new(None),
             list: RefCell::new(None),
             sheet: RefCell::new(None),
-            timer: RefCell::new(None),
+            watching: Cell::new(false),
+            retry_posted: Cell::new(false),
             observers: RefCell::new(Observers::default()),
         });
         unsafe { msg_send![super(this), init] }
@@ -478,8 +491,8 @@ impl ProjectsTarget {
     // MARK: Reading the services
 
     /// Reads the services and redraws the list when what it shows changed
-    /// (always when `force`). The vault service is only ever tried: the
-    /// tick is skipped while a filing or a scan merges into it.
+    /// (always when `force`). The vault service is only ever tried: while a
+    /// filing or a scan merges into it the redraw is tried again shortly.
     fn refresh(&self, force: bool) {
         let Some(deps) = self.ivars().deps.clone() else { return };
         let (agents, lost_trees, waiting) = match &deps.agents {
@@ -490,7 +503,20 @@ impl ProjectsTarget {
             None => Default::default(),
         };
         let history = deps.history.as_ref().map(|h| h.state()).unwrap_or_default();
-        let Ok(service) = deps.projects.try_lock() else { return };
+        let Ok(service) = deps.projects.try_lock() else {
+            if !self.ivars().retry_posted.replace(true) {
+                main_thread::post_after(
+                    LOCKED_RETRY_SECONDS,
+                    Box::new(move || {
+                        with_projects(|t| {
+                            t.ivars().retry_posted.set(false);
+                            t.refresh(force);
+                        });
+                    }),
+                );
+            }
+            return;
+        };
         let home = crate::procs::home_dir();
 
         // `.task(id: filingSignature)`: file again when an input changed.
@@ -608,17 +634,19 @@ impl ProjectsTarget {
         self.refresh(true);
     }
 
-    fn start_watching(&self, mtm: MainThreadMarker) {
-        if self.ivars().timer.borrow().is_some() {
+    fn start_watching(&self, _mtm: MainThreadMarker) {
+        if self.ivars().watching.replace(true) {
             return;
         }
-        let weak = Weak::from_retained(&self.retain());
-        let tick = weak.clone();
-        *self.ivars().timer.borrow_mut() = Some(RunLoopTimer::repeating(mtm, POLL_SECONDS, Some(0.5), move || {
-            if let Some(t) = tick.load() {
-                t.refresh(false);
+        if let Some(deps) = self.ivars().deps.as_ref() {
+            if let Some(a) = &deps.agents {
+                a.on_change(Arc::new(changed));
+                a.open_wait().on_change(Arc::new(changed));
             }
-        }));
+            // The history's `changed` hook calls [`changed`] (the shell's
+            // `connect_session_history`), since a hook is set at its making.
+        }
+        let weak = Weak::from_retained(&self.retain());
         // `today = Date()` on a day change, a clock change and a wake.
         let block = RcBlock::new(move |_n: NonNull<NSNotification>| {
             if let Some(t) = weak.load() {
@@ -1321,7 +1349,7 @@ fn with_projects<R>(f: impl FnOnce(&ProjectsTarget) -> R) -> Option<R> {
 }
 
 /// The Projects tab, wired to the services: built once with the panel and
-/// polled every 2 seconds.
+/// redrawn when they change.
 pub fn projects_view(mtm: MainThreadMarker, deps: ProjectsDeps) -> Retained<NSView> {
     let target = ProjectsTarget::new(mtm, Some(deps));
     let view = root(mtm, &target);

@@ -12,6 +12,10 @@
 //!   `accessibility`, `carbon`, `defaults`, `launcher`, `logger`,
 //!   `main_thread` and `workspace`.
 
+/// The change callback the services share, in place of SwiftUI's
+/// observation (slice D1).
+pub mod observe;
+
 pub mod lights;
 // The process model (slice S1), ported and tested ahead of the panel that
 // will use it.
