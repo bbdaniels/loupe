@@ -7,6 +7,13 @@ links = "harfbuzz"
 build = "build.rs"
 publish = false
 
+[features]
+default = []
+# Compile HarfBuzz's WebAssembly shaper, so a font carrying a `Wasm` table is
+# shaped by its own program. Needs the WebAssembly Micro Runtime: set WAMR_DIR
+# to a prefix holding include/wasm_export.h and lib/libiwasm.a.
+font-programs = []
+
 [dependencies]
 freetype.workspace = true
 

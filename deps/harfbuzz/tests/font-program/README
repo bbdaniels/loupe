@@ -1,0 +1,9 @@
+Test font for the font-programs feature.
+
+prefix-bars-plain.ttf  make-font.py output: digits and bar glyphs, no layout tables.
+prefix-bars.wasm       prefix-bars.c compiled by
+                       clang --target=wasm32-unknown-unknown -ffreestanding -O2 -nostdlib
+                         -fvisibility=hidden -Wl,--no-entry -Wl,--allow-undefined
+                         -I ../../harfbuzz/src prefix-bars.c -o prefix-bars.wasm
+prefix-bars.ttf        prefix-bars-plain.ttf plus a Wasm table holding prefix-bars.wasm,
+                       added by harfbuzz/src/addTable.py.

@@ -55,7 +55,44 @@ fn harfbuzz() {
     println!("cargo:rustc-link-lib=png");
     println!("cargo:rustc-link-lib=z");
 
+    if env::var_os("CARGO_FEATURE_FONT_PROGRAMS").is_some() {
+        font_programs(&mut cfg);
+    }
+
     cfg.compile("harfbuzz");
+}
+
+/// Turn on HarfBuzz's WebAssembly shaper. harfbuzz.cc already includes
+/// hb-wasm-api.cc and hb-wasm-shape.cc; they compile to nothing unless
+/// HAVE_WASM is defined. They need the WebAssembly Micro Runtime (wamr).
+fn font_programs(cfg: &mut cc::Build) {
+    // Printing any rerun-if line drops cargo's default (rerun when any file in
+    // the package changes), so restore it for the package directory.
+    println!("cargo:rerun-if-changed=.");
+    println!("cargo:rerun-if-env-changed=WAMR_DIR");
+    let wamr = PathBuf::from(env::var("WAMR_DIR").expect(
+        "the font-programs feature needs WAMR_DIR, a prefix holding \
+         include/wasm_export.h and lib/libiwasm.a",
+    ));
+    let include = wamr.join("include");
+    let lib = wamr.join("lib");
+    assert!(
+        include.join("wasm_export.h").exists() && lib.join("libiwasm.a").exists(),
+        "WAMR_DIR={} lacks include/wasm_export.h or lib/libiwasm.a",
+        wamr.display()
+    );
+    cfg.define("HAVE_WASM", Some("1"));
+    cfg.include(&include);
+    println!("cargo:rustc-link-search=native={}", lib.display());
+    println!("cargo:rustc-link-lib=static=iwasm");
+    let target = env::var("TARGET").unwrap();
+    if !target.contains("windows") {
+        println!("cargo:rustc-link-lib=m");
+        if !target.contains("apple") {
+            println!("cargo:rustc-link-lib=dl");
+        }
+        println!("cargo:rustc-link-lib=pthread");
+    }
 }
 
 fn git_submodule_update() {
