@@ -1338,11 +1338,12 @@ fn sections_view(
         head.setEdgeInsets(NSEdgeInsets { top: 10.0, left: 4.0, bottom: 4.0, right: 4.0 });
         let chev_image = symbol_image(chevron, Some(9.0 * scale)).unwrap_or_else(NSImage::new);
         let chev = objc2_app_kit::NSImageView::imageViewWithImage(&chev_image, mtm);
-        chev.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        // Swift tints: chevron `.secondary.opacity(0.5)`, title 0.7, count 0.6.
+        chev.setContentTintColor(Some(&NSColor::secondaryLabelColor().colorWithAlphaComponent(0.5)));
         add(&head, &chev);
-        add(&head, &label(mtm, &title, &sans(AppFont::Caption.size(scale), Weight::Semibold), &NSColor::secondaryLabelColor()));
+        add(&head, &label(mtm, &title, &sans(AppFont::Caption.size(scale), Weight::Semibold), &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.7)));
         if let Some(c) = count {
-            add(&head, &chip(mtm, &c, &code(10.0 * scale, Weight::Regular), &NSColor::secondaryLabelColor(), &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.1)));
+            add(&head, &chip(mtm, &c, &code(10.0 * scale, Weight::Regular), &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.6), &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.1)));
         }
         add(&head, &spacer(mtm));
         head.setIdentifier(Some(&NSString::from_str(&bi.to_string())));
