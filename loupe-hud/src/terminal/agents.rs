@@ -732,6 +732,14 @@ pub struct AgentsService {
     lights: LightsPublisher,
     open_wait: Arc<IMacOpenWait>,
     poll: Mutex<Option<Arc<AtomicBool>>>,
+    /// Held for the whole of a reload. Swift runs every reload on the main
+    /// actor, one after another; here reloads come from the poll, the gate
+    /// fetches' and the stops' threads and the verbs', so this lock keeps
+    /// them in turn: an older list never overwrites a newer one, and two
+    /// reloads never both open the same MacBook tab in `reopen_mac_tabs`.
+    /// Nothing a reload calls runs a reload on its own thread (each `done`
+    /// runs on a thread of its own), so it cannot deadlock.
+    reloading: Mutex<()>,
 }
 
 impl AgentsService {
@@ -749,6 +757,7 @@ impl AgentsService {
             lights,
             open_wait: Arc::new(IMacOpenWait::new()),
             poll: Mutex::new(None),
+            reloading: Mutex::new(()),
         })
     }
 
@@ -824,6 +833,7 @@ impl AgentsService {
     /// `reload()`: the list read again, its tab lights published, the
     /// unneeded trees stopped, the MacBook tabs reopened for a new Loupe run.
     pub fn reload(&self) {
+        let _in_turn = self.reloading.lock().unwrap_or_else(|e| e.into_inner());
         let home = self.deps.home.clone();
         let alive = snapshot::read_roster(&SystemSource, &snapshot::claude_dir(&home)).workers;
         let pins = read_pins(&pins_file(&home));
@@ -1490,5 +1500,76 @@ mod tests {
         assert_eq!(tabs[0].key, "mac-tmux:rc-a");
         assert_eq!(tabs[0].started_at, Some(10.0));
         assert_eq!(by_key["mac-tmux:rc-a"].id, "mac:s1");
+    }
+
+    /// A command line whose `list` takes a while and counts how many run
+    /// at once.
+    #[derive(Default)]
+    struct SlowCli {
+        inside: Mutex<(usize, usize)>,
+    }
+
+    impl WezTermCli for SlowCli {
+        fn is_installed(&self) -> bool {
+            true
+        }
+        fn run(&self, _args: &[String]) -> Option<Vec<u8>> {
+            {
+                let mut n = self.inside.lock().unwrap();
+                n.0 += 1;
+                n.1 = n.1.max(n.0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            self.inside.lock().unwrap().0 -= 1;
+            Some(b"[]".to_vec())
+        }
+        fn run_input(&self, _args: &[String], _input: &[u8]) -> Option<String> {
+            None
+        }
+    }
+
+    struct NoGate;
+
+    impl crate::procs::gate::GateRunner for NoGate {
+        fn run_gate(&self, _h: SessionHost, _a: &[String], _s: Option<&[u8]>, _t: std::time::Duration) -> Option<(i32, Vec<u8>)> {
+            None
+        }
+    }
+
+    struct NoWorkspace;
+
+    impl Workspace for NoWorkspace {
+        fn activate_loupe(&self) -> bool {
+            false
+        }
+        fn open(&self, _url_or_path: &str) {}
+        fn alert(&self, _title: &str, _text: &str) {}
+    }
+
+    #[test]
+    fn two_reloads_at_once_run_in_turn_as_on_swifts_main_actor() {
+        let home = TempDir::new("reload-turn");
+        let cli = Arc::new(SlowCli::default());
+        let service = AgentsService::new(AgentsDeps {
+            home: home.str(),
+            cli: cli.clone(),
+            workspace: Arc::new(NoWorkspace),
+            programs: Arc::new(FakeGate(Err("none".into()), Mutex::new(vec![]))),
+            gate_live: GateLive::new(Arc::new(NoGate)),
+            host_procs: HostProcs::new(Arc::new(NoGate), home.str()),
+            process_table: Arc::new(ProcessTable::default),
+            loupe_launch: Arc::new(|| None),
+        });
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let s = service.clone();
+                std::thread::spawn(move || s.reload())
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(cli.inside.lock().unwrap().1, 1, "never two scans at once");
+        assert!(service.state().last_refresh.is_some());
     }
 }

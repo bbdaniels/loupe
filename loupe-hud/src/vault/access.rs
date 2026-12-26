@@ -55,13 +55,25 @@ pub fn decide(saved_path: &str, path_exists: bool, bookmark: &Bookmark) -> Decis
     Decision { path: Some(saved_path.to_string()), use_bookmark_scope: false, refresh_bookmark: true }
 }
 
-/// `URL(fileURLWithPath:).standardizedFileURL.path`, for the absolute paths
-/// a vault has: empty and "." components dropped, ".." removing the one
-/// before it, no trailing "/". Foundation would also make a relative path
-/// absolute against the current directory and keeps a ".." that climbs
-/// above the root; neither case is reproduced, as a saved vault path is an
-/// absolute path the open panel gave.
+/// `URL(fileURLWithPath:).standardizedFileURL.path`: a relative path (and
+/// the empty path) made absolute against the current directory first, as
+/// Foundation does; then empty and "." components dropped, ".." removing
+/// the one before it, no trailing "/". Foundation keeps a ".." that climbs
+/// above the root; that is not reproduced (it stops at "/"). When the
+/// current directory cannot be read, a relative path stays relative.
 pub(crate) fn standardized(path: &str) -> String {
+    let absolute;
+    let path = if path.starts_with('/') {
+        path
+    } else {
+        match std::env::current_dir() {
+            Ok(d) => {
+                absolute = format!("{}/{path}", d.to_string_lossy());
+                absolute.as_str()
+            }
+            Err(_) => path,
+        }
+    };
     let mut parts: Vec<&str> = Vec::new();
     for c in path.split('/') {
         match c {
@@ -463,6 +475,9 @@ mod tests {
         assert_eq!(standardized("/a/./b/../c/"), "/a/c");
         assert_eq!(standardized("/a//b"), "/a/b");
         assert_eq!(standardized("/"), "/");
+        let here = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        assert_eq!(standardized("a/./b/.."), format!("{here}/a"), "a relative path is made absolute, as Foundation does");
+        assert_eq!(standardized(""), standardized(&here));
     }
 
     #[test]

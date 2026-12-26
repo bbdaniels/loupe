@@ -140,11 +140,17 @@ pub fn name(project: &str, suffix: &str) -> String {
     if tail.is_empty() {
         return prefix(&head, MAX_GATE_NAME);
     }
-    // Swift's `maxName - tail.count - 1` is an Int and goes negative for a
-    // suffix of 40 characters or more, where `prefix` of a negative count
-    // traps. `resumeName` and `newSessionName` give suffixes of 8 and 9
-    // characters, so that never happens; here a negative room is 0.
-    let room = MAX_GATE_NAME.saturating_sub(tail.len() + 1);
+    // A suffix of 39 characters or more leaves the project no room. Swift
+    // then gives "-<suffix>" (39 characters), which `isGateName` refuses for
+    // its leading dash, or traps on `prefix` of a negative count (40 or
+    // more). `resumeName` and `newSessionName` give suffixes of 8 and 9
+    // characters, so no caller meets either; here the name is the suffix
+    // cut to the limit, a name the gate takes. Every shorter suffix is
+    // Swift's.
+    if tail.len() + 1 >= MAX_GATE_NAME {
+        return prefix(&tail, MAX_GATE_NAME);
+    }
+    let room = MAX_GATE_NAME - tail.len() - 1;
     if head.len() > room {
         head.truncate(room);
         while head.ends_with('-') {
@@ -183,6 +189,8 @@ pub fn local_mmdd_hhmm(at: f64) -> String {
 /// `IMacLauncher.projectsFolder(forMacPath:home:)`: the cwd's path under
 /// `<home>/Projects` ("." for that folder itself), both standardized, or
 /// nil outside it.
+/// A relative cwd or home is taken against the current directory first,
+/// as Swift's `URL(fileURLWithPath:)` does.
 pub fn projects_folder(cwd: &str, home: &str) -> Option<String> {
     let path = crate::vault::access::standardized(cwd);
     let root = crate::vault::access::standardized(home) + "/Projects";
@@ -500,6 +508,13 @@ mod tests {
         assert_eq!(resume_name("ClaudeHUD", ID), "claudehud-440f7b4f");
         assert_eq!(name(&"a".repeat(50), "1103-1842"), "a".repeat(30) + "-1103-1842");
         assert_eq!(name("", "x"), "session-x");
+        // A suffix that leaves the project no room is the whole name, cut to
+        // the limit (Swift gives an invalid "-<suffix>" or traps).
+        let long = "a".repeat(45);
+        assert_eq!(name("ClaudeHUD", &long), "a".repeat(40));
+        assert_eq!(name("ClaudeHUD", &long[..39]), "a".repeat(39));
+        assert!(is_gate_name(&name("ClaudeHUD", &long[..39])));
+        assert_eq!(name("ClaudeHUD", &long[..38]), format!("c-{}", &long[..38]));
     }
 
     #[test]
@@ -516,6 +531,10 @@ mod tests {
         assert_eq!(projects_folder("/Users/bbdaniels/Documents/x", home), None);
         assert_eq!(projects_folder("/Users/bbdaniels/ProjectsOld/x", home), None);
         assert_eq!(projects_folder("/Users/bbdaniels/Projects/../Documents", home), None);
+        // Relative paths are taken against the current directory.
+        let here = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        assert_eq!(projects_folder("h/Projects/x", &format!("{here}/h")).as_deref(), Some("x"));
+        assert_eq!(projects_folder("h/Projects/x/", "h").as_deref(), Some("x"));
     }
 
     #[test]

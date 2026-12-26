@@ -37,7 +37,7 @@ pub struct SessionToFile {
 /// `AskBox.isBoxSession` (slice S5): the Mac's `rc-ask` session, which
 /// answers questions for the box and is never a project's.
 pub fn is_box_session(gate_host: Option<SessionHost>, gate_tmux: Option<&str>) -> bool {
-    gate_host == Some(SessionHost::Mac) && gate_tmux == Some("rc-ask")
+    gate_host == Some(SessionHost::Mac) && gate_tmux == Some(crate::terminal::ASK_TMUX_SESSION)
 }
 
 /// What a resolution pass needs, taken at its start.
@@ -578,6 +578,7 @@ mod tests {
     #[test]
     fn the_box_session_is_the_macs_rc_ask_only() {
         assert!(is_box_session(Some(SessionHost::Mac), Some("rc-ask")));
+        assert!(is_box_session(Some(SessionHost::Mac), Some(crate::terminal::ASK_TMUX_SESSION)), "one name, written once");
         assert!(!is_box_session(Some(SessionHost::IMac), Some("rc-ask")));
         assert!(!is_box_session(Some(SessionHost::Mac), Some("rc-loupe")));
         assert!(!is_box_session(None, Some("rc-ask")));

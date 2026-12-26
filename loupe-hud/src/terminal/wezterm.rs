@@ -206,8 +206,22 @@ pub fn activate_pane_args(pane_id: i64) -> Vec<String> {
 
 /// `WezTerm.cliEnvironment`: an inherited socket or pane would point the
 /// command line at another WezTerm than Loupe's.
-pub fn cli_environment(env: impl IntoIterator<Item = (String, String)>) -> HashMap<String, String> {
-    env.into_iter().filter(|(k, _)| k != "WEZTERM_UNIX_SOCKET" && k != "WEZTERM_PANE").collect()
+///
+/// Generic over the text type so the real command passes
+/// `std::env::vars_os()`: `std::env::vars()` panics on a name or value that
+/// is not UTF-8, which would end the poll thread that lists the panes,
+/// while Swift's `ProcessInfo` environment never traps. Such a variable is
+/// passed on unchanged.
+pub fn cli_environment<K, V>(env: impl IntoIterator<Item = (K, V)>) -> HashMap<K, V>
+where
+    K: AsRef<std::ffi::OsStr> + Eq + std::hash::Hash,
+{
+    env.into_iter()
+        .filter(|(k, _)| {
+            let k = k.as_ref();
+            k != "WEZTERM_UNIX_SOCKET" && k != "WEZTERM_PANE"
+        })
+        .collect()
 }
 
 /// `WezTerm.paintCommand`: the tab paints its folder's color first.
@@ -312,7 +326,7 @@ impl Default for SystemWezTerm {
 impl SystemWezTerm {
     fn command(&self, args: &[String]) -> Command {
         let mut c = Command::new(&self.cli_path);
-        c.args(args).env_clear().envs(cli_environment(std::env::vars()));
+        c.args(args).env_clear().envs(cli_environment(std::env::vars_os()));
         c
     }
 }
@@ -737,6 +751,23 @@ mod tests {
             env,
             HashMap::from([("HOME".to_string(), "/Users/u".to_string()), ("PATH".into(), "/usr/bin".into())])
         );
+    }
+
+    #[test]
+    fn a_variable_that_is_not_utf8_is_passed_on_and_never_panics() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let odd = OsString::from_vec(vec![b'x', 0xff, b'y']);
+        let env = cli_environment([
+            (OsString::from("LANG_ODD"), odd.clone()),
+            (OsString::from_vec(vec![0xfe, b'K']), OsString::from("v")),
+            (OsString::from("WEZTERM_PANE"), OsString::from("8")),
+        ]);
+        assert_eq!(env.len(), 2);
+        assert_eq!(env[&OsString::from("LANG_ODD")], odd);
+        // The real command reads the environment this way.
+        let c = SystemWezTerm::default().command(&[]);
+        assert!(c.get_envs().all(|(k, _)| k != "WEZTERM_PANE" && k != "WEZTERM_UNIX_SOCKET"));
     }
 
     #[test]
