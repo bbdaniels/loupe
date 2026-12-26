@@ -157,8 +157,12 @@ impl LaunchPermissionMode {
     /// `LaunchPermissionMode.current`: the stored raw value, or inherit when
     /// it is missing or unknown.
     pub fn current(defaults: &dyn Defaults) -> Self {
-        let raw = defaults.string(Self::DEFAULTS_KEY).unwrap_or_default();
-        Self::from_raw(&raw).unwrap_or(Self::Inherit)
+        Self::from_stored(defaults.string(Self::DEFAULTS_KEY))
+    }
+
+    /// `LaunchPermissionMode(rawValue: raw ?? "") ?? .inherit`.
+    pub fn from_stored(raw: Option<String>) -> Self {
+        Self::from_raw(&raw.unwrap_or_default()).unwrap_or(Self::Inherit)
     }
 
     /// The mode as `claude remote-control` arguments; the server calls
@@ -466,7 +470,7 @@ pub fn command_line(verb: &str, sys: &dyn RemoteControlSystem) -> CommandOutput 
 /// The real machine: `/bin/launchctl`, the home folder's files and `ps`.
 /// The permission mode comes from `permission_mode`, since the store behind
 /// `UserDefaults.standard` belongs to the app shell; see
-/// [`permission_mode_from_defaults_tool`] for a reader that needs none.
+/// [`permission_mode_from_user_defaults`] for the command line's reader.
 pub struct LiveSystem {
     pub permission_mode: Box<dyn Fn() -> LaunchPermissionMode>,
 }
@@ -474,14 +478,58 @@ pub struct LiveSystem {
 /// The app's bundle id, whose defaults domain `UserDefaults.standard` reads.
 pub const DEFAULTS_DOMAIN: &str = "com.bbdaniels.loupe.hud";
 
-/// `LaunchPermissionMode.current` read with `/usr/bin/defaults read
-/// com.bbdaniels.loupe.hud launch.permissionMode`: the value without its
-/// final newline, so a missing key (an error and no output) is inherit, as
-/// a missing string is in Swift.
-pub fn permission_mode_from_defaults_tool() -> LaunchPermissionMode {
-    let out = crate::procs::snapshot::run("/usr/bin/defaults", &["read", DEFAULTS_DOMAIN, LaunchPermissionMode::DEFAULTS_KEY]);
-    let raw = out.strip_suffix('\n').unwrap_or(&out);
-    LaunchPermissionMode::from_raw(raw).unwrap_or(LaunchPermissionMode::Inherit)
+/// Which Foundation store answers for the app's defaults domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultsStore {
+    /// `UserDefaults.standard`: this process is the app, so its search list
+    /// is the Swift helper's (argument domain, the app's domain, the global
+    /// domain, the registration domain).
+    Standard,
+    /// `UserDefaults(suiteName: DEFAULTS_DOMAIN)`: this process is not the
+    /// app (an unbundled build), so the app's domain is added to the search
+    /// list as a suite; the argument and global domains are still searched.
+    /// Foundation refuses a suite named after the process's own bundle id,
+    /// which is why the bundled case is [`DefaultsStore::Standard`].
+    Suite,
+}
+
+/// The store for a process whose `Bundle.main.bundleIdentifier` is
+/// `main_bundle_identifier`.
+pub fn defaults_store(main_bundle_identifier: Option<&str>) -> DefaultsStore {
+    if main_bundle_identifier == Some(DEFAULTS_DOMAIN) {
+        DefaultsStore::Standard
+    } else {
+        DefaultsStore::Suite
+    }
+}
+
+/// `LaunchPermissionMode.current` as the command line reads it: through
+/// Foundation's own `UserDefaults` search list, so a
+/// `-launch.permissionMode X` launch argument or a value in the global
+/// domain is seen as the Swift helper sees it (review of 2026-12-25: the
+/// `defaults read` tool read the app's persistent domain only). Off macOS
+/// there is no defaults store, so the mode is inherit.
+pub fn permission_mode_from_user_defaults() -> LaunchPermissionMode {
+    LaunchPermissionMode::from_stored(user_defaults_string(LaunchPermissionMode::DEFAULTS_KEY))
+}
+
+#[cfg(target_os = "macos")]
+fn user_defaults_string(key: &str) -> Option<String> {
+    use objc2::AnyThread;
+    use objc2_foundation::{NSBundle, NSString, NSUserDefaults};
+    let bundle = NSBundle::mainBundle().bundleIdentifier().map(|s| s.to_string());
+    let defaults = match defaults_store(bundle.as_deref()) {
+        DefaultsStore::Standard => NSUserDefaults::standardUserDefaults(),
+        DefaultsStore::Suite => {
+            NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&NSString::from_str(DEFAULTS_DOMAIN)))?
+        }
+    };
+    defaults.stringForKey(&NSString::from_str(key)).map(|s| s.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn user_defaults_string(_key: &str) -> Option<String> {
+    None
 }
 
 impl RemoteControlSystem for LiveSystem {
@@ -819,6 +867,21 @@ mod tests {
         assert_eq!(LaunchPermissionMode::current(&d), LaunchPermissionMode::Plan);
         d.set_string(LaunchPermissionMode::DEFAULTS_KEY, "bogus");
         assert_eq!(LaunchPermissionMode::current(&d), LaunchPermissionMode::Inherit);
+    }
+
+    #[test]
+    fn the_command_line_reads_the_app_domain_through_foundations_search_list() {
+        // Inside the app its own standard defaults are the Swift helper's
+        // search list; anywhere else the app's domain is a suite, which
+        // still searches the argument and global domains.
+        assert_eq!(defaults_store(Some(DEFAULTS_DOMAIN)), DefaultsStore::Standard);
+        assert_eq!(defaults_store(Some("com.example.other")), DefaultsStore::Suite);
+        assert_eq!(defaults_store(None), DefaultsStore::Suite);
+        assert_eq!(LaunchPermissionMode::from_stored(None), LaunchPermissionMode::Inherit);
+        assert_eq!(LaunchPermissionMode::from_stored(Some("acceptEdits".into())), LaunchPermissionMode::AcceptEdits);
+        assert_eq!(LaunchPermissionMode::from_stored(Some("bogus".into())), LaunchPermissionMode::Inherit);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(permission_mode_from_user_defaults(), LaunchPermissionMode::Inherit);
     }
 
     #[test]

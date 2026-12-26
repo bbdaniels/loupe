@@ -37,8 +37,8 @@ pub fn cli_command(args: &[String]) -> Option<CliCommand> {
 }
 
 /// Runs a command-line command on this machine; the exit status. The
-/// permission mode for the server's definition is read from the app's
-/// defaults domain with the `defaults` tool.
+/// permission mode for the server's definition is read through Foundation's
+/// `UserDefaults` search list for the app's domain.
 pub fn run_cli_command(command: &CliCommand) -> i32 {
     use std::io::Write;
     match command {
@@ -49,7 +49,7 @@ pub fn run_cli_command(command: &CliCommand) -> i32 {
         }
         CliCommand::RemoteControl(verb) => {
             let sys = super::remote_control::LiveSystem {
-                permission_mode: Box::new(super::remote_control::permission_mode_from_defaults_tool),
+                permission_mode: Box::new(super::remote_control::permission_mode_from_user_defaults),
             };
             let out = super::remote_control::command_line(verb, &sys);
             let _ = std::io::stderr().write_all(out.stderr.as_bytes());

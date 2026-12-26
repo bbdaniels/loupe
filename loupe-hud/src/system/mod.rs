@@ -3,17 +3,22 @@
 //! launchd agent and its deferred restart rule, the screen cover, and the
 //! launch sequence with its command-line flags.
 //!
-//! Swift sources: LoupeHUD/HUDHotkeys.swift, HUDPanelController.swift,
-//! MenuBarHiding.swift, AssessmentModeRestrictor.swift,
-//! RemoteControlServer.swift, RemoteControlReload.swift, ScreenCover.swift
-//! and AppDelegate.swift.
+//! Swift sources, under helpers/LoupeHUD: Services/HotkeyService.swift,
+//! Services/PanelPlacement.swift, Services/PanelToggle.swift,
+//! Services/MenuBarHiding.swift (with its AssessmentModeRestrictor),
+//! Services/RemoteControlServerService.swift,
+//! Services/RemoteControlReload.swift, Services/ScreenCoverService.swift,
+//! App/LoupeHUDApp.swift and App/AppState.swift.
 //!
 //! The decisions are plain functions and state machines; every effect goes
 //! through a small trait. Real implementations exist where they need no
-//! macOS interface code (the Remote Control agent's launchctl, files and
-//! ps). The NSEvent monitors, the AssessmentMode restrictor, the cover's
-//! windows, event tap, IOKit assertions and LocalAuthentication are left to
-//! the app shell.
+//! macOS interface code (the Remote Control agent's launchctl, files, ps and
+//! its UserDefaults read; the menu bar enforcer lookup through libproc). The
+//! menu bar restrictor's logic is here over a framework trait; its
+//! MenuBarClientCore binding, the NSEvent monitors, the cover's windows,
+//! event tap, IOKit assertions and LocalAuthentication are left to the app
+//! shell, so as built the cover, the hotkeys and menu bar hiding do nothing
+//! yet in a running HUD.
 
 pub mod hotkeys;
 pub mod launch;

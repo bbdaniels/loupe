@@ -13,11 +13,14 @@
 //!
 //! What is here: [`MenuBarHiding`], the state machine, over three small
 //! traits ([`MenuBarRestricting`], [`MenuBarRestriction`] and
-//! [`MenuBarClock`]); the race between macOS's answer and the 3 second
-//! timeout ([`AnswerOnce`]); and on macOS the enforcer lookup by process name
-//! through libproc ([`menu_bar_agent_pid`]).
+//! [`MenuBarClock`]); the real restrictor's logic,
+//! [`AssessmentModeRestrictor`], which races macOS's answer against the 3
+//! second timeout ([`AnswerOnce`]), hops to the main queue, invalidates the
+//! assertion on a refusal or a timeout and holds it until released; and the
+//! enforcer lookup by process name ([`first_pid_named`], and on macOS
+//! [`menu_bar_agent_pid`] through libproc).
 //!
-//! Deferred: the real `AssessmentModeRestrictor`, which `dlopen`s
+//! Deferred: the restrictor's [`AssessmentFramework`], which `dlopen`s
 //! `/System/Library/PrivateFrameworks/MenuBarClientCore.framework/MenuBarClientCore`
 //! (`RTLD_NOW | RTLD_LOCAL`), resolves `MBAssessmentModeConfiguration`
 //! (`initWithAllowedSystemItems:allowedBundleIdentifiers:`, an NSArray of
@@ -386,6 +389,169 @@ impl AnswerOnce {
     }
 }
 
+// MARK: - AssessmentModeRestrictor
+
+/// One `MBAssessmentModeAssertion`, shared by the main thread and the
+/// framework thread that answers.
+pub trait AssessmentAssertion: Send + Sync + 'static {
+    /// `invalidate`.
+    fn invalidate(&self);
+}
+
+/// MenuBarClientCore's Objective-C surface, as [`AssessmentModeRestrictor`]
+/// calls it: the classes Swift resolves with `dlopen` and `NSClassFromString`
+/// and the three selectors it calls through their IMPs.
+pub trait AssessmentFramework {
+    /// An `MBAssessmentModeConfiguration`.
+    type Configuration;
+    type Assertion: AssessmentAssertion;
+    /// The framework loaded and both classes answer the selectors.
+    fn is_available(&self) -> bool;
+    /// `alloc`, then `initWithAllowedSystemItems:allowedBundleIdentifiers:`
+    /// with an NSArray of NSNumber and an NSArray of NSString; None when it
+    /// returns nil.
+    fn configuration(&self, system: &[i64], bundles: &[String]) -> Option<Self::Configuration>;
+    /// `init` of the assertion class.
+    fn assertion(&self) -> Self::Assertion;
+    /// `activateWithConfiguration:completionHandler:`. The handler escapes:
+    /// the framework keeps it and calls it once, later, on a thread of its
+    /// own, with the error's `localizedDescription` or None for a grant.
+    fn activate(
+        &self,
+        assertion: &Self::Assertion,
+        configuration: Self::Configuration,
+        completion: Box<dyn FnOnce(Option<String>) + Send>,
+    );
+}
+
+/// The main queue: `DispatchQueue.main.async` and `asyncAfter`.
+pub trait MainQueue: Send + Sync + 'static {
+    fn post(&self, job: Box<dyn FnOnce() + Send>);
+    fn post_after(&self, seconds: f64, job: Box<dyn FnOnce() + Send>);
+}
+
+/// An answer that can cross from the framework's thread to the main one;
+/// the driver hands it to [`MenuBarHiding::answered`] as an [`Answer`].
+pub type SentAnswer = Result<Box<dyn MenuBarRestriction + Send>, String>;
+
+/// Where the restrictor's answers go, always called on the main queue.
+pub type Deliver = std::sync::Arc<dyn Fn(Ticket, SentAnswer) + Send + Sync>;
+
+/// The real restrictor's logic over the framework: Swift's
+/// `AssessmentModeRestrictor`, less the Objective-C calls, which are its
+/// [`AssessmentFramework`]. The real framework binding (deferred, see the
+/// module doc) is the one piece left; the race, the main-queue hops, the
+/// invalidation on a refusal or a timeout and the held handle are here.
+pub struct AssessmentModeRestrictor<F: AssessmentFramework> {
+    framework: F,
+    main: std::sync::Arc<dyn MainQueue>,
+    deliver: Deliver,
+    enforcer: Box<dyn Fn() -> Option<i32>>,
+}
+
+impl<F: AssessmentFramework> AssessmentModeRestrictor<F> {
+    /// `enforcer` is [`menu_bar_agent_pid`] on macOS.
+    pub fn new(
+        framework: F,
+        main: std::sync::Arc<dyn MainQueue>,
+        deliver: Deliver,
+        enforcer: Box<dyn Fn() -> Option<i32>>,
+    ) -> Self {
+        Self { framework, main, deliver, enforcer }
+    }
+
+    fn finish(&self, ticket: Ticket, answer: SentAnswer) {
+        let deliver = self.deliver.clone();
+        self.main.post(Box::new(move || deliver(ticket, answer)));
+    }
+}
+
+/// A held assertion. Invalidated once, by `invalidate()` or when dropped
+/// (Swift's `Handle.deinit`).
+struct Held<A: AssessmentAssertion>(Option<std::sync::Arc<A>>);
+
+impl<A: AssessmentAssertion> MenuBarRestriction for Held<A> {
+    fn invalidate(&mut self) {
+        if let Some(a) = self.0.take() {
+            a.invalidate();
+        }
+    }
+}
+
+impl<A: AssessmentAssertion> Drop for Held<A> {
+    fn drop(&mut self) {
+        MenuBarRestriction::invalidate(self);
+    }
+}
+
+impl<F: AssessmentFramework> MenuBarRestricting for AssessmentModeRestrictor<F> {
+    fn is_available(&self) -> bool {
+        self.framework.is_available()
+    }
+
+    fn activate(&mut self, allowed_system_items: &[i64], allowed_bundle_identifiers: &[String], ticket: Ticket) {
+        if !self.framework.is_available() {
+            return self.finish(ticket, Err(UNAVAILABLE.to_string()));
+        }
+        // Both lists must be arrays: the framework indexes into them.
+        let Some(configuration) = self.framework.configuration(allowed_system_items, allowed_bundle_identifiers) else {
+            return self.finish(ticket, Err(NO_CONFIGURATION.to_string()));
+        };
+        let assertion = std::sync::Arc::new(self.framework.assertion());
+        let once = std::sync::Arc::new(AnswerOnce::default());
+        {
+            let (once, answered, main, deliver) =
+                (once.clone(), assertion.clone(), self.main.clone(), self.deliver.clone());
+            let handler = Box::new(move |error: Option<String>| match once.answered(error) {
+                None => {}
+                Some(RaceOutcome::Granted) => {
+                    main.post(Box::new(move || deliver(ticket, Ok(Box::new(Held(Some(answered)))))));
+                }
+                Some(RaceOutcome::InvalidateAndFail(e)) => {
+                    answered.invalidate();
+                    main.post(Box::new(move || deliver(ticket, Err(e))));
+                }
+            });
+            self.framework.activate(&assertion, configuration, handler);
+        }
+        let deliver = self.deliver.clone();
+        self.main.post_after(
+            ANSWER_TIMEOUT,
+            Box::new(move || {
+                if let Some(RaceOutcome::InvalidateAndFail(e)) = once.timed_out() {
+                    assertion.invalidate();
+                    // Already on the main queue, so no second hop.
+                    deliver(ticket, Err(e));
+                }
+            }),
+        );
+    }
+
+    fn enforcer(&self) -> Option<i32> {
+        (self.enforcer)()
+    }
+}
+
+/// The enforcer pick: among the first `listed` of `pids` (Swift's
+/// `pids.prefix(max(0, n))`), the first positive pid whose `proc_name`
+/// (the bytes before the buffer's NUL, None when it fails) is exactly
+/// `wanted`.
+pub fn first_pid_named(
+    pids: &[i32],
+    listed: i32,
+    wanted: &str,
+    mut name_of: impl FnMut(i32) -> Option<Vec<u8>>,
+) -> Option<i32> {
+    pids.iter()
+        .take(listed.max(0) as usize)
+        .copied()
+        .filter(|&pid| pid > 0)
+        .find(|&pid| name_of(pid).is_some_and(|n| n == wanted.as_bytes()))
+}
+
+/// The process name [`menu_bar_agent_pid`] looks for.
+pub const ENFORCER_NAME: &str = "MenuBarAgent";
+
 /// MenuBarAgent's pid, by process name: `proc_listallpids` into 4096 slots,
 /// then `proc_name` of each positive pid into a 64-byte buffer, the first
 /// named exactly "MenuBarAgent". libproc, so no AppKit.
@@ -394,21 +560,30 @@ pub fn menu_bar_agent_pid() -> Option<i32> {
     let mut pids = vec![0 as libc::c_int; 4096];
     let bytes = (pids.len() * std::mem::size_of::<libc::c_int>()) as libc::c_int;
     let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-    let n = n.max(0) as usize;
-    let mut name = [0u8; 64];
-    for &pid in pids.iter().take(n) {
-        if pid <= 0 {
-            continue;
-        }
+    first_pid_named(&pids, n, ENFORCER_NAME, |pid| {
+        let mut name = [0u8; 64];
         let len = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
-        if len > 0 {
+        (len > 0).then(|| {
             let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-            if &name[..end] == b"MenuBarAgent" {
-                return Some(pid);
-            }
-        }
+            name[..end].to_vec()
+        })
+    })
+}
+
+/// The running macOS's major version (`kern.osproductversion`), for the
+/// test that only holds on macOS 27.
+#[cfg(target_os = "macos")]
+pub fn macos_major_version() -> Option<u32> {
+    let mut buf = [0u8; 32];
+    let mut len = buf.len();
+    let r = unsafe {
+        libc::sysctlbyname(c"kern.osproductversion".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    if r != 0 {
+        return None;
     }
-    None
+    let text = std::str::from_utf8(&buf[..len]).ok()?.trim_end_matches('\0');
+    text.split('.').next()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -870,5 +1045,273 @@ mod tests {
         let silent = AnswerOnce::default();
         assert_eq!(silent.timed_out(), Some(RaceOutcome::InvalidateAndFail(NO_ANSWER.into())));
         assert_eq!(silent.answered(None), None, "a late grant is ignored");
+    }
+
+    // AssessmentModeRestrictorTests: the restrictor's own path, against a
+    // stand-in framework that, like MenuBarClientCore, keeps the completion
+    // and calls it after `activate` has returned, from another thread.
+
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    struct StandInAssertion(Arc<AtomicU32>);
+    impl AssessmentAssertion for StandInAssertion {
+        fn invalidate(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// How the stand-in answers: grant, refuse, or never.
+    #[derive(Clone, Copy)]
+    enum Says {
+        Grant,
+        Refuse,
+        Nothing,
+    }
+
+    struct StandInFramework {
+        says: Says,
+        available: bool,
+        configures: bool,
+        invalidated: Arc<AtomicU32>,
+        /// The completion the stand-in kept when it says nothing, for a
+        /// late answer.
+        kept: Arc<Mutex<Option<Box<dyn FnOnce(Option<String>) + Send>>>>,
+        configured_with: Arc<Mutex<Vec<(Vec<i64>, Vec<String>)>>>,
+    }
+    impl AssessmentFramework for StandInFramework {
+        type Configuration = ();
+        type Assertion = StandInAssertion;
+        fn is_available(&self) -> bool {
+            self.available
+        }
+        fn configuration(&self, system: &[i64], bundles: &[String]) -> Option<()> {
+            self.configured_with.lock().unwrap().push((system.to_vec(), bundles.to_vec()));
+            self.configures.then_some(())
+        }
+        fn assertion(&self) -> StandInAssertion {
+            StandInAssertion(self.invalidated.clone())
+        }
+        fn activate(&self, _: &StandInAssertion, _: (), completion: Box<dyn FnOnce(Option<String>) + Send>) {
+            let says = self.says;
+            if let Says::Nothing = says {
+                *self.kept.lock().unwrap() = Some(completion);
+                return;
+            }
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                completion(match says {
+                    Says::Refuse => Some("The operation couldn’t be completed. (StandIn error 7.)".into()),
+                    _ => None,
+                })
+            });
+        }
+    }
+
+    /// The main queue as the test thread: posted jobs arrive on a channel
+    /// the test runs them from; delayed ones wait for the test to fire them.
+    struct TestQueue {
+        now: Mutex<mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+        later: Mutex<Vec<(f64, Box<dyn FnOnce() + Send>)>>,
+        on_main: AtomicBool,
+    }
+    impl MainQueue for TestQueue {
+        fn post(&self, job: Box<dyn FnOnce() + Send>) {
+            self.now.lock().unwrap().send(job).unwrap();
+        }
+        fn post_after(&self, seconds: f64, job: Box<dyn FnOnce() + Send>) {
+            self.later.lock().unwrap().push((seconds, job));
+        }
+    }
+
+    struct RestrictorRig {
+        restrictor: AssessmentModeRestrictor<StandInFramework>,
+        queue: Arc<TestQueue>,
+        jobs: mpsc::Receiver<Box<dyn FnOnce() + Send>>,
+        answers: Arc<Mutex<Vec<(Ticket, SentAnswer, bool)>>>,
+        invalidated: Arc<AtomicU32>,
+        kept: Arc<Mutex<Option<Box<dyn FnOnce(Option<String>) + Send>>>>,
+        configured_with: Arc<Mutex<Vec<(Vec<i64>, Vec<String>)>>>,
+    }
+
+    impl RestrictorRig {
+        fn new(says: Says) -> Self {
+            Self::with(says, true, true)
+        }
+        fn with(says: Says, available: bool, configures: bool) -> Self {
+            let (tx, jobs) = mpsc::channel();
+            let queue = Arc::new(TestQueue { now: Mutex::new(tx), later: Mutex::new(vec![]), on_main: AtomicBool::new(false) });
+            let answers = Arc::new(Mutex::new(vec![]));
+            let invalidated = Arc::new(AtomicU32::new(0));
+            let kept = Arc::new(Mutex::new(None));
+            let configured_with = Arc::new(Mutex::new(vec![]));
+            let framework = StandInFramework {
+                says,
+                available,
+                configures,
+                invalidated: invalidated.clone(),
+                kept: kept.clone(),
+                configured_with: configured_with.clone(),
+            };
+            let (a, q) = (answers.clone(), queue.clone());
+            let deliver: Deliver = Arc::new(move |t, answer| {
+                a.lock().unwrap().push((t, answer, q.on_main.load(Ordering::SeqCst)));
+            });
+            let restrictor = AssessmentModeRestrictor::new(framework, queue.clone(), deliver, Box::new(|| Some(648)));
+            Self { restrictor, queue, jobs, answers, invalidated, kept, configured_with }
+        }
+        fn activate(&mut self, ticket: Ticket) {
+            self.restrictor.activate(&system_items(), &["com.bbdaniels.loupe.hud".to_string()], ticket);
+        }
+        /// Runs the next job posted to the main queue, waiting up to 2 s
+        /// (the Swift test's `wait(for:timeout: 2)`).
+        fn run_main(&self) -> bool {
+            match self.jobs.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(job) => {
+                    self.queue.on_main.store(true, Ordering::SeqCst);
+                    job();
+                    self.queue.on_main.store(false, Ordering::SeqCst);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        fn fire_timeout(&self) {
+            let (after, job) = self.queue.later.lock().unwrap().remove(0);
+            assert_eq!(after, ANSWER_TIMEOUT);
+            self.queue.on_main.store(true, Ordering::SeqCst);
+            job();
+            self.queue.on_main.store(false, Ordering::SeqCst);
+        }
+        fn invalidations(&self) -> u32 {
+            self.invalidated.load(Ordering::SeqCst)
+        }
+        fn take_answers(&self) -> Vec<(Ticket, SentAnswer, bool)> {
+            std::mem::take(&mut *self.answers.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn a_later_answer_from_the_framework_grants_the_allow_list() {
+        let mut r = RestrictorRig::new(Says::Grant);
+        r.activate(7);
+        assert!(r.take_answers().is_empty(), "the answer comes later");
+        assert!(r.run_main());
+        let mut answers = r.take_answers();
+        assert_eq!(answers.len(), 1);
+        let (ticket, answer, on_main) = answers.remove(0);
+        assert_eq!(ticket, 7);
+        assert!(on_main, "delivered on the main queue");
+        let mut restriction = answer.expect("a grant");
+        assert_eq!(r.invalidations(), 0);
+        restriction.invalidate();
+        assert_eq!(r.invalidations(), 1);
+        drop(restriction);
+        assert_eq!(r.invalidations(), 1, "invalidated once");
+        // The timeout, when it fires after the grant, does nothing.
+        r.fire_timeout();
+        assert!(r.take_answers().is_empty());
+        assert_eq!(r.invalidations(), 1);
+    }
+
+    #[test]
+    fn a_later_refusal_is_reported_and_the_assertion_dropped() {
+        let mut r = RestrictorRig::new(Says::Refuse);
+        r.activate(3);
+        assert!(r.run_main());
+        let answers = r.take_answers();
+        assert_eq!(answers.len(), 1);
+        assert!(matches!(&answers[0], (3, Err(e), true) if e.contains("StandIn error 7")));
+        assert_eq!(r.invalidations(), 1);
+        r.fire_timeout();
+        assert!(r.take_answers().is_empty());
+        assert_eq!(r.invalidations(), 1, "the timeout does not invalidate it again");
+    }
+
+    #[test]
+    fn dropping_a_held_allow_list_invalidates_it_as_the_swift_handle_deinit_does() {
+        let mut r = RestrictorRig::new(Says::Grant);
+        r.activate(1);
+        assert!(r.run_main());
+        let (_, answer, _) = r.take_answers().remove(0);
+        let held: Answer = answer.map(|b| b as Box<dyn MenuBarRestriction>);
+        assert_eq!(r.invalidations(), 0);
+        drop(held);
+        assert_eq!(r.invalidations(), 1);
+    }
+
+    #[test]
+    fn a_framework_that_never_answers_is_a_refusal_after_three_seconds() {
+        let mut r = RestrictorRig::new(Says::Nothing);
+        r.activate(9);
+        assert!(r.take_answers().is_empty());
+        r.fire_timeout();
+        let answers = r.take_answers();
+        assert_eq!(answers.len(), 1);
+        assert!(matches!(&answers[0], (9, Err(e), true) if e == NO_ANSWER));
+        assert_eq!(r.invalidations(), 1);
+        // A grant that arrives after the timeout is ignored.
+        let late = r.kept.lock().unwrap().take().unwrap();
+        late(None);
+        assert!(r.jobs.try_recv().is_err());
+        assert!(r.take_answers().is_empty());
+        assert_eq!(r.invalidations(), 1);
+    }
+
+    #[test]
+    fn without_the_framework_or_a_configuration_the_request_fails_on_the_main_queue() {
+        let mut r = RestrictorRig::with(Says::Grant, false, true);
+        assert!(!r.restrictor.is_available());
+        r.activate(2);
+        assert!(r.configured_with.lock().unwrap().is_empty());
+        assert!(r.run_main());
+        assert!(matches!(&r.take_answers()[..], [(2, Err(e), true)] if e == UNAVAILABLE));
+        assert!(r.queue.later.lock().unwrap().is_empty(), "no timeout without a request");
+
+        let mut r = RestrictorRig::with(Says::Grant, true, false);
+        r.activate(4);
+        assert!(r.run_main());
+        assert!(matches!(&r.take_answers()[..], [(4, Err(e), true)] if e == NO_CONFIGURATION));
+        let configured = r.configured_with.lock().unwrap();
+        assert_eq!(configured[0], (system_items(), vec!["com.bbdaniels.loupe.hud".to_string()]));
+        assert_eq!(r.restrictor.enforcer(), Some(648));
+    }
+
+    #[test]
+    fn the_enforcer_is_the_first_listed_process_named_exactly_menu_bar_agent() {
+        let names = |pid: i32| -> Option<Vec<u8>> {
+            match pid {
+                10 => Some(b"MenuBarAgen".to_vec()),
+                11 => Some(b"MenuBarAgentX".to_vec()),
+                12 => None,
+                20 | 30 => Some(b"MenuBarAgent".to_vec()),
+                _ => Some(b"launchd".to_vec()),
+            }
+        };
+        let pids = [0, -5, 1, 10, 11, 12, 20, 30, 0, 0];
+        assert_eq!(first_pid_named(&pids, 8, ENFORCER_NAME, names), Some(20));
+        // Only the first `n` slots count, and a failed listing is empty.
+        assert_eq!(first_pid_named(&pids, 6, ENFORCER_NAME, names), None);
+        assert_eq!(first_pid_named(&pids, -1, ENFORCER_NAME, names), None);
+        // A count beyond the buffer reads the buffer only.
+        assert_eq!(first_pid_named(&pids, 10_000, ENFORCER_NAME, names), Some(20));
+        // Non-positive pids are never asked about.
+        let mut asked = vec![];
+        first_pid_named(&pids, 10, "none", |pid| {
+            asked.push(pid);
+            None
+        });
+        assert!(asked.iter().all(|&p| p > 0));
+    }
+
+    /// Swift's testTheRealEnforcerIsMenuBarAgent: on macOS 27 MenuBarAgent
+    /// always runs in a login session.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_real_enforcer_is_menu_bar_agent() {
+        if macos_major_version().unwrap_or(0) < 27 {
+            return;
+        }
+        assert!(menu_bar_agent_pid().is_some());
     }
 }
