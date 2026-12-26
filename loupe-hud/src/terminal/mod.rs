@@ -75,6 +75,12 @@ pub trait Workspace: Send + Sync {
     fn open(&self, url_or_path: &str);
     /// `NSAlert` with a title and its text.
     fn alert(&self, title: &str, text: &str);
+    /// AgentsService's `linkAlert`: the same alert, with the app activated
+    /// first (`NSApp.activate(ignoringOtherApps: true)`), which the iMac
+    /// adopt alert does not do. A fake needs only `alert`.
+    fn link_alert(&self, title: &str, text: &str) {
+        self.alert(title, text)
+    }
 }
 
 #[cfg(test)]

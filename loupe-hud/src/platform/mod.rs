@@ -1,0 +1,47 @@
+//! The real macOS side of the service traits the slices left to the
+//! platform: each file here implements one or more traits of the slice
+//! modules with AppKit, Foundation, WebKit or a C framework, so the slice
+//! code runs unchanged against the system. Compiled only on macOS.
+//!
+//! What each file replaces in Swift:
+//! - [`main_thread`]: `DispatchQueue.main.sync`, `.async` and
+//!   `.asyncAfter`, and the menu bar's [`MainQueue`](crate::system::menu_bar_hiding::MainQueue).
+//! - [`defaults`]: `UserDefaults` (standard or a suite) for both
+//!   `Defaults` traits.
+//! - [`logger`]: `os.Logger`.
+//! - [`accessibility`]: `AXIsProcessTrusted`, the prompt, the AXValue
+//!   round trip and the focused window (`WindowMover.swift`), the
+//!   permission report's check, and the front window's title
+//!   (`AskBoxWatch.swift`).
+//! - [`workspace`]: `NSWorkspace` and `NSAlert` for the terminal slice,
+//!   and the ask box's front app.
+//! - [`carbon`]: `HotKeyCenter`'s Carbon calls.
+//! - [`key_monitors`]: `HotkeyService`'s two NSEvent keyDown monitors.
+//! - [`timers`]: the menu bar's NSTimers.
+//! - [`vault_watch`]: `VaultProjectService`'s FSEvents stream and its 60 s
+//!   fallback timer.
+//! - [`launcher`]: the Launcher's app index sources (the Spotlight query,
+//!   the running apps and their launch and quit notifications, Finder's
+//!   display names) and its snap system (`AppIndex.swift`, `Snapper.swift`).
+//!   It uses only launcher types and the stateless helpers, so it can move
+//!   into the Launcher's own binary; the frecency store's `Defaults` is
+//!   [`defaults`].
+//! - [`cover`]: the screen cover's sleep assertion and screen lock read.
+//! - [`claude_web`]: the hidden claude.ai web view.
+//! - [`selftest`]: `--selftest-platform`, the checks that are safe to run
+//!   without a window, a setting change or a prompt.
+
+pub mod accessibility;
+pub mod carbon;
+pub mod cf;
+pub mod claude_web;
+pub mod cover;
+pub mod defaults;
+pub mod key_monitors;
+pub mod launcher;
+pub mod logger;
+pub mod main_thread;
+pub mod selftest;
+pub mod timers;
+pub mod vault_watch;
+pub mod workspace;

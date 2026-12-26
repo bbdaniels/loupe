@@ -34,6 +34,12 @@ mod system;
 // module's state and will be built as its own binary, so it can crash alone.
 #[allow(dead_code)]
 mod launcher;
+// The real macOS side of the service traits the slices above left to the
+// system (`platform/mod.rs` maps each file to the Swift it replaces);
+// nothing in the binary uses it but `--selftest-platform`.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+mod platform;
 #[cfg(target_os = "macos")]
 mod ui;
 
@@ -41,28 +47,32 @@ use std::path::PathBuf;
 
 struct Args {
     selftest: bool,
+    selftest_platform: bool,
     nonactivating: bool,
     path: PathBuf,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: loupe-hud [--selftest] [--style hud|note] [LIGHTS_FILE]\n\
+        "usage: loupe-hud [--selftest | --selftest-platform] [--style hud|note] [LIGHTS_FILE]\n\
          default LIGHTS_FILE: ~/Library/Caches/Loupe/wezterm-lights.json\n\
          --style hud   the main HUD panel's settings (HUDPanelController), the default\n\
-         --style note  the non-activating floating panel (FloatingNoteWindowManager)"
+         --style note  the non-activating floating panel (FloatingNoteWindowManager)\n\
+         --selftest-platform  exercise each macOS service that needs no window, setting or prompt (macOS only)"
     );
     std::process::exit(2)
 }
 
 fn parse_args() -> Args {
     let mut selftest = false;
+    let mut selftest_platform = false;
     let mut nonactivating = false;
     let mut path = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--selftest" => selftest = true,
+            "--selftest-platform" => selftest_platform = true,
             "--style" => match it.next().as_deref() {
                 Some("hud") => nonactivating = false,
                 Some("note") => nonactivating = true,
@@ -77,7 +87,7 @@ fn parse_args() -> Args {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         lights::path_under(&home)
     });
-    Args { selftest, nonactivating, path }
+    Args { selftest, selftest_platform, nonactivating, path }
 }
 
 #[cfg(target_os = "macos")]
@@ -87,6 +97,9 @@ fn main() {
         std::process::exit(system::launch::run_cli_command(&c));
     }
     let args = parse_args();
+    if args.selftest_platform {
+        std::process::exit(platform::selftest::run());
+    }
     if args.selftest {
         std::process::exit(ui::selftest(&args.path));
     }
@@ -113,5 +126,5 @@ fn main() {
             std::process::exit(1);
         }
     }
-    let _ = (args.selftest, args.nonactivating);
+    let _ = (args.selftest, args.selftest_platform, args.nonactivating);
 }

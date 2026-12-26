@@ -1067,11 +1067,11 @@ impl AgentsService {
     /// `open(sessionLink:)`: the link's machine fetched fresh, the list read
     /// again, and its row opened as a click does; a malformed link, a
     /// session not running and a machine that did not answer each say so.
-    /// Swift brings the HUD forward before each alert; that is the
-    /// [`Workspace::alert`] implementation's to do.
+    /// Swift brings the HUD forward before each alert, which is what
+    /// [`Workspace::link_alert`] does.
     pub fn open_session_link(&self, url: &str) {
         let Some(link) = SessionLink::parse(url) else {
-            self.deps.workspace.alert(LINK_UNREADABLE_TITLE, &link_unreadable_detail(url));
+            self.deps.workspace.link_alert(LINK_UNREADABLE_TITLE, &link_unreadable_detail(url));
             return;
         };
         let host = link.session_host();
@@ -1088,12 +1088,12 @@ impl AgentsService {
                 match link_row(&agents, host, &tmux, held.as_deref()) {
                     Some(a) => {
                         if !s.open(a) {
-                            s.deps.workspace.alert(LINK_NOT_OPENED_TITLE, &format!("Loupe could not open a tab for {tmux}."));
+                            s.deps.workspace.link_alert(LINK_NOT_OPENED_TITLE, &format!("Loupe could not open a tab for {tmux}."));
                         }
                     }
                     None => {
                         let (message, detail) = link.not_found(s.deps.gate_live.answered(host));
-                        s.deps.workspace.alert(&message, &detail);
+                        s.deps.workspace.link_alert(&message, &detail);
                     }
                 }
             }),

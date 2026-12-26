@@ -59,8 +59,22 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSUserDefaults",
     "NSURL",
     "NSError",
+    "NSData",
+    "NSValue",
+    "NSProcessInfo",
+    "NSFileManager",
+    "NSNotification",
+    "NSOperation",
+    "NSHTTPCookie",
+    "NSURLRequest",
+    "NSMetadata",
+    "NSMetadataAttributes",
+    "NSPredicate",
+    "NSKeyValueCoding",
+    "block2",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "libc",
     "std",
     "NSApplication",
     "NSButton",
@@ -92,6 +106,29 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSScreen",
     "NSColorList",
     "NSWorkspace",
+    "NSAlert",
+    "NSEvent",
+    "NSWindowRestoration",
     "block2",
     "objc2-core-foundation",
 ] }
+# The hidden claude.ai web view (platform/claude_web.rs).
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-app-kit",
+    "objc2-core-foundation",
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebsiteDataStore",
+    "WKHTTPCookieStore",
+    "WKNavigationDelegate",
+    "WKNavigation",
+    "WKContentWorld",
+    "WKWebpagePreferences",
+    "WKFrameInfo",
+] }
+
+# The os_log shim (platform/os_log_shim.c), compiled only for macOS.
+[build-dependencies]
+cc = "1.0"

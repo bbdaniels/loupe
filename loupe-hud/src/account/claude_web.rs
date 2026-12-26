@@ -9,16 +9,15 @@
 //! attempts, 3 s apart, over a [`WebPage`]), the errors and their
 //! descriptions, and the constants the web view is built from.
 //!
-//! Deferred to the panel (the checklist classes this row AppKit, through
-//! objc2-web-kit): the real [`WebPage`], which needs WKWebView,
-//! WKHTTPCookieStore, `callAsyncJavaScript` in `WKContentWorld.page`, the
-//! offscreen NSPanel (1024 by 768, borderless and nonactivating, at
-//! (-20000,-20000), one level below the desktop icons, collection behavior
-//! transient, ignoresCycle, fullScreenNone, stationary and canJoinAllSpaces,
-//! not restorable, snapped back by `windowDidMove`, never ordered out), the
-//! navigation delegate that ends the 30 s priming load, and the
-//! `userInitiated` activity held during a fetch. No implementation of it is
-//! written here.
+//! The real [`WebPage`] is `platform/claude_web.rs` (macOS only, through
+//! objc2-web-kit): WKWebView, WKHTTPCookieStore, `callAsyncJavaScript` in
+//! `WKContentWorld.page`, the offscreen NSPanel (1024 by 768, borderless
+//! and nonactivating, at (-20000,-20000), one level below the desktop
+//! icons, collection behavior transient, ignoresCycle, fullScreenNone,
+//! stationary and canJoinAllSpaces, not restorable, snapped back by
+//! `windowDidMove`, never ordered out), the navigation delegate that ends
+//! the 30 s priming load, and the `userInitiated` activity held during a
+//! fetch.
 
 use crate::procs::json_int;
 use serde_json::Value;
