@@ -456,6 +456,20 @@ pub fn selftest(path: &Path) -> i32 {
     for line in cover::selftest_lines(mtm) {
         println!("{line}");
     }
+    // D1's Foundation dates for one fixed instant (2026-12-26 12:00 UTC),
+    // in this Mac's locale; "none installed" would mean main did not run
+    // platform::dates::install.
+    let t = 1_798_286_400.0;
+    match crate::dates::installed() {
+        Some(d) => println!(
+            "dates: full=\"{}\" abbreviated=\"{}\" day=\"{}\" relative=\"{}\"",
+            d.full_date(t),
+            d.abbreviated_date_short_time(t),
+            d.pattern("EEEE, MMMM d", t),
+            d.relative_abbreviated(t - 7200.0, t)
+        ),
+        None => println!("dates: none installed"),
+    }
     println!("selftest done in {} ms", started.elapsed().as_millis());
     0
 }
