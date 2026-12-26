@@ -25,7 +25,7 @@ use objc2_app_kit::{
     NSFont, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
     NSLayoutAttribute, NSMenu, NSMenuItem, NSPopUpButton, NSPopover, NSPopoverBehavior,
     NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSStackView, NSStackViewDistribution,
-    NSTextField, NSTextFieldDelegate, NSView, NSViewController,
+    NSTextField, NSTextFieldDelegate, NSUserInterfaceItemIdentification, NSView, NSViewController,
 };
 use objc2_app_kit::{NSAnimationContext, NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventType};
 use objc2_foundation::{NSEdgeInsets, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString};
@@ -341,9 +341,12 @@ define_class!(
             }
         }
 
+        /// A press anywhere on a section header; the header's identifier
+        /// is its bucket's index.
         #[unsafe(method(sectionToggled:))]
-        fn section_toggled(&self, sender: &NSButton) {
-            let Some(b) = RecencyBucket::ALL.get(sender.tag() as usize).copied() else { return };
+        fn section_toggled(&self, sender: &NSClickGestureRecognizer) {
+            let Some(index) = sender.view().map(|v| v.identifier().map(|i| i.to_string()).unwrap_or_default()) else { return };
+            let Some(b) = index.parse::<usize>().ok().and_then(|i| RecencyBucket::ALL.get(i)).copied() else { return };
             {
                 let mut ui = self.ivars().ui.borrow_mut();
                 if !ui.collapsed.remove(&b) {
@@ -1327,20 +1330,27 @@ fn sections_view(
         let is_collapsed = collapsed.contains(bucket);
         let (title, count, chevron, tip) = st::section_header(bucket.title(), rows.len(), is_collapsed);
         // The header: chevron, the uppercase title, the count when
-        // collapsed; padded 4 sideways, 10 above and 4 below.
+        // collapsed; padded 4 sideways, 10 above and 4 below. Swift's
+        // `.contentShape(Rectangle())`, `.onTapGesture` and `.hudTip` sit
+        // on the whole row, so the row is the one control: a press or a
+        // hover anywhere on it, its empty width included, toggles or tips.
         let head = stack(mtm, false, 4.0);
         head.setEdgeInsets(NSEdgeInsets { top: 10.0, left: 4.0, bottom: 4.0, right: 4.0 });
-        let chev = symbol_button(mtm, chevron, 9.0 * scale, &NSColor::secondaryLabelColor(), target.any(), sel!(sectionToggled:));
-        chev.setTag(bi);
-        super::hud_tip::hud_tip(mtm, &chev, tip);
+        let chev_image = symbol_image(chevron, Some(9.0 * scale)).unwrap_or_else(NSImage::new);
+        let chev = objc2_app_kit::NSImageView::imageViewWithImage(&chev_image, mtm);
+        chev.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
         add(&head, &chev);
-        let t = text_button(mtm, &title, &sans(AppFont::Caption.size(scale), Weight::Semibold), &NSColor::secondaryLabelColor(), target.any(), sel!(sectionToggled:));
-        t.setTag(bi);
-        add(&head, &t);
+        add(&head, &label(mtm, &title, &sans(AppFont::Caption.size(scale), Weight::Semibold), &NSColor::secondaryLabelColor()));
         if let Some(c) = count {
             add(&head, &chip(mtm, &c, &code(10.0 * scale, Weight::Regular), &NSColor::secondaryLabelColor(), &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.1)));
         }
         add(&head, &spacer(mtm));
+        head.setIdentifier(Some(&NSString::from_str(&bi.to_string())));
+        let click = unsafe {
+            NSClickGestureRecognizer::initWithTarget_action(NSClickGestureRecognizer::alloc(mtm), Some(target.any()), Some(sel!(sectionToggled:)))
+        };
+        head.addGestureRecognizer(&click);
+        super::hud_tip::hud_tip(mtm, &head, tip);
         add(&content, &head);
         if is_collapsed {
             continue;
@@ -1857,6 +1867,105 @@ fn sample_rows(now: f64) -> Vec<(RecencyBucket, Vec<HistoryRow>)> {
     st::sections(rows, now, Zone::Local)
 }
 
+/// StripHostingTests.testAHeaderButtonInsideTheTitleBarStripGetsTheClick
+/// on the real header: the HUD's header row laid 29 points tall at the top
+/// of StripHostingTests' window ([`super::shell::strip_panel`]), then the
+/// frame view hit-tested at the middle of each of its controls (each tab,
+/// the meter, `>_`, info, lock). Each must take its own click, inside a
+/// title-bar strip taller than the header ([`spec::strip_holds`]); the
+/// title bar's own view or the drag area taking one fails.
+fn header_strip_probe(mtm: MainThreadMarker, target: &HeaderTarget, sample: &UsageSnapshot) -> String {
+    use crate::shell::panel::{self as spec, StripHit};
+    let panel = super::shell::strip_panel(mtm);
+    let Some(content) = panel.contentView() else { return "header in title-bar strip: no content view".into() };
+    let Some(frame_view) = (unsafe { content.superview() }) else { return "header in title-bar strip: no frame view".into() };
+    let size = content.bounds().size;
+    let bar = header_bar(mtm, target, &FixedTab::ALL, sample);
+    bar.setFrame(NSRect::new(NSPoint::new(0.0, size.height - spec::header::HEIGHT), NSSize::new(size.width, spec::header::HEIGHT)));
+    content.addSubview(&bar);
+    bar.layoutSubtreeIfNeeded();
+    let mut controls: Vec<(String, Retained<NSView>)> = vec![];
+    for (tab, _, b) in target.ivars().tab_slots.borrow().iter() {
+        if let Some(press) = b.subviews().iter().find(|v| v.isKindOfClass(TabPressView::class())) {
+            controls.push((format!("{tab:?}"), press));
+        }
+    }
+    if let Some(m) = target.ivars().meter.borrow().as_ref() {
+        let v: &NSView = m;
+        controls.push(("meter".into(), v.retain()));
+    }
+    let items = bar.arrangedSubviews();
+    for (name, i) in [(">_", 3), ("info", 4), ("lock", 5)] {
+        if i < items.count() {
+            controls.push((name.into(), items.objectAtIndex(i)));
+        }
+    }
+    let frame = panel.frame();
+    let layout = panel.contentLayoutRect();
+    let mut all = !controls.is_empty();
+    let hits: Vec<String> = controls
+        .iter()
+        .map(|(name, v)| {
+            let b = v.bounds();
+            let mid = NSPoint::new(b.origin.x + b.size.width / 2.0, b.origin.y + b.size.height / 2.0);
+            let hit = frame_view.hitTest(frame_view.convertPoint_fromView(mid, Some(v)));
+            let kind = match hit.as_deref() {
+                None => StripHit::Nothing,
+                Some(h) if std::ptr::eq(h, &*content) => StripHit::ContentView,
+                Some(h) if h.isDescendantOf(v) => StripHit::Control,
+                Some(_) => StripHit::Other,
+            };
+            all &= spec::strip_holds(frame.size.height, layout.size.height, kind);
+            format!("{name}:{kind:?}")
+        })
+        .collect();
+    panel.close();
+    format!(
+        "header in title-bar strip: titleBar={} hits=[{}] holds={all}",
+        frame.size.height - layout.size.height,
+        hits.join(",")
+    )
+}
+
+/// HUDContentView's section header (`.contentShape(Rectangle())`,
+/// `.onTapGesture`, `.hudTip` on the whole HStack): the first section
+/// collapsed, so its count shows, laid out 380 wide; then the header hit
+/// at the middle of each of its parts (chevron, title, count, the empty
+/// width). Each press must land in the header and on no control of its
+/// own, so the header's recognizer takes it; the header carries the one
+/// tip's tracking area.
+fn section_header_probe(mtm: MainThreadMarker, target: &HeaderTarget, now: f64) -> String {
+    let secs = sample_rows(now);
+    let Some((first, _)) = secs.first() else { return "sessions section header: no sections".into() };
+    let collapsed: HashSet<RecencyBucket> = [*first].into();
+    let (list, _) = sections_view(mtm, target, &secs, &HashMap::new(), &collapsed, &HashSet::new(), &HashMap::new(), 1.0);
+    list.setFrameSize(NSSize::new(380.0, 600.0));
+    list.layoutSubtreeIfNeeded();
+    let Some(head) = list.arrangedSubviews().iter().find(|v| v.identifier().is_some()) else {
+        return "sessions section header: no header".into();
+    };
+    let me: &NSView = &head;
+    let parts: Vec<String> = head
+        .subviews()
+        .iter()
+        .map(|part| {
+            let f = part.frame();
+            let at = list.convertPoint_fromView(NSPoint::new(f.origin.x + f.size.width / 2.0, f.origin.y + f.size.height / 2.0), Some(&head));
+            let hit = list.hitTest(at);
+            let in_head = hit.as_deref().is_some_and(|h| h.isDescendantOf(me));
+            let control = hit.as_deref().is_some_and(|h| h.isKindOfClass(objc2_app_kit::NSControl::class()) && !h.isKindOfClass(NSTextField::class()));
+            ((in_head && !control) as u8).to_string()
+        })
+        .collect();
+    let holds = parts.len() == 4 && parts.iter().all(|p| p == "1") && head.gestureRecognizers().count() == 1 && head.trackingAreas().count() == 1;
+    format!(
+        "sessions section header: parts toggle the section=[{}] recognizers={} tip areas={} holds={holds}",
+        parts.join(","),
+        head.gestureRecognizers().count(),
+        head.trackingAreas().count()
+    )
+}
+
 /// Each V3 view built off screen from sample values (no service runs, no
 /// secret is read), one line each.
 pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
@@ -1908,8 +2017,10 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         })
         .collect();
     lines.push(format!("header drag area: moves the window by item=[{}]", moves.join(",")));
+    lines.push(header_strip_probe(mtm, &target, &sample));
     let (list, ids) = sections_view(mtm, &target, &sample_rows(now), &HashMap::new(), &HashSet::new(), &HashSet::new(), &HashMap::new(), 1.0);
     lines.push(format!("sessions tab: rows={} text=\"{}\"", ids.len(), summary(&list)));
+    lines.push(section_header_probe(mtm, &target, now));
     let (search, _, _) = search_bar(mtm, &target, 1.0);
     lines.push(format!("sessions search bar: placeholder=\"{}\" views={}", st::SEARCH_PLACEHOLDER, search.subviews().count()));
     for loading in [true, false] {

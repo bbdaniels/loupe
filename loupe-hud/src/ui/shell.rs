@@ -168,14 +168,10 @@ fn class_name(o: &AnyObject) -> String {
 
 // MARK: - The title-bar strip
 
-/// StripHostingTests' fixture, built and probed without ordering it front:
-/// a 380 by 420 panel, titled, closable, resizable, full size content, its
-/// titlebar transparent and title hidden; a 25-point control at the
-/// header's right end; then the frame set to 380 by 452 and the frame view
-/// hit-tested in the info button's middle. Swift orders the window front
-/// first; the selftest never does, so what AppKit lays out off screen is
-/// what is probed.
-pub fn strip_check(mtm: MainThreadMarker) -> String {
+/// StripHostingTests' window: 380 by 420, titled, closable, resizable,
+/// full size content, its titlebar transparent and title hidden, then its
+/// frame set to 380 by 452. Never ordered front.
+pub(super) fn strip_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(mtm),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(380.0, 420.0)),
@@ -190,6 +186,18 @@ pub fn strip_check(mtm: MainThreadMarker) -> String {
     panel.setTitlebarAppearsTransparent(true);
     panel.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     panel.setFrame_display(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(380.0, 452.0)), false);
+    panel
+}
+
+/// StripHostingTests' fixture, built and probed without ordering it front:
+/// a 380 by 420 panel, titled, closable, resizable, full size content, its
+/// titlebar transparent and title hidden; a 25-point control at the
+/// header's right end; then the frame set to 380 by 452 and the frame view
+/// hit-tested in the info button's middle. Swift orders the window front
+/// first; the selftest never does, so what AppKit lays out off screen is
+/// what is probed.
+pub fn strip_check(mtm: MainThreadMarker) -> String {
+    let panel = strip_panel(mtm);
     let Some(content) = panel.contentView() else { return "window strip: no content view".into() };
     let size = content.bounds().size;
     let control = NSButton::new(mtm);
