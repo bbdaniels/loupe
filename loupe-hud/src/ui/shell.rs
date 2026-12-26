@@ -1047,9 +1047,9 @@ fn apply_dictation(mtm: MainThreadMarker, u: Update) {
     }
 }
 
-/// The gem's image; the assets are the Swift app's (Assets.xcassets),
-/// which this binary does not carry, so without them the gem is the "◆"
-/// the probe shows (a visible difference, deferred).
+/// The gem's image: the Swift app's MenuBarIcon or MenuBarIconListening,
+/// from the bundle's Resources (slice B1); a binary run outside a bundle
+/// has neither, and the gem is the "◆".
 fn set_gem_image(button: &NSButton, image: Option<&NSImage>) {
     match image {
         Some(image) => {
@@ -1060,8 +1060,10 @@ fn set_gem_image(button: &NSButton, image: Option<&NSImage>) {
     }
 }
 
+/// `NSImage(named:)`, then `isTemplate` set as LoupeHUDApp.swift's
+/// `gemIcons` sets it.
 fn gem_icon(want: status_items::GemImage) -> Option<Retained<NSImage>> {
-    let image = NSImage::imageNamed(&NSString::from_str(want.name))?;
+    let image = super::bundle_image(crate::assets::asset(want.name)?)?;
     image.setTemplate(want.template);
     Some(image)
 }

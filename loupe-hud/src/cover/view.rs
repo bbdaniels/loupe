@@ -20,7 +20,7 @@ pub const STATUS_LINE_HEIGHT: f64 = 22.0;
 /// The gem's `accessibilityLabel`.
 pub const GEM_ACCESSIBILITY_LABEL: &str = "Loupe";
 /// The asset the gem is drawn from.
-pub const GEM_IMAGE_NAME: &str = crate::assets::LOUPE_GEM;
+pub const GEM_IMAGE: crate::assets::Asset = crate::assets::LOUPE_GEM;
 pub const AUTHENTICATING_TEXT: &str = "Authenticating… Escape cancels";
 pub const UNLOCK_WITH_TOUCH_ID_TEXT: &str = "Press any key to unlock with Touch ID";
 pub const UNLOCK_TEXT: &str = "Press any key to unlock";

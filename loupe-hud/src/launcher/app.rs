@@ -33,24 +33,15 @@ pub const LOG_CATEGORY: &str = "App";
 /// Command-Space (key code 49), since the cutover from Raycast on 2026-11-08.
 pub const COMMAND_SPACE: Chord = Chord { key_code: 49, modifiers: CMD };
 
-/// The Info.plist the bundle ships, with the Xcode build settings
-/// substituted (`$(EXECUTABLE_NAME)` is the product name).
+/// The Info.plist the bundle ships: loupe-hud/bundle/launcher/Info.plist,
+/// which loupe-hud/bundle/make-bundles.sh puts in Loupe Launcher.app. It is
+/// LoupeLauncher/Info.plist with the Xcode build settings substituted
+/// (`$(EXECUTABLE_NAME)` is the product name). One copy: this parses it.
 pub fn info_plist() -> plist::Dictionary {
-    let mut d = plist::Dictionary::new();
-    let s = |v: &str| plist::Value::String(v.to_string());
-    d.insert("CFBundleDevelopmentRegion".into(), s("en"));
-    d.insert("CFBundleExecutable".into(), s(NAME));
-    d.insert("CFBundleIdentifier".into(), s(BUNDLE_ID));
-    d.insert("CFBundleInfoDictionaryVersion".into(), s("6.0"));
-    d.insert("CFBundleName".into(), s(NAME));
-    d.insert("CFBundleDisplayName".into(), s(NAME));
-    d.insert("CFBundlePackageType".into(), s("APPL"));
-    d.insert("CFBundleShortVersionString".into(), s(SHORT_VERSION));
-    d.insert("CFBundleVersion".into(), s(BUILD));
-    d.insert("LSMinimumSystemVersion".into(), s(MINIMUM_SYSTEM));
-    d.insert("LSUIElement".into(), plist::Value::Boolean(true));
-    d.insert("NSPrincipalClass".into(), s("NSApplication"));
-    d
+    plist::Value::from_reader_xml(&include_bytes!("../../bundle/launcher/Info.plist")[..])
+        .ok()
+        .and_then(plist::Value::into_dictionary)
+        .expect("bundle/launcher/Info.plist is a dictionary")
 }
 
 /// Log levels the delegate uses.
@@ -281,8 +272,38 @@ mod tests {
         assert_eq!(d.get("CFBundleIdentifier").and_then(|v| v.as_string()), Some(BUNDLE_ID));
         assert_eq!(d.get("LSUIElement").and_then(|v| v.as_boolean()), Some(true));
         assert_eq!(d.get("LSMinimumSystemVersion").and_then(|v| v.as_string()), Some("14.0"));
+        assert_eq!(d.get("CFBundleExecutable").and_then(|v| v.as_string()), Some(NAME));
+        assert_eq!(d.get("CFBundleName").and_then(|v| v.as_string()), Some(NAME));
+        assert_eq!(d.get("CFBundleDisplayName").and_then(|v| v.as_string()), Some(NAME));
+        assert_eq!(d.get("CFBundleShortVersionString").and_then(|v| v.as_string()), Some(SHORT_VERSION));
+        assert_eq!(d.get("CFBundleVersion").and_then(|v| v.as_string()), Some(BUILD));
+        assert_eq!(d.get("LSMinimumSystemVersion").and_then(|v| v.as_string()), Some(MINIMUM_SYSTEM));
+        assert_eq!(d.get("NSPrincipalClass").and_then(|v| v.as_string()), Some("NSApplication"));
         assert_eq!(d.len(), 12);
         assert_eq!(parent_exit_line(7), "Loupe (7) exited: quitting");
+    }
+
+    /// The Swift helper's own Info.plist, where the checkout has it (read
+    /// only): every key and value the same once Xcode's three build settings
+    /// are filled in as project.yml sets them. The Launcher has no asset
+    /// catalog, so actool adds no icon key.
+    #[test]
+    fn the_bundle_matches_the_swift_helpers_info_plist() {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../helpers/LoupeLauncher/Info.plist");
+        let Ok(text) = std::fs::read_to_string(p) else { return };
+        for setting in ["$(EXECUTABLE_NAME)", "$(PRODUCT_BUNDLE_IDENTIFIER)", "$(MACOSX_DEPLOYMENT_TARGET)"] {
+            assert!(text.contains(setting), "{setting}");
+        }
+        let text = text
+            .replace("$(EXECUTABLE_NAME)", NAME)
+            .replace("$(PRODUCT_BUNDLE_IDENTIFIER)", BUNDLE_ID)
+            .replace("$(MACOSX_DEPLOYMENT_TARGET)", MINIMUM_SYSTEM);
+        let swift = plist::Value::from_reader_xml(text.as_bytes()).unwrap().into_dictionary().unwrap();
+        assert_eq!(swift, info_plist());
+        let yml = std::fs::read_to_string(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../helpers/project.yml")).unwrap();
+        let launcher = &yml[yml.find("  LoupeLauncher:").unwrap()..];
+        assert!(launcher.contains(&format!("PRODUCT_BUNDLE_IDENTIFIER: {BUNDLE_ID}\n")));
+        assert!(launcher.contains(&format!("PRODUCT_NAME: \"{NAME}\"\n")) || launcher.contains(&format!("PRODUCT_NAME: {NAME}\n")));
     }
 
     #[test]

@@ -476,8 +476,15 @@ impl HeaderTarget {
                 NSColor::clearColor()
             };
             slot.setFillColor(&fill);
-            let color = if on { NSColor::labelColor() } else { NSColor::secondaryLabelColor() };
-            button.setContentTintColor(Some(&color));
+            // The asset is dimmed, not tinted (`opacity(active ? 1.0 :
+            // 0.55)`); a symbol, the asset's fallback among them, is tinted.
+            let is_asset = button.image().is_some_and(|i| !i.isTemplate());
+            if is_asset {
+                button.setAlphaValue(if on { 1.0 } else { tabs::INACTIVE_ASSET_OPACITY });
+            } else {
+                let color = if on { NSColor::labelColor() } else { NSColor::secondaryLabelColor() };
+                button.setContentTintColor(Some(&color));
+            }
         }
     }
 
@@ -790,15 +797,26 @@ fn current_tabs() -> Vec<FixedTab> {
 
 /// TabBar: a slot per visible tab, 28 by 24, the active one on the accent
 /// color at 0.12. Clicks switch tabs; the drag that reorders them and its
-/// 0.18 s animation are not ported (deferred), nor the gem asset, whose
-/// slot shows its SF symbol.
+/// 0.18 s animation are not ported (deferred). Projects wears the
+/// LoupeLogo asset, 15 points times the font scale, from the bundle's
+/// Resources (slice B1); outside a bundle its slot shows its SF symbol.
 fn fill_tab_strip(mtm: MainThreadMarker, target: &HeaderTarget, strip: &NSStackView, visible: &[FixedTab]) {
     clear(strip);
     let scale = target.ivars().scale.get();
     let mut slots = vec![];
     for tab in visible {
         let slot = custom_box(mtm, Tint::Clear, None, 0.0, tabs::SLOT_CORNER_RADIUS);
-        let b = symbol_button(mtm, tab.icon(), AppFont::Caption.size(scale), &NSColor::secondaryLabelColor(), target.any(), sel!(tabClicked:));
+        let logo = tab.asset_icon().and_then(crate::assets::asset).and_then(super::bundle_image);
+        let b = match logo {
+            // `Image(asset).resizable().scaledToFit().frame(15 * scale)`.
+            Some(image) => {
+                image.setSize(NSSize::new(tabs::ASSET_ICON_SIZE * scale, tabs::ASSET_ICON_SIZE * scale));
+                let b = unsafe { NSButton::buttonWithImage_target_action(&image, Some(target.any()), Some(sel!(tabClicked:)), mtm) };
+                b.setBordered(false);
+                b
+            }
+            None => symbol_button(mtm, tab.icon(), AppFont::Caption.size(scale), &NSColor::secondaryLabelColor(), target.any(), sel!(tabClicked:)),
+        };
         b.setTag(FixedTab::ALL.iter().position(|t| t == tab).unwrap_or(0) as isize);
         b.setToolTip(Some(&NSString::from_str(tab.help())));
         let v: &NSView = &b;

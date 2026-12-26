@@ -93,8 +93,9 @@ pub struct CoverView {
     labels: Vec<Retained<NSTextField>>,
     glow: cv::Glow,
     signature: Option<String>,
-    /// What the gem shows: the asset in grays, or, should the carried PNG
-    /// not decode, the "◆" the status item falls back to.
+    /// What the gem shows: the asset in grays, or, when the bundle has no
+    /// LoupeGem.png (a binary run outside a bundle) or it does not decode,
+    /// the "◆" the status item falls back to.
     pub gem_is_image: bool,
     /// When the breath's phase was set running (`startBreathing`, on
     /// appear, unless Reduce Motion was on), in Core Animation's time; a
@@ -139,13 +140,13 @@ fn reduce_motion() -> bool {
 /// The breath's four animations, two on the container and two on the gem.
 const BREATH_KEYS: [&str; 4] = ["breathOpacity", "breathOffset", "breathShadowOpacity", "breathShadowRadius"];
 
-/// `Image("LoupeGem").grayscale(1)`: the carried PNG decoded, drawn into an
+/// `Image("LoupeGem").grayscale(1)`: the bundle's LoupeGem.png decoded, drawn into an
 /// sRGB premultiplied RGBA bitmap, its pixels turned to grays by
 /// [`cv::grayscale_rgba`], and the bitmap made an image again. None when the
 /// PNG does not decode.
 fn grayscale_gem() -> Option<CFRetained<CGImage>> {
-    let png = crate::assets::png(cv::GEM_IMAGE_NAME)?;
-    let data = CFData::from_static_bytes(png);
+    let png = crate::assets::png(cv::GEM_IMAGE)?;
+    let data = CFData::from_bytes(&png);
     let provider = CGDataProvider::with_cf_data(Some(&data))?;
     let image = unsafe {
         CGImage::with_png_data_provider(Some(&provider), std::ptr::null(), true, CGColorRenderingIntent::RenderingIntentDefault)

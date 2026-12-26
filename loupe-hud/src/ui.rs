@@ -217,6 +217,31 @@ fn row_title(row: &TabLight) -> Retained<NSAttributedString> {
     Retained::into_super(title)
 }
 
+/// `NSImage(named:)` for one of the catalog's images (slice B1), made from
+/// the plain PNG files make-bundles.sh puts in the bundle's Resources
+/// (`crate::assets`): one bitmap representation per scale, each sized in
+/// points (its pixels over its scale), the image at the lowest scale's
+/// size, a template when the catalog marks it one. None when the bundle has
+/// no file of it or none decodes (a binary run outside a bundle), and the
+/// caller shows its fallback glyph.
+pub(crate) fn bundle_image(asset: crate::assets::Asset) -> Option<Retained<objc2_app_kit::NSImage>> {
+    let image = objc2_app_kit::NSImage::new();
+    let mut size = None;
+    for (path, scale) in crate::assets::files(asset) {
+        let Some(rep) = objc2_app_kit::NSImageRep::imageRepWithContentsOfFile(&NSString::from_str(&path.to_string_lossy()))
+        else {
+            continue;
+        };
+        let points = NSSize::new(rep.pixelsWide() as f64 / scale as f64, rep.pixelsHigh() as f64 / scale as f64);
+        rep.setSize(points);
+        image.addRepresentation(&rep);
+        size.get_or_insert(points);
+    }
+    image.setSize(size?);
+    image.setTemplate(asset.template);
+    Some(image)
+}
+
 /// `NSColor.hudBackground` (HUDPanelController.swift): #282524 in dark
 /// appearance, white in light, resolved per appearance by AppKit.
 fn hud_background() -> Retained<NSColor> {

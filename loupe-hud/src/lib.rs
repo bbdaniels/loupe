@@ -71,8 +71,8 @@ pub mod today;
 // `ui/cover.rs` builds the view and runs the real cover system.
 #[allow(dead_code)]
 pub mod cover;
-// The asset catalog's images, carried in the binary (the screen cover's
-// gem so far).
+// The asset catalog's images, as the plain files bundle/make-bundles.sh puts
+// in LoupeHUD.app's Resources, loaded from the main bundle.
 #[allow(dead_code)]
 pub mod assets;
 // The real macOS side of the service traits the slices above left to the
