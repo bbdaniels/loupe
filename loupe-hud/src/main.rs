@@ -13,6 +13,10 @@ mod sessions;
 // and tested ahead of the panel.
 #[allow(dead_code)]
 mod vault;
+// The terminal: the live session list, WezTerm, the iMac launcher and the
+// session opening (slice S4), ported and tested ahead of the panel.
+#[allow(dead_code)]
+mod terminal;
 #[cfg(target_os = "macos")]
 mod ui;
 

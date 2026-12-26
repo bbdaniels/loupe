@@ -61,7 +61,7 @@ pub fn decide(saved_path: &str, path_exists: bool, bookmark: &Bookmark) -> Decis
 /// absolute against the current directory and keeps a ".." that climbs
 /// above the root; neither case is reproduced, as a saved vault path is an
 /// absolute path the open panel gave.
-fn standardized(path: &str) -> String {
+pub(crate) fn standardized(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for c in path.split('/') {
         match c {

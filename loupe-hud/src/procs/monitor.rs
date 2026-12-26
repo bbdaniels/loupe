@@ -134,9 +134,18 @@ pub fn termination_status(status: std::process::ExitStatus) -> i32 {
 /// status and the first 20 000 bytes of output ("" when they are not UTF-8;
 /// -1 and "launch failed: …" when it cannot start). stdin is inherited.
 pub fn run_capture(program: &str, args: &[&str]) -> (i32, String) {
+    run_capture_in(program, args, None)
+}
+
+/// `run_capture` in `cwd` when one is given (`runCapture`'s
+/// `currentDirectoryURL`, which the terminal module's verbs set).
+pub fn run_capture_in(program: &str, args: &[&str], cwd: Option<&str>) -> (i32, String) {
     let launched = std::io::pipe().and_then(|(mut reader, writer)| {
         let mut cmd = Command::new(program);
         cmd.args(args).stdin(Stdio::inherit()).stdout(writer.try_clone()?).stderr(writer);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
         let child = cmd.spawn()?;
         // The Command holds the pipe's write ends; drop it so the read ends
         // when the child closes its own.

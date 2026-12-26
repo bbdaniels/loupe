@@ -832,8 +832,7 @@ mod tests {
         assert_eq!(SessionScan::decode_project_dir("-home-bbdaniels", SessionHost::IMac, &home).0, "/home/bbdaniels");
     }
 
-    /// The Swift test also asserts `IMacLauncher.route`, which is slice S4;
-    /// that one assertion is deferred with it.
+    /// The Swift test's `IMacLauncher.route` assertion came with slice S4.
     #[test]
     fn an_imac_only_worktree_takes_its_path_from_the_transcript() {
         let t = TempDir::new("scan");
@@ -855,6 +854,10 @@ mod tests {
         let s = r.sessions.first().expect("a session");
         assert_eq!(s.project_path, format!("{home}/Projects/nemesis-tv/.claude/worktrees/visual-pass"));
         assert_eq!(s.worktree_name().as_deref(), Some("visual-pass"));
+        assert_eq!(
+            crate::terminal::imac_launcher::route(SessionHost::IMac, &s.project_path, false, &home),
+            crate::terminal::imac_launcher::Route::IMacOnly("nemesis-tv/.claude/worktrees/visual-pass".into())
+        );
     }
 
     #[test]
