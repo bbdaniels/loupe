@@ -740,6 +740,9 @@ pub struct AgentsService {
     /// Nothing a reload calls runs a reload on its own thread (each `done`
     /// runs on a thread of its own), so it cannot deadlock.
     reloading: Mutex<()>,
+    /// Told after each write of the published state, as SwiftUI's views
+    /// observing the `@Published` properties redraw on each assignment.
+    listeners: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl AgentsService {
@@ -758,6 +761,7 @@ impl AgentsService {
             open_wait: Arc::new(IMacOpenWait::new()),
             poll: Mutex::new(None),
             reloading: Mutex::new(()),
+            listeners: Mutex::new(Vec::new()),
         })
     }
 
@@ -770,8 +774,25 @@ impl AgentsService {
         &self.open_wait
     }
 
+    /// `objectWillChange`'s observers: `listener` runs, on the thread that
+    /// wrote, after each write of the published state (a reload's list, an
+    /// error). It is kept for the service's life.
+    pub fn on_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        self.listeners.lock().unwrap_or_else(|e| e.into_inner()).push(listener);
+    }
+
+    /// One write of the published state, then the listeners, outside the
+    /// state's lock so a listener may read it.
+    fn publish(&self, write: impl FnOnce(&mut AgentsState)) {
+        write(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let listeners = self.listeners.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for listener in listeners {
+            listener();
+        }
+    }
+
     fn set_error(&self, e: Option<String>) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).last_error = e;
+        self.publish(|st| st.last_error = e);
     }
 
     fn reload_later(&self) -> impl FnOnce() + Send + 'static {
@@ -860,14 +881,13 @@ impl AgentsService {
         self.deps.host_procs.stop_unneeded(&lost, &procs.idle_services(), now(), self.reload_later());
         let t = now();
         self.lights.publish(&tab_lights(&rows, &attaches, t), t);
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.publish(|st| {
             if st.lost_trees != lost {
                 st.lost_trees = lost;
             }
             st.agents = rows.clone();
             st.last_refresh = Some(now());
-        }
+        });
         self.reopen_mac_tabs(&rows);
         self.set_error(no_jobs_error(&rows, &job_entries));
     }
@@ -1650,5 +1670,36 @@ mod tests {
         }
         assert_eq!(cli.inside.lock().unwrap().1, 1, "never two scans at once");
         assert!(service.state().last_refresh.is_some());
+    }
+
+    #[test]
+    fn each_reload_and_each_error_tells_the_listeners_after_the_state_is_written() {
+        let home = TempDir::new("reload-listen");
+        let service = AgentsService::new(AgentsDeps {
+            home: home.str(),
+            cli: Arc::new(NoLoupe),
+            workspace: Arc::new(NoWorkspace),
+            programs: Arc::new(FakeGate(Err("none".into()), Mutex::new(vec![]))),
+            gate_live: GateLive::new(Arc::new(NoGate)),
+            host_procs: HostProcs::new(Arc::new(NoGate), home.str()),
+            process_table: Arc::new(ProcessTable::default),
+            loupe_launch: Arc::new(|| None),
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (weak, log) = (Arc::downgrade(&service), seen.clone());
+        service.on_change(Arc::new(move || {
+            // The listener may read the state it is told about.
+            let st = weak.upgrade().map(|s| s.state()).unwrap_or_default();
+            log.lock().unwrap().push((st.last_refresh.is_some(), st.last_error));
+        }));
+        // A verb refused before it runs publishes its error at once.
+        service.dispatch("", "", "");
+        assert_eq!(*seen.lock().unwrap(), [(false, Some("Prompt too short.".to_string()))]);
+        // The reload's own list comes next: the reloads its fetches start
+        // wait for it to end.
+        service.reload();
+        let log = seen.lock().unwrap().clone();
+        assert!(log.len() >= 2, "a reload tells the listeners");
+        assert!(log[1].0, "the list is written before they are told");
     }
 }

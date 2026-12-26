@@ -71,9 +71,110 @@ pub fn spec(index: usize, level: WindowLevel, shielding: isize) -> CoverWindowSp
     }
 }
 
+/// The views the cover keeps drawing: those of the windows up now, and
+/// those of windows still fading out after an animated dismissal. Swift's
+/// `dismissWindows` empties `windows` at once, but each fading window keeps
+/// its hosting view until it is ordered out, and SwiftUI keeps redrawing
+/// that view as the service changes, so the fade shows what `uncover` set
+/// (the unlock hint, not "Authenticating…" or the error it cleared).
+#[derive(Debug)]
+pub struct ShownViews<V> {
+    live: Vec<V>,
+    fading: Vec<(u64, Vec<V>)>,
+    next_batch: u64,
+}
+
+impl<V> Default for ShownViews<V> {
+    fn default() -> Self {
+        ShownViews { live: Vec::new(), fading: Vec::new(), next_batch: 0 }
+    }
+}
+
+impl<V> ShownViews<V> {
+    /// A window built: its view is drawn from now on.
+    pub fn push(&mut self, view: V) {
+        self.live.push(view);
+    }
+
+    /// `dismissWindows(animated:)`: the live views leave. Animated, with
+    /// views to fade, they are kept as a batch, drawn until [`Self::faded`]
+    /// gets the batch id returned here; else they go now.
+    pub fn dismiss(&mut self, animated: bool) -> Option<u64> {
+        let leaving = std::mem::take(&mut self.live);
+        if !animated || leaving.is_empty() {
+            return None;
+        }
+        self.next_batch += 1;
+        self.fading.push((self.next_batch, leaving));
+        Some(self.next_batch)
+    }
+
+    /// The batch's windows were ordered out and their content views cleared.
+    pub fn faded(&mut self, batch: u64) {
+        self.fading.retain(|(b, _)| *b != batch);
+    }
+
+    /// The views of the windows up now.
+    pub fn live(&self) -> &[V] {
+        &self.live
+    }
+
+    /// Every view still drawn, live first, then the fading ones.
+    pub fn iter(&self) -> impl Iterator<Item = &V> {
+        self.live.iter().chain(self.fading.iter().flat_map(|(_, v)| v.iter()))
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.live.iter_mut().chain(self.fading.iter_mut().flat_map(|(_, v)| v.iter_mut()))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty() && self.fading.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fading_window_is_still_drawn_until_it_is_ordered_out() {
+        let mut views = ShownViews::default();
+        views.push(1);
+        views.push(2);
+        let batch = views.dismiss(true).expect("two views to fade");
+        assert!(views.live().is_empty(), "the windows list empties at once, as Swift's");
+        assert_eq!(views.iter().copied().collect::<Vec<_>>(), [1, 2], "but both still redraw while they fade");
+        // A rebuild while the fade runs: new windows go up beside it.
+        views.push(3);
+        assert_eq!(views.iter().copied().collect::<Vec<_>>(), [3, 1, 2]);
+        views.faded(batch);
+        assert_eq!(views.iter().copied().collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn an_unanimated_dismissal_drops_the_views_at_once() {
+        let mut views = ShownViews::default();
+        views.push(1);
+        assert_eq!(views.dismiss(false), None);
+        assert!(views.is_empty());
+        // Nothing to fade: no batch.
+        assert_eq!(views.dismiss(true), None);
+    }
+
+    #[test]
+    fn each_fade_is_its_own_batch() {
+        let mut views = ShownViews::default();
+        views.push(1);
+        let first = views.dismiss(true).unwrap();
+        views.push(2);
+        let second = views.dismiss(true).unwrap();
+        assert_ne!(first, second);
+        views.faded(second);
+        assert_eq!(views.iter().copied().collect::<Vec<_>>(), [1]);
+        views.faded(first);
+        assert!(views.is_empty());
+    }
 
     #[test]
     fn the_first_screen_is_primary_and_alone_takes_the_mouse() {

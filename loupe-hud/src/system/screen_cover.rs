@@ -182,6 +182,17 @@ pub enum CoverWake {
     RebuildWindows,
 }
 
+impl CoverWake {
+    /// Whether Swift's timer for this wake runs in the run loop's default
+    /// mode only, and so waits while a menu tracks: the activity timer and
+    /// the accessibility watchdog are `Timer.scheduledTimer`. The others
+    /// are `Task.sleep` on the main actor or `DispatchQueue.main.asyncAfter`,
+    /// which the main queue runs in the common modes.
+    pub fn default_mode_only(self) -> bool {
+        matches!(self, CoverWake::UserActivity | CoverWake::AccessibilityCheck)
+    }
+}
+
 pub type TimerId = u64;
 
 pub trait CoverSystem {
@@ -1083,5 +1094,14 @@ mod tests {
         assert!(!mac.sleep_held);
         assert!(!mac.observers);
         assert!(!mac.monitors);
+    }
+
+    #[test]
+    fn only_the_activity_timer_and_the_watchdog_wait_out_menu_tracking() {
+        assert!(CoverWake::UserActivity.default_mode_only());
+        assert!(CoverWake::AccessibilityCheck.default_mode_only());
+        for wake in [CoverWake::StartTap, CoverWake::ForceUncover, CoverWake::ClearError, CoverWake::RebuildWindows] {
+            assert!(!wake.default_mode_only(), "{wake:?} rides the main queue");
+        }
     }
 }

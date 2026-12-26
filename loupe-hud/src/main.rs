@@ -60,6 +60,10 @@ mod today;
 // `ui/cover.rs` builds the view and runs the real cover system.
 #[allow(dead_code)]
 mod cover;
+// The asset catalog's images, carried in the binary (the screen cover's
+// gem so far).
+#[allow(dead_code)]
+mod assets;
 // The real macOS side of the service traits the slices above left to the
 // system (`platform/mod.rs` maps each file to the Swift it replaces);
 // nothing in the binary uses it but `--selftest-platform`.

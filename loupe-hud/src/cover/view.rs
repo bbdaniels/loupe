@@ -20,7 +20,7 @@ pub const STATUS_LINE_HEIGHT: f64 = 22.0;
 /// The gem's `accessibilityLabel`.
 pub const GEM_ACCESSIBILITY_LABEL: &str = "Loupe";
 /// The asset the gem is drawn from.
-pub const GEM_IMAGE_NAME: &str = "LoupeGem";
+pub const GEM_IMAGE_NAME: &str = crate::assets::LOUPE_GEM;
 pub const AUTHENTICATING_TEXT: &str = "Authenticating… Escape cancels";
 pub const UNLOCK_WITH_TOUCH_ID_TEXT: &str = "Press any key to unlock with Touch ID";
 pub const UNLOCK_TEXT: &str = "Press any key to unlock";
@@ -39,6 +39,32 @@ pub fn breathe(phase: f64, reduce_motion: bool) -> f64 {
 pub fn phase_at(elapsed: f64) -> f64 {
     let duration = BREATH_PERIOD * PHASE_TARGET;
     elapsed.max(0.0).rem_euclid(duration) / BREATH_PERIOD
+}
+
+/// Whether the gem breathes now. `startBreathing` sets the phase running
+/// once, on appear, and not at all when Reduce Motion is on then; `breathe`
+/// reads Reduce Motion live after that. So turning Reduce Motion on while
+/// the cover is up stills the gem at half at once, and turning it off
+/// again resumes the breath where the running phase is, while a phase that
+/// was never set running (Reduce Motion on at appear) keeps the gem still.
+pub fn gem_breathes(phase_running: bool, reduce_motion_now: bool) -> bool {
+    phase_running && !reduce_motion_now
+}
+
+/// `.grayscale(1)` on premultiplied 8 bit RGBA pixels, in place: each
+/// pixel's color becomes its Rec. 709 luma (0.2126 R + 0.7152 G +
+/// 0.0722 B, on the stored values), alpha kept. Taken as SwiftUI's
+/// grayscale, which Apple does not document; Core Image's desaturation and
+/// the CSS grayscale filter use these weights. Premultiplied values stay
+/// valid, since the weights sum to one.
+pub fn grayscale_rgba(pixels: &mut [u8]) {
+    for p in pixels.chunks_exact_mut(4) {
+        let luma = 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+        let y = (luma.round() as u8).min(p[3]);
+        p[0] = y;
+        p[1] = y;
+        p[2] = y;
+    }
 }
 
 /// `liveAgents`: the agents whose process is alive.
@@ -434,5 +460,35 @@ mod tests {
     fn another_display_shows_only_the_message_small_and_dim() {
         let line = secondary_line("Hold on");
         assert_eq!((line.text.as_str(), line.size, line.weight, line.tone), ("Hold on", 17.0, Weight::Medium, Tone::White(0.32)));
+    }
+
+    #[test]
+    fn reduce_motion_turned_on_while_covered_stills_the_gem_and_turned_off_resumes_only_a_running_breath() {
+        // Appeared with Reduce Motion off: the phase runs.
+        assert!(gem_breathes(true, false));
+        assert!(!gem_breathes(true, true), "turned on: still at half at once");
+        assert!(gem_breathes(true, false), "turned off again: the breath resumes");
+        // Appeared under Reduce Motion: the phase never ran, so the gem
+        // stays still even once Reduce Motion is off.
+        assert!(!gem_breathes(false, true));
+        assert!(!gem_breathes(false, false));
+    }
+
+    #[test]
+    fn the_gem_is_drawn_in_grays_with_its_alpha_kept() {
+        // Opaque red, green and blue, a half transparent premultiplied
+        // orange, and a clear pixel.
+        let mut pixels = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 120, 60, 0, 128, 0, 0, 0, 0];
+        grayscale_rgba(&mut pixels);
+        assert_eq!(&pixels[0..4], &[54, 54, 54, 255]);
+        assert_eq!(&pixels[4..8], &[182, 182, 182, 255]);
+        assert_eq!(&pixels[8..12], &[18, 18, 18, 255]);
+        // 0.2126 * 120 + 0.7152 * 60 = 68.4.
+        assert_eq!(&pixels[12..16], &[68, 68, 68, 128]);
+        assert_eq!(&pixels[16..20], &[0, 0, 0, 0]);
+        // White stays white: the weights sum to one.
+        let mut white = [255, 255, 255, 255];
+        grayscale_rgba(&mut white);
+        assert_eq!(white, [255, 255, 255, 255]);
     }
 }

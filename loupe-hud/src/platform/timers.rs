@@ -1,6 +1,7 @@
 //! Timers on the main run loop in its common modes, so they fire while a
 //! menu is tracking (Swift's `Timer(timeInterval:repeats:)` added with
-//! `RunLoop.main.add(_, forMode: .common)`), and the menu bar's
+//! `RunLoop.main.add(_, forMode: .common)`), or in its default mode only,
+//! as `Timer.scheduledTimer` puts them; and the menu bar's
 //! [`MenuBarClock`] on them (MenuBarHiding.swift's `runLoopTimer` and its
 //! repeating check timer).
 
@@ -10,7 +11,7 @@ use std::rc::Rc;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
-use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
+use objc2_foundation::{NSDefaultRunLoopMode, NSRunLoop, NSRunLoopCommonModes, NSTimer};
 
 use crate::system::menu_bar_hiding::{MenuBarClock, MenuBarTimer, MenuBarWake};
 
@@ -20,25 +21,48 @@ pub struct RunLoopTimer {
     timer: Retained<NSTimer>,
 }
 
+/// The run loop modes a timer fires in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerModes {
+    /// `.common`: also while a menu tracks.
+    Common,
+    /// `.default` alone (`Timer.scheduledTimer`): not while a menu tracks.
+    Default,
+}
+
 impl RunLoopTimer {
-    fn add(_mtm: MainThreadMarker, every: f64, repeats: bool, tolerance: Option<f64>, fire: impl Fn() + 'static) -> Self {
+    /// A timer firing after `every` seconds, again every `every` when
+    /// `repeats`, in `modes`, with `tolerance` when given.
+    pub fn add(
+        _mtm: MainThreadMarker,
+        every: f64,
+        repeats: bool,
+        modes: TimerModes,
+        tolerance: Option<f64>,
+        fire: impl Fn() + 'static,
+    ) -> Self {
         let block = RcBlock::new(move |_t: NonNull<NSTimer>| fire());
         let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(every, repeats, &block) };
         if let Some(t) = tolerance {
             timer.setTolerance(t);
         }
-        unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+        let mode = match modes {
+            TimerModes::Common => unsafe { NSRunLoopCommonModes },
+            TimerModes::Default => unsafe { NSDefaultRunLoopMode },
+        };
+        unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, mode) };
         Self { timer }
     }
 
-    /// Fires once, `after` seconds from now.
+    /// Fires once, `after` seconds from now, in the common modes.
     pub fn once(mtm: MainThreadMarker, after: f64, fire: impl Fn() + 'static) -> Self {
-        Self::add(mtm, after, false, None, fire)
+        Self::add(mtm, after, false, TimerModes::Common, None, fire)
     }
 
-    /// Fires every `every` seconds, with `tolerance` when given.
+    /// Fires every `every` seconds in the common modes, with `tolerance`
+    /// when given.
     pub fn repeating(mtm: MainThreadMarker, every: f64, tolerance: Option<f64>, fire: impl Fn() + 'static) -> Self {
-        Self::add(mtm, every, true, tolerance, fire)
+        Self::add(mtm, every, true, TimerModes::Common, tolerance, fire)
     }
 
     /// `invalidate()`.

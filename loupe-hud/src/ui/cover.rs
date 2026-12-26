@@ -8,42 +8,50 @@
 //! One controller lives on the main thread: the state machine and the
 //! system it drives. Every entry (the menu, the header's cover button, a
 //! timer, the tap's posts, the monitors, the observers, the
-//! authentication reply) goes through `dispatch_quiet`, which runs it on the
-//! controller and then refreshes the views. An entry that arrives while
+//! authentication reply, a change of the agents or of Reduce Motion) goes
+//! through `dispatch_quiet`, which runs it on the controller and then
+//! refreshes the views, as SwiftUI redraws on each change it observes. An entry that arrives while
 //! the controller is already running (a notification posted from inside
 //! an action) is run on the next main queue turn instead, as SwiftUI's
 //! own state changes would land after the current one.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua,
     NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSCursor, NSFont, NSFontWeightMedium,
-    NSFontWeightRegular, NSImage, NSScreen, NSTextAlignment, NSTextField, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSFontWeightRegular, NSScreen, NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
-use objc2_core_foundation::{CGPoint, CGSize};
-use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSSize, NSString};
+use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    kCGColorSpaceSRGB, CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
+    CGBitmapContextGetData, CGColorRenderingIntent, CGImageByteOrderInfo, CGColorSpace, CGContext, CGDataProvider, CGImage,
+    CGImageAlphaInfo,
+};
+use objc2_foundation::{NSArray, NSNotification, NSNumber, NSOperationQueue, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{
-    kCAAlignmentCenter, kCAGradientLayerRadial, kCAGravityResizeAspect, kCAMediaTimingFunctionEaseInEaseOut,
-    CABasicAnimation, CAGradientLayer, CALayer, CATextLayer, CAMediaTiming, CAMediaTimingFunction, CATransaction,
+    kCAAlignmentCenter, kCAGradientLayerRadial, kCAFilterTrilinear, kCAGravityResizeAspect, kCAMediaTimingFunctionEaseInEaseOut,
+    CABasicAnimation, CACurrentMediaTime, CAGradientLayer, CALayer, CATextLayer, CAMediaTiming, CAMediaTimingFunction,
+    CATransaction,
 };
 
 use crate::cover::view::{self as cv, Line, PulseStart, Tone, Weight};
-use crate::cover::window as cw;
+use crate::cover::window::{self as cw, ShownViews};
 use crate::platform::cover::{
     shielding_window_level, AuthContext, CoverEvent, CoverObservers, EventTap, InputMonitors, SleepAssertion,
 };
 use crate::platform::defaults::UserDefaults;
 use crate::platform::main_thread;
-use crate::platform::timers::RunLoopTimer;
+use crate::platform::timers::{RunLoopTimer, TimerModes};
 use crate::sessions::agent::AgentSession;
 use crate::system::screen_cover::{
     self as sc, timing, CoverSystem, CoverWake, LocalEvent, ScreenCover, TimerId, WindowLevel,
@@ -85,9 +93,14 @@ pub struct CoverView {
     labels: Vec<Retained<NSTextField>>,
     glow: cv::Glow,
     signature: Option<String>,
-    /// What the gem shows: the asset, or the "◆" the status item also falls
-    /// back to (this binary carries no asset catalog).
+    /// What the gem shows: the asset in grays, or, should the carried PNG
+    /// not decode, the "◆" the status item falls back to.
     pub gem_is_image: bool,
+    /// When the breath's phase was set running (`startBreathing`, on
+    /// appear, unless Reduce Motion was on), in Core Animation's time; a
+    /// breath resumed after Reduce Motion is turned off again starts from
+    /// here, so it is where Swift's still running phase is.
+    breath_began: Option<f64>,
 }
 
 /// What a refresh reads, from the service and the agents.
@@ -123,12 +136,54 @@ fn reduce_motion() -> bool {
     NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
+/// The breath's four animations, two on the container and two on the gem.
+const BREATH_KEYS: [&str; 4] = ["breathOpacity", "breathOffset", "breathShadowOpacity", "breathShadowRadius"];
+
+/// `Image("LoupeGem").grayscale(1)`: the carried PNG decoded, drawn into an
+/// sRGB premultiplied RGBA bitmap, its pixels turned to grays by
+/// [`cv::grayscale_rgba`], and the bitmap made an image again. None when the
+/// PNG does not decode.
+fn grayscale_gem() -> Option<CFRetained<CGImage>> {
+    let png = crate::assets::png(cv::GEM_IMAGE_NAME)?;
+    let data = CFData::from_static_bytes(png);
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    let image = unsafe {
+        CGImage::with_png_data_provider(Some(&provider), std::ptr::null(), true, CGColorRenderingIntent::RenderingIntentDefault)
+    }?;
+    let (width, height) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+    // R, G, B, A bytes in that order, alpha premultiplied.
+    let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+    let context = unsafe { CGBitmapContextCreate(std::ptr::null_mut(), width, height, 8, 0, Some(&space), info) }?;
+    CGContext::draw_image(
+        Some(&context),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width as f64, height as f64)),
+        Some(&image),
+    );
+    let bytes = CGBitmapContextGetData(Some(&context)) as *mut u8;
+    if bytes.is_null() {
+        return None;
+    }
+    let row = CGBitmapContextGetBytesPerRow(Some(&context));
+    for y in 0..height {
+        // SAFETY: the context owns `height` rows of `row` bytes, each with
+        // `width` four byte pixels at its start, and nothing else touches
+        // them until the image is made.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(bytes.add(y * row), width * 4) };
+        cv::grayscale_rgba(pixels);
+    }
+    CGBitmapContextCreateImage(Some(&context))
+}
+
 /// One breathing property: `from` at breath 0 to `to` at breath 1.
 /// Swift's breath is a sine of a linear phase with a 12 s period, starting
 /// at half and rising; here one 6 s ease from empty to full, reversed and
 /// repeated, with a bezier close to the sine's half wave, started 3 s in so
-/// it too begins at half and rising.
-fn breath_animation(key: &str, from: f64, to: f64) -> Retained<CABasicAnimation> {
+/// it too begins at half and rising, at `began` (Core Animation's time).
+fn breath_animation(key: &str, from: f64, to: f64, began: f64) -> Retained<CABasicAnimation> {
     let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));
     unsafe {
         anim.setFromValue(Some(&NSNumber::new_f64(from)));
@@ -138,6 +193,7 @@ fn breath_animation(key: &str, from: f64, to: f64) -> Retained<CABasicAnimation>
     anim.setAutoreverses(true);
     anim.setRepeatCount(f32::INFINITY);
     anim.setTimeOffset(cv::BREATH_PERIOD / 4.0);
+    anim.setBeginTime(began);
     anim.setTimingFunction(Some(&CAMediaTimingFunction::functionWithControlPoints(0.37, 0.0, 0.63, 1.0)));
     anim.setRemovedOnCompletion(false);
     anim
@@ -202,12 +258,17 @@ impl CoverView {
         let gem = CALayer::new();
         gem.setFrame(paw);
         gem.setContentsScale(scale);
-        let image = NSImage::imageNamed(&NSString::from_str(cv::GEM_IMAGE_NAME));
+        // `.resizable().interpolation(.high)`: scaled to the frame, aspect
+        // kept, and shrunk through mipmaps (trilinear) so the large PNG does
+        // not alias as a plain linear filter would.
+        let image = grayscale_gem();
         let gem_is_image = image.is_some();
         match image {
             Some(image) => unsafe {
-                gem.setContents(Some(&image));
+                let contents: &AnyObject = &*((&*image) as *const CGImage as *const AnyObject);
+                gem.setContents(Some(contents));
                 gem.setContentsGravity(kCAGravityResizeAspect);
+                gem.setMinificationFilter(kCAFilterTrilinear);
             },
             None => {
                 // The status item's fallback glyph, in the grays the
@@ -251,13 +312,31 @@ impl CoverView {
             glow: cv::Glow::default(),
             signature: None,
             gem_is_image,
+            breath_began: None,
         };
-        this.style_gem(reduce_motion());
+        // `onAppear { startBreathing() }`: the phase runs unless Reduce
+        // Motion is on now.
+        let reduce = reduce_motion();
+        if !reduce {
+            this.breath_began = Some(this.gem_container.convertTime_fromLayer(CACurrentMediaTime(), None));
+        }
+        this.style_gem(reduce);
         this
     }
 
-    /// The gem's shadows, opacity and offset, breathing unless Reduce
-    /// Motion is on (then still at half breath).
+    /// Reduce Motion changed while the view is up: the breath stills at
+    /// half, or resumes when its phase was set running.
+    pub fn reduce_motion_changed(&mut self) {
+        for key in BREATH_KEYS {
+            let key = NSString::from_str(key);
+            self.gem_container.removeAnimationForKey(&key);
+            self.gem.removeAnimationForKey(&key);
+        }
+        self.style_gem(reduce_motion());
+    }
+
+    /// The gem's shadows, opacity and offset, breathing when
+    /// [`cv::gem_breathes`] (else still at half breath).
     fn style_gem(&mut self, reduce_motion: bool) {
         let rest = cv::gem_look(cv::breathe(0.0, true));
         let (container, gem) = (&self.gem_container, &self.gem);
@@ -273,22 +352,23 @@ impl CoverView {
         gem.setShadowOpacity(rest.accent_shadow.opacity as f32);
         gem.setShadowRadius(rest.accent_shadow.radius / 2.0);
         gem.setShadowOffset(CGSize::new(0.0, -rest.accent_shadow.y));
-        if reduce_motion {
+        let (true, Some(began)) = (cv::gem_breathes(self.breath_began.is_some(), reduce_motion), self.breath_began) else {
             return;
-        }
+        };
         let (empty, full) = (cv::gem_look(0.0), cv::gem_look(1.0));
-        container.addAnimation_forKey(&breath_animation("opacity", empty.opacity, full.opacity), Some(&NSString::from_str("breathOpacity")));
+        let [opacity, offset, shadow_opacity, shadow_radius] = BREATH_KEYS.map(NSString::from_str);
+        container.addAnimation_forKey(&breath_animation("opacity", empty.opacity, full.opacity, began), Some(&opacity));
         container.addAnimation_forKey(
-            &breath_animation("transform.translation.y", -empty.offset_y, -full.offset_y),
-            Some(&NSString::from_str("breathOffset")),
+            &breath_animation("transform.translation.y", -empty.offset_y, -full.offset_y, began),
+            Some(&offset),
         );
         gem.addAnimation_forKey(
-            &breath_animation("shadowOpacity", empty.accent_shadow.opacity, full.accent_shadow.opacity),
-            Some(&NSString::from_str("breathShadowOpacity")),
+            &breath_animation("shadowOpacity", empty.accent_shadow.opacity, full.accent_shadow.opacity, began),
+            Some(&shadow_opacity),
         );
         gem.addAnimation_forKey(
-            &breath_animation("shadowRadius", empty.accent_shadow.radius / 2.0, full.accent_shadow.radius / 2.0),
-            Some(&NSString::from_str("breathShadowRadius")),
+            &breath_animation("shadowRadius", empty.accent_shadow.radius / 2.0, full.accent_shadow.radius / 2.0, began),
+            Some(&shadow_radius),
         );
     }
 
@@ -410,7 +490,10 @@ pub struct AppCoverSystem {
     mtm: MainThreadMarker,
     agents: Arc<AgentsService>,
     windows: Vec<Retained<CoverWindow>>,
-    views: Vec<CoverView>,
+    /// The windows' views: live ones, and those still fading out, which
+    /// keep redrawing until they are ordered out, as Swift's hosting views
+    /// keep observing the service through the fade.
+    views: ShownViews<CoverView>,
     level: WindowLevel,
     tap: Option<EventTap>,
     monitors: InputMonitors,
@@ -419,9 +502,8 @@ pub struct AppCoverSystem {
     timers: HashMap<TimerId, RunLoopTimer>,
     next_timer: TimerId,
     contexts: HashMap<u64, AuthContext>,
-    /// The views' refresh while covered (`AgentsService` has no change
-    /// callback for SwiftUI's observation to ride).
-    refresh_timer: Option<RunLoopTimer>,
+    /// The Reduce Motion observer's token, held for the app's life.
+    _reduce_motion: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
 
 impl AppCoverSystem {
@@ -430,7 +512,7 @@ impl AppCoverSystem {
             mtm,
             agents,
             windows: Vec::new(),
-            views: Vec::new(),
+            views: ShownViews::default(),
             level: WindowLevel::Shield,
             tap: None,
             monitors: InputMonitors::default(),
@@ -439,7 +521,7 @@ impl AppCoverSystem {
             timers: HashMap::new(),
             next_timer: 0,
             contexts: HashMap::new(),
-            refresh_timer: None,
+            _reduce_motion: None,
         }
     }
 
@@ -454,8 +536,15 @@ impl AppCoverSystem {
             return;
         }
         let content = content(cover, &self.agents);
-        for v in &mut self.views {
+        for v in self.views.iter_mut() {
             v.refresh(&content);
+        }
+    }
+
+    /// `accessibilityReduceMotion` changed: SwiftUI rereads it on redraw.
+    fn reduce_motion_changed(&mut self) {
+        for v in self.views.iter_mut() {
+            v.reduce_motion_changed();
         }
     }
 }
@@ -542,19 +631,13 @@ impl CoverSystem for AppCoverSystem {
             self.windows.push(window);
             self.views.push(view);
         }
-        if !self.windows.is_empty() && self.refresh_timer.is_none() {
-            self.refresh_timer = Some(RunLoopTimer::repeating(self.mtm, 1.0, None, || dispatch_quiet(|_, _| {})));
-        }
         self.windows.len()
     }
 
     fn dismiss_windows(&mut self, animated: bool) {
         let dismissing = std::mem::take(&mut self.windows);
-        self.views.clear();
+        let batch = self.views.dismiss(animated && !dismissing.is_empty());
         NSCursor::setHiddenUntilMouseMoves(false);
-        if let Some(t) = self.refresh_timer.take() {
-            t.cancel();
-        }
         let order_out = |windows: &[Retained<CoverWindow>]| {
             for w in windows {
                 w.orderOut(None);
@@ -571,7 +654,12 @@ impl CoverSystem for AppCoverSystem {
         let done = RcBlock::new(move || {
             let held = held.clone();
             // Swift's asyncAfter(0.1) after the fade's completion.
-            let _ = RunLoopTimer::once(mtm, cw::ORDER_OUT_DELAY, move || order_out(&held));
+            let _ = RunLoopTimer::once(mtm, cw::ORDER_OUT_DELAY, move || {
+                order_out(&held);
+                if let Some(batch) = batch {
+                    dispatch_quiet(move |_, s| s.views.faded(batch));
+                }
+            });
         });
         let all: Vec<&NSWindow> = dismissing.iter().map(|w| &***w).collect();
         fade(&all, 0.0, timing::FADE_OUT, Some(&done));
@@ -675,11 +763,8 @@ impl CoverSystem for AppCoverSystem {
                 c.wake(s, wake);
             })
         };
-        let timer = if repeats {
-            RunLoopTimer::repeating(self.mtm, after, None, fire)
-        } else {
-            RunLoopTimer::once(self.mtm, after, fire)
-        };
+        let modes = if wake.default_mode_only() { TimerModes::Default } else { TimerModes::Common };
+        let timer = RunLoopTimer::add(self.mtm, after, repeats, modes, None, fire);
         self.timers.insert(id, timer);
         id
     }
@@ -778,10 +863,29 @@ fn dispatch_quiet(f: impl FnOnce(&mut ScreenCover, &mut AppCoverSystem) + 'stati
 pub fn install(mtm: MainThreadMarker, agents: Arc<AgentsService>) {
     CONTROLLER.with(|c| {
         let mut c = c.borrow_mut();
-        if c.is_none() {
-            *c = Some(Controller { cover: ScreenCover::new(), sys: AppCoverSystem::new(mtm, agents) });
+        if c.is_some() {
+            return;
         }
+        // `@Published agents`: each change redraws the views, from the main
+        // queue as SwiftUI's observation would.
+        agents.on_change(Arc::new(|| main_thread::post(Box::new(|| dispatch_quiet(|_, _| {})))));
+        let mut sys = AppCoverSystem::new(mtm, agents);
+        sys._reduce_motion = Some(observe_reduce_motion());
+        *c = Some(Controller { cover: ScreenCover::new(), sys });
     });
+}
+
+/// `@Environment(\.accessibilityReduceMotion)`, which SwiftUI keeps live.
+fn observe_reduce_motion() -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+    let block = RcBlock::new(|_: NonNull<NSNotification>| dispatch_quiet(|_, s| s.reduce_motion_changed()));
+    unsafe {
+        NSWorkspace::sharedWorkspace().notificationCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
+            None,
+            Some(&NSOperationQueue::mainQueue()),
+            &block,
+        )
+    }
 }
 
 /// The menu's Toggle Screen Cover.
