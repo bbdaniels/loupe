@@ -7,15 +7,20 @@
 //! counted as the calendar adds them, in the local zone: a month from
 //! January 31 is February 28, and a day keeps the time of day across a
 //! change of offset (two days over the spring change are 47 hours). Hours
-//! and smaller are elapsed time. Known difference: the strings are English
-//! only, where Swift follows the user's locale.
+//! and smaller are elapsed time. The HUD formats through Foundation in the
+//! user's locale ([`crate::dates`]); this English form is what the tests
+//! pin and what runs where none is installed.
 
 use crate::sessions::filing::{civil_from_days, days_from_civil};
 use crate::vault::{days_in_month, instant_of_wall, utc_offset, Zone};
 
 /// The abbreviated relative string for `date` seen from `now`, in the local
-/// zone.
+/// zone: Foundation's in the user's locale when installed
+/// ([`crate::dates`]), else the English form.
 pub fn abbreviated(date: f64, now: f64) -> String {
+    if let Some(d) = crate::dates::installed() {
+        return d.relative_abbreviated(date, now);
+    }
     abbreviated_in(date, now, &|t| utc_offset(t, Zone::Local))
 }
 

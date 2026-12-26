@@ -41,10 +41,13 @@ pub fn load_directory(dir: &Path, relative_path: &str) -> Option<Vec<NoteFile>> 
 // MARK: - Daily note
 
 /// `<vault>/Daily Notes/<yyyy-MM-dd>.md` for `date` in the local time zone.
-/// The Swift formatter used the current locale's calendar; this is the
-/// Gregorian one, as it is for every locale the Mac is set to.
+/// Swift's formatter has no fixed locale, so the name takes the current
+/// locale's calendar and digits (an oddity kept: a Mac set to the Buddhist
+/// calendar names the note by its year). Without an installed formatter
+/// ([`crate::dates`]) it is the Gregorian date.
 pub fn daily_note_path(vault: &Path, date: f64) -> PathBuf {
-    vault.join("Daily Notes").join(format!("{}.md", local_ymd(date)))
+    let name = crate::dates::pattern_or("yyyy-MM-dd", date, || local_ymd(date));
+    vault.join("Daily Notes").join(format!("{name}.md"))
 }
 
 /// `ensureDailyNote`: create today's daily note when it is missing, from

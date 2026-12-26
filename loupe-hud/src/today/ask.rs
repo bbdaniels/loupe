@@ -77,10 +77,14 @@ pub fn shows_approval(entry: &Entry) -> bool {
     entry.state == State::Approval
 }
 
-/// `askedAt.formatted(date: .abbreviated, time: .shortened)` as en_US
-/// writes it: "Dec 26, 2026 at 3:04 PM", a narrow no-break space before the
-/// period of the day. The Mac's own locale is not read.
+/// `askedAt.formatted(date: .abbreviated, time: .shortened)`: through
+/// Foundation in the user's locale when installed ([`crate::dates`]), else
+/// as en_US writes it: "Dec 26, 2026 at 3:04 PM", a narrow no-break space
+/// before the period of the day.
 pub fn asked_at_text(t: f64) -> String {
+    if let Some(d) = crate::dates::installed() {
+        return d.abbreviated_date_short_time(t);
+    }
     let c = civil(t, Zone::Local);
     let (h, m) = super::hour_minute(t);
     let (h12, period) = match h {

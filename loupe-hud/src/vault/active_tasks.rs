@@ -109,9 +109,10 @@ pub fn days_until(due: f64, today: f64) -> i64 {
     day(due) - day(today)
 }
 
-/// The due chip: "3d late", "today", "tmrw", a weekday within the week,
-/// else "Oct 20". Swift's formatters use the current locale; these are the
-/// English names an en_US Mac shows.
+/// The due chip: "3d late", "today", "tmrw", a weekday within the week
+/// ("EEE"), else "MMM d" ("Oct 20"). The weekday and the date are the
+/// user's locale's when a formatter is installed ([`crate::dates`]), else
+/// the English names an en_US Mac shows.
 pub fn due_label(due: f64, today: f64) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -121,8 +122,8 @@ pub fn due_label(due: f64, today: f64) -> String {
         d if d < 0 => format!("{}d late", -d),
         0 => "today".into(),
         1 => "tmrw".into(),
-        2..=6 => DAYS[c.weekday].into(),
-        _ => format!("{} {}", MONTHS[(c.month - 1).clamp(0, 11) as usize], c.day),
+        2..=6 => crate::dates::pattern_or("EEE", due, || DAYS[c.weekday].into()),
+        _ => crate::dates::pattern_or("MMM d", due, || format!("{} {}", MONTHS[(c.month - 1).clamp(0, 11) as usize], c.day)),
     }
 }
 

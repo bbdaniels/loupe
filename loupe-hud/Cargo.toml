@@ -78,6 +78,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSRange",
     # The Launcher's row selection (launcher/appkit/panel.rs).
     "NSIndexSet",
+    # The dates in the user's locale (platform/dates.rs).
+    "NSFormatter",
+    "NSDateFormatter",
+    "NSRelativeDateTimeFormatter",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "libc",

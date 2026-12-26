@@ -85,11 +85,13 @@ pub fn selected_date(now: f64, day_offset: i64) -> f64 {
     midnight(y, m, d, Zone::Local).unwrap_or(today + day_offset as f64 * 86_400.0)
 }
 
-/// `headerString(for:)`: "EEEE, MMMM d". The formatter took the Mac's
-/// locale; these are the English names, as it is set to.
+/// `headerString(for:)`: "EEEE, MMMM d" in the user's locale when a
+/// formatter is installed ([`crate::dates`]), else the English names.
 pub fn header_string(date: f64) -> String {
-    let c = civil(date, Zone::Local);
-    format!("{}, {} {}", WEEKDAYS[c.weekday], MONTHS[(c.month - 1) as usize], c.day)
+    crate::dates::pattern_or("EEEE, MMMM d", date, || {
+        let c = civil(date, Zone::Local);
+        format!("{}, {} {}", WEEKDAYS[c.weekday], MONTHS[(c.month - 1) as usize], c.day)
+    })
 }
 
 // MARK: - The note
@@ -162,10 +164,14 @@ pub fn created_log_line(date: f64, projects: usize) -> String {
 
 // MARK: - Quick capture
 
-/// `append()`'s line: "- HH:mm text" and a line end.
+/// `append()`'s line: "- HH:mm text" and a line end. Swift's formatter has
+/// no fixed locale, so its digits are the user's locale's.
 pub fn capture_line(text: &str, now: f64) -> String {
-    let (h, m) = super::hour_minute(now);
-    format!("- {h:02}:{m:02} {text}\n")
+    let time = crate::dates::pattern_or("HH:mm", now, || {
+        let (h, m) = super::hour_minute(now);
+        format!("{h:02}:{m:02}")
+    });
+    format!("- {time} {text}\n")
 }
 
 /// The note after a capture: the line after the note, on a line of its

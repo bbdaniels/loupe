@@ -16,6 +16,10 @@
 /// observation (slice D1).
 pub mod observe;
 
+/// The date strings that follow the user's locale, through Foundation when
+/// installed (slice D1).
+pub mod dates;
+
 pub mod lights;
 // The process model (slice S1), ported and tested ahead of the panel that
 // will use it.

@@ -6,6 +6,8 @@
 //! What each file replaces in Swift:
 //! - [`main_thread`]: `DispatchQueue.main.sync`, `.async` and
 //!   `.asyncAfter`, and the menu bar's [`MainQueue`](crate::system::menu_bar_hiding::MainQueue).
+//! - [`dates`]: `DateFormatter` and `RelativeDateTimeFormatter` in the
+//!   user's locale, for [`crate::dates`] (slice D1).
 //! - [`defaults`]: `UserDefaults` (standard or a suite) for both
 //!   `Defaults` traits.
 //! - [`logger`]: `os.Logger`.
@@ -49,6 +51,7 @@ pub mod checks;
 pub mod cf;
 pub mod claude_web;
 pub mod cover;
+pub mod dates;
 pub mod defaults;
 pub mod key_monitors;
 pub mod launch;

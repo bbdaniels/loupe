@@ -60,6 +60,8 @@ fn main() {
         std::process::exit(system::launch::run_cli_command(&c));
     }
     let args = parse_args();
+    // The HUD's dates follow the Mac's locale, as Swift's formatters do.
+    platform::dates::install();
     if args.selftest_platform {
         std::process::exit(platform::selftest::run());
     }

@@ -333,11 +333,13 @@ pub fn header_light_tip(light: &Light) -> &'static str {
     }
 }
 
-/// `DateFormatter.dateStyle = .full` in en_US: "Saturday, December 26, 2026".
-/// Known difference, as for every date string in this crate
-/// (`active_tasks::due_label`, `header::relative`): Swift's formatter
-/// follows the user's locale, these are the names an en_US Mac shows.
+/// `DateFormatter.dateStyle = .full`: Foundation's in the user's locale
+/// when installed ([`crate::dates`]), else en_US's "Saturday, December 26,
+/// 2026".
 pub fn full_date(t: f64) -> String {
+    if let Some(d) = crate::dates::installed() {
+        return d.full_date(t);
+    }
     let c = civil(t, Zone::Local);
     format!("{}, {} {}, {}", WEEKDAYS[c.weekday], MONTHS[(c.month - 1).clamp(0, 11) as usize], c.day, c.year)
 }

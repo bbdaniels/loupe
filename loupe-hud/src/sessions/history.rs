@@ -733,8 +733,8 @@ pub fn relabel(sessions: &mut [SessionInfo], id: &str, title: &str) {
 /// `Date.relativeString`: "just now" under a minute, then whole minutes,
 /// hours and days ("5m ago", "3h ago", "2d ago"), then from a week the
 /// month and day in local time ("Mar 4"). A date in the future is "just
-/// now". The month names are the en_US ones; Swift's formatter uses the
-/// user's locale.
+/// now". The month and day are the user's locale's when a formatter is
+/// installed ([`crate::dates`]), else the en_US ones.
 pub fn relative_string(date: f64, now: f64) -> String {
     let diff = now - date;
     if diff < 60.0 {
@@ -754,6 +754,9 @@ pub fn relative_string(date: f64, now: f64) -> String {
 
 /// "MMM d" in local time.
 pub fn month_day(date: f64) -> String {
+    if let Some(d) = crate::dates::installed() {
+        return d.pattern("MMM d", date);
+    }
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let t = date.floor() as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
