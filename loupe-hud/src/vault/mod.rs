@@ -27,10 +27,12 @@ pub mod resolver;
 pub mod service;
 pub mod tree;
 
-/// ICU's `\s` (NSRegularExpression): `[\t\n\f\r\p{Z}]`, which is Rust's
-/// White_Space minus U+000B and U+0085.
+/// ICU's `\s` (NSRegularExpression): the White_Space property, which is
+/// Rust's `char::is_whitespace` and the regex crate's `\s`. ICU's guide
+/// writes `[\t\n\f\r\p{Z}]`, but its code builds the set from White_Space,
+/// so U+000B and U+0085 are spaces too (ICU 78, probed 2026-12-26).
 pub(crate) fn icu_space(c: char) -> bool {
-    c.is_whitespace() && c != '\u{0B}' && c != '\u{85}'
+    c.is_whitespace()
 }
 
 /// A line terminator to ICU's `.` and `$`.
@@ -206,9 +208,10 @@ mod tests {
     }
 
     #[test]
-    fn icu_space_leaves_out_the_vertical_tab_and_next_line() {
+    fn icu_space_is_the_white_space_property_with_the_vertical_tab_and_next_line() {
         assert!(icu_space(' ') && icu_space('\t') && icu_space('\r') && icu_space('\u{2028}') && icu_space('\u{A0}'));
-        assert!(!icu_space('\u{0B}') && !icu_space('\u{85}') && !icu_space('x'));
+        assert!(icu_space('\u{0B}') && icu_space('\u{85}'));
+        assert!(!icu_space('x') && !icu_space('\u{200B}') && !icu_space('\u{180E}') && !icu_space('\u{FEFF}'));
     }
 
     #[test]

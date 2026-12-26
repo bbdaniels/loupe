@@ -18,8 +18,9 @@ pub struct ObsidianListItem {
     pub line_number: usize,
 }
 
-/// ICU's `\s`, which NSRegularExpression uses: `[\t\n\f\r\p{Z}]`.
-const ICU_SPACE: &str = r"[\t\n\f\r\p{Z}]";
+/// ICU's `\s`, which NSRegularExpression uses: White_Space, as the regex
+/// crate's `\s` is (see `crate::vault::icu_space`).
+const ICU_SPACE: &str = r"\s";
 
 struct Patterns {
     list: Regex,
@@ -156,6 +157,14 @@ mod tests {
         for l in ["-a", "1.a", "a. b", "+ a", "--- "] {
             assert!(!is_list_line(l), "{l:?}");
         }
+    }
+
+    #[test]
+    fn a_vertical_tab_or_next_line_indent_still_makes_a_list_line() {
+        // ICU's `\s` is White_Space, which holds U+000B and U+0085.
+        assert!(is_list_line("\u{0B}- a"));
+        assert!(is_list_line("\u{85}1. a"));
+        assert!(!is_list_line("\u{200B}- a"));
     }
 
     #[test]

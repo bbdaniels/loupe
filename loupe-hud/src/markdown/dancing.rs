@@ -62,6 +62,14 @@ pub fn dances(enabled_default: Option<bool>, reduce_motion: bool) -> bool {
     enabled_default.unwrap_or(true) && !reduce_motion
 }
 
+/// DancingText's body is rebuilt the moment `@AppStorage("dancingText")`
+/// or `accessibilityReduceMotion` changes: true when the body showing
+/// (`showing_dance`, or None before the first) is no longer the one the
+/// default and Reduce Motion now ask for.
+pub fn body_changes(showing_dance: Option<bool>, enabled_default: Option<bool>, reduce_motion: bool) -> bool {
+    showing_dance != Some(dances(enabled_default, reduce_motion))
+}
+
 /// `isFocused`: in a window, and that window is key or the app is active.
 pub fn is_focused(in_window: bool, window_is_key: bool, app_is_active: bool) -> bool {
     in_window && (window_is_key || app_is_active)
@@ -153,6 +161,16 @@ mod tests {
         assert!(dances(Some(true), false));
         assert!(!dances(Some(false), false));
         assert!(!dances(None, true));
+    }
+
+    #[test]
+    fn a_flip_of_the_toggle_or_reduce_motion_swaps_the_body_at_once() {
+        assert!(body_changes(None, None, false));
+        assert!(!body_changes(Some(true), None, false));
+        assert!(body_changes(Some(true), Some(false), false));
+        assert!(body_changes(Some(false), Some(true), false));
+        assert!(body_changes(Some(true), Some(true), true));
+        assert!(!body_changes(Some(false), Some(true), true));
     }
 
     #[test]

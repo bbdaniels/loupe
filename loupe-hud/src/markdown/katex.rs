@@ -137,6 +137,14 @@ impl LastLoad {
         }
         false
     }
+
+    /// `updateNSView` when only the color scheme moved (the system switched
+    /// between light and dark): the page to load again, in the new text
+    /// color, or None when the scheme is the one last loaded.
+    pub fn reload_for_scheme(&mut self, scheme: Scheme) -> Option<String> {
+        let (expression, font_size) = (self.expression.clone(), self.font_size);
+        self.update(&expression, font_size, scheme).then(|| html(&expression, font_size, scheme))
+    }
 }
 
 #[cfg(test)]
@@ -180,5 +188,18 @@ mod tests {
         assert!(!last.update("x", 18.0, Scheme::Dark));
         assert!(last.update("x", 18.0, Scheme::Light));
         assert!(!LastLoad::default().update("", 0.0, Scheme::Dark));
+    }
+
+    #[test]
+    fn a_switch_to_dark_mode_reloads_the_math_in_light_text() {
+        let mut last = LastLoad::default();
+        last.update("\\frac{a}{b}", 27.0, Scheme::Light);
+        let page = last.reload_for_scheme(Scheme::Dark).expect("the scheme moved, so the page reloads");
+        assert!(page.contains("color: #e0e0e0;"));
+        assert!(page.contains(".katex { font-size: 27.0px; }"));
+        assert!(page.contains("'\\\\frac{a}{b}'"));
+        assert_eq!(last.reload_for_scheme(Scheme::Dark), None);
+        let back = last.reload_for_scheme(Scheme::Light).expect("and back to light reloads again");
+        assert!(back.contains("color: #1a1a1a;"));
     }
 }

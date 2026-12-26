@@ -112,25 +112,48 @@ fn load(web_view: &WKWebView, expression: &str, font_size: f64, scheme: Scheme) 
     unsafe { web_view.loadHTMLString_baseURL(&NSString::from_str(&html), None) };
 }
 
+pub struct MathIvars {
+    coordinator: Retained<Coordinator>,
+    web_view: Retained<WKWebView>,
+    expression: String,
+    /// False for the selftest, which stays off the network.
+    load_page: bool,
+}
+
 define_class!(
     // MathBlockView: the web view in its rounded box, holding the
     // coordinator (the web view's navigation delegate is weak).
     #[unsafe(super(NSBox, NSView, objc2_app_kit::NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "LoupeHudMathBlockView"]
-    #[ivars = (Retained<Coordinator>, Retained<WKWebView>, String)]
+    #[ivars = MathIvars]
     pub struct MathBlockView;
+
+    impl MathBlockView {
+        /// SwiftUI calls `updateNSView` with the new `colorScheme` when the
+        /// appearance changes, and KaTeXView reloads the page in the new
+        /// text color; this is that call.
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn did_change_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            let scheme = scheme_of(self);
+            let page = self.coordinator().ivars().last.borrow_mut().reload_for_scheme(scheme);
+            if let (Some(html), true) = (page, self.ivars().load_page) {
+                unsafe { self.web_view().loadHTMLString_baseURL(&NSString::from_str(&html), None) };
+            }
+        }
+    }
 );
 
 impl MathBlockView {
     pub fn coordinator(&self) -> &Coordinator {
-        &self.ivars().0
+        &self.ivars().coordinator
     }
     pub fn web_view(&self) -> &WKWebView {
-        &self.ivars().1
+        &self.ivars().web_view
     }
     pub fn expression(&self) -> &str {
-        &self.ivars().2
+        &self.ivars().expression
     }
 }
 
@@ -152,7 +175,12 @@ pub fn math_block(mtm: MainThreadMarker, expression: &str, scale: f64, width: f6
     unsafe { web_view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*coordinator))) };
     unsafe { web_view.setValue_forKey(Some(&NSNumber::new_bool(false)), &NSString::from_str("drawsBackground")) };
 
-    let this = MathBlockView::alloc(mtm).set_ivars((coordinator.clone(), web_view.clone(), expression.to_string()));
+    let this = MathBlockView::alloc(mtm).set_ivars(MathIvars {
+        coordinator: coordinator.clone(),
+        web_view: web_view.clone(),
+        expression: expression.to_string(),
+        load_page,
+    });
     let view: Retained<MathBlockView> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
     view.setBoxType(NSBoxType::Custom);
     view.setTitlePosition(NSTitlePosition::NoTitle);

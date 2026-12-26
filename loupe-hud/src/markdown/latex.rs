@@ -112,10 +112,13 @@ fn patterns() -> &'static Patterns {
 }
 
 /// The symbol commands longest first. Swift sorts by character count and
-/// leaves the order of equal lengths to the dictionary's hashing; no two
-/// commands of one length can overlap in a text (each starts with the only
-/// backslash it holds), so that order changes nothing, and here ties go in
-/// table order to make runs repeatable.
+/// leaves the order of equal lengths to the dictionary's hashing, which is
+/// seeded at random in each process. On real text that order changes
+/// nothing, but it can on contrived text, because removing one command can
+/// make another: in "\Bi\leftgg", removing "\left" leaves "\Bigg",
+/// which is removed only if "\Bigg" comes after "\left". So Swift itself
+/// gives either answer from run to run, and no fixed order matches it; here
+/// ties go in table order, so runs repeat.
 fn sorted_symbols() -> &'static [(&'static str, &'static str)] {
     static S: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
     S.get_or_init(|| {
@@ -275,6 +278,15 @@ mod tests {
     fn longer_commands_win_over_their_prefixes() {
         assert_eq!(convert(r"\infty \in \int \neg \nexists"), "∞ ∈ ∫ ¬ ∄");
         assert_eq!(convert(r"\left( x \right)"), "( x )");
+    }
+
+    #[test]
+    fn equal_length_commands_apply_in_table_order() {
+        // "\left" (table order before "\Bigg") goes first and leaves
+        // "\Bigg", which then goes too; Swift's order varies by run.
+        assert_eq!(convert("\\Bi\\leftgg"), "");
+        let pos = |k: &str| sorted_symbols().iter().position(|(c, _)| *c == k).unwrap();
+        assert!(pos("\\left") < pos("\\Bigg"));
     }
 
     #[test]

@@ -3,10 +3,10 @@
 //! glyph, each bobbing on its own phase, running only while LoupeHUD is
 //! focused. Every number and rule is `crate::markdown::dancing`.
 //!
-//! Deferred visible difference: SwiftUI's `@AppStorage` redraws a
-//! DancingText the moment the "dancingText" default changes; here the
-//! default is read when the view is built, so a flip of the toggle shows on
-//! the next build of the host view.
+//! DancingText itself is a container that holds its body (the glyph view
+//! or the plain label) and swaps it the moment the "dancingText" default or
+//! Reduce Motion changes, as SwiftUI's `@AppStorage` and
+//! `accessibilityReduceMotion` redraw it.
 
 use std::cell::RefCell;
 use std::ptr::NonNull;
@@ -81,15 +81,14 @@ impl GlyphLayer {
     }
 }
 
-/// The focus observers of the current window, removed when it changes and
-/// when the view goes (Swift's `deinit`).
+/// Notification observers, each with its center, removed when they are
+/// replaced and when the view goes (Swift's `deinit`).
 #[derive(Default)]
-pub struct Observers(Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>);
+pub struct Observers(Vec<(Retained<NSNotificationCenter>, Retained<ProtocolObject<dyn NSObjectProtocol>>)>);
 
 impl Observers {
     fn clear(&mut self) {
-        let center = NSNotificationCenter::defaultCenter();
-        for o in self.0.drain(..) {
+        for (center, o) in self.0.drain(..) {
             unsafe { center.removeObserver(o.as_ref()) };
         }
     }
@@ -239,7 +238,7 @@ impl GlyphDanceView {
         let mut observers = self.ivars().observers.borrow_mut();
         for (name, object) in pairs {
             let o = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), Some(object), Some(&main), &changed) };
-            observers.0.push(o);
+            observers.0.push((center.clone(), o));
         }
     }
 
@@ -382,28 +381,117 @@ pub fn dancing_font(size: f64, weight: NSFontWeight) -> Retained<NSFont> {
     super::markdown::family_font(dancing::FAMILY, size, weight)
 }
 
+pub struct TextIvars {
+    text: String,
+    font: Retained<NSFont>,
+    /// Where `@AppStorage("dancingText")` reads.
+    defaults: Box<dyn Defaults>,
+    /// The body showing: Some(true) the glyph view, Some(false) the label.
+    showing_dance: std::cell::Cell<Option<bool>>,
+    observers: RefCell<Observers>,
+}
+
+define_class!(
+    // DancingText: holds its body and rebuilds it when the default or
+    // Reduce Motion changes.
+    #[unsafe(super(NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudDancingTextView"]
+    #[ivars = TextIvars]
+    pub struct DancingTextView;
+);
+
+impl DancingTextView {
+    /// The body showing now: the glyph view or the plain label.
+    pub fn body(&self) -> Option<Retained<NSView>> {
+        self.subviews().firstObject()
+    }
+
+    /// The body again when the default or Reduce Motion has moved.
+    fn refresh(&self) {
+        let ivars = self.ivars();
+        let enabled = ivars.defaults.bool_object(dancing::DEFAULTS_KEY);
+        let reduce_motion = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        if !dancing::body_changes(ivars.showing_dance.get(), enabled, reduce_motion) {
+            return;
+        }
+        let dance = dancing::dances(enabled, reduce_motion);
+        ivars.showing_dance.set(Some(dance));
+        for old in self.subviews().to_vec() {
+            old.removeFromSuperview();
+        }
+        let mtm = MainThreadMarker::from(self);
+        let body: Retained<NSView> = if dance {
+            let view = GlyphDanceView::new(mtm);
+            view.set(&ivars.text, &ivars.font);
+            // `.allowsHitTesting(false)` has no direct counterpart; the view
+            // takes no mouse events of its own.
+            view.setContentCompressionResistancePriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+            view.setContentHuggingPriority_forOrientation(750.0, NSLayoutConstraintOrientation::Horizontal);
+            Retained::into_super(view)
+        } else {
+            Retained::into_super(Retained::into_super(plain_label(mtm, &ivars.text, &ivars.font)))
+        };
+        body.setTranslatesAutoresizingMaskIntoConstraints(false);
+        self.addSubview(&body);
+        for c in [
+            body.leadingAnchor().constraintEqualToAnchor(&self.leadingAnchor()),
+            body.trailingAnchor().constraintEqualToAnchor(&self.trailingAnchor()),
+            body.topAnchor().constraintEqualToAnchor(&self.topAnchor()),
+            body.bottomAnchor().constraintEqualToAnchor(&self.bottomAnchor()),
+        ] {
+            c.setActive(true);
+        }
+    }
+
+    /// Any default written in the process, and the accessibility display
+    /// options, which hold Reduce Motion.
+    fn observe_changes(&self) {
+        let weak = Weak::from_retained(&self.retain());
+        let changed = RcBlock::new(move |_note: NonNull<NSNotification>| {
+            if let Some(view) = weak.load() {
+                view.refresh();
+            }
+        });
+        let main = objc2_foundation::NSOperationQueue::mainQueue();
+        let pairs: [(Retained<NSNotificationCenter>, &NSString); 2] = unsafe {
+            [
+                (NSNotificationCenter::defaultCenter(), objc2_foundation::NSUserDefaultsDidChangeNotification),
+                (
+                    NSWorkspace::sharedWorkspace().notificationCenter(),
+                    objc2_app_kit::NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+                ),
+            ]
+        };
+        let mut observers = self.ivars().observers.borrow_mut();
+        for (center, name) in pairs {
+            let o = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, Some(&main), &changed) };
+            observers.0.push((center, o));
+        }
+    }
+}
+
 /// DancingText: the glyph view when the default is on and Reduce Motion is
-/// off, else a plain label on one line in the primary color.
+/// off, else a plain label on one line in the primary color; it follows
+/// both as they change. `defaults` is where the default is read each time.
 pub fn dancing_text(
     mtm: MainThreadMarker,
     text: &str,
     size: f64,
     weight: NSFontWeight,
-    defaults: &dyn Defaults,
-) -> Retained<NSView> {
-    let font = dancing_font(size, weight);
-    let reduce_motion = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
-    if dancing::dances(defaults.bool_object(dancing::DEFAULTS_KEY), reduce_motion) {
-        let view = GlyphDanceView::new(mtm);
-        view.set(text, &font);
-        // `.allowsHitTesting(false)` has no direct counterpart; the view
-        // takes no mouse events of its own.
-        view.setContentCompressionResistancePriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
-        view.setContentHuggingPriority_forOrientation(750.0, NSLayoutConstraintOrientation::Horizontal);
-        Retained::into_super(view)
-    } else {
-        Retained::into_super(Retained::into_super(plain_label(mtm, text, &font)))
-    }
+    defaults: Box<dyn Defaults>,
+) -> Retained<DancingTextView> {
+    let this = DancingTextView::alloc(mtm).set_ivars(TextIvars {
+        text: text.to_string(),
+        font: dancing_font(size, weight),
+        defaults,
+        showing_dance: std::cell::Cell::new(None),
+        observers: RefCell::new(Observers::default()),
+    });
+    let view: Retained<DancingTextView> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+    view.refresh();
+    view.observe_changes();
+    view
 }
 
 fn plain_label(mtm: MainThreadMarker, text: &str, font: &NSFont) -> Retained<NSTextField> {
@@ -512,7 +600,8 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     let font = dancing_font(15.0, weight);
     let reduce_motion = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
     // The default absent (on): the glyph view, unless Reduce Motion is on.
-    let on = dancing_text(mtm, "Loupe project", 15.0, weight, &FixedDefault(None));
+    let on_text = dancing_text(mtm, "Loupe project", 15.0, weight, Box::new(FixedDefault(None)));
+    let on = on_text.body().expect("DancingText always holds a body");
     match on.downcast_ref::<GlyphDanceView>() {
         Some(view) => {
             let (w, h) = view.ideal_size();
@@ -534,7 +623,8 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         )),
     }
     // The default false: plain text on one line.
-    let off = dancing_text(mtm, "Loupe project", 15.0, weight, &FixedDefault(Some(false)));
+    let off_text = dancing_text(mtm, "Loupe project", 15.0, weight, Box::new(FixedDefault(Some(false))));
+    let off = off_text.body().expect("DancingText always holds a body");
     let label = off.downcast_ref::<NSTextField>();
     lines.push(format!(
         "view dancing.plain: {} text={:?} lines={} reduceMotion={reduce_motion}",

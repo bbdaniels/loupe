@@ -15,6 +15,8 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
 
 // MARK: - The access decision
 
@@ -428,11 +430,20 @@ impl NoteFile {
 }
 
 /// `containsAllTerms`: every term is a substring (a multi-word AND search).
-/// Swift's `contains` on a String compares by Character, so a term that
-/// would match only part of a grapheme cluster (a bare "e" inside "e" plus a
-/// combining accent) does not match there and does here.
+/// Swift's `contains` compares Characters: whole grapheme clusters, equal
+/// when canonically equivalent. So a bare "e" does not match inside "e"
+/// plus a combining accent, and "é" typed precomposed matches it written
+/// as "e" and U+0301. Each cluster is put in NFC and the clusters compared.
+/// (The Swift helper defines this but nothing calls it.)
 pub fn contains_all_terms(s: &str, terms: &[&str]) -> bool {
-    terms.iter().all(|t| s.contains(t))
+    fn characters(s: &str) -> Vec<String> {
+        s.graphemes(true).map(|g| g.nfc().collect()).collect()
+    }
+    let hay = characters(s);
+    terms.iter().all(|t| {
+        let needle = characters(t);
+        needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle.as_slice())
+    })
 }
 
 /// `encodedForObsidianURL`: drop one leading "/", percent-encode each
@@ -641,5 +652,13 @@ mod tests {
         assert!(contains_all_terms("loupe hud tasks", &["hud", "loupe"]));
         assert!(!contains_all_terms("loupe hud tasks", &["hud", "vault"]));
         assert!(contains_all_terms("anything", &[]));
+    }
+
+    #[test]
+    fn terms_match_whole_characters_up_to_canonical_equivalence() {
+        assert!(!contains_all_terms("cafe\u{301}", &["cafe"]));
+        assert!(contains_all_terms("cafe\u{301} notes", &["caf\u{e9}", "notes"]));
+        assert!(contains_all_terms("caf\u{e9}", &["e\u{301}"]));
+        assert!(!contains_all_terms("caf\u{e9}", &["e"]));
     }
 }

@@ -57,16 +57,16 @@ pub fn process_wikilinks(text: &str) -> String {
     while i < chars.len() {
         if chars[i] == "[" && i + 1 < chars.len() && chars[i + 1] == "[" {
             let content_start = i + 2;
-            let rest = chars[content_start..].concat();
-            if let Some(close) = rest.find("]]") {
-                let inner = &rest[..close];
-                let parts = split_first_bar(inner);
+            // `range(of: "]]")` compares Characters, so a "]" that a
+            // combining mark joins is not a "]" and closes nothing.
+            let close = (content_start..chars.len().saturating_sub(1)).find(|&j| chars[j] == "]" && chars[j + 1] == "]");
+            if let Some(close) = close {
+                let inner = chars[content_start..close].concat();
+                let parts = split_first_bar(&inner);
                 let note = parts.first().cloned().unwrap_or_default();
                 let display = parts.get(1).cloned().unwrap_or_else(|| note.clone());
                 out.push_str(&format!("[{display}](obsidian://open?file={})", percent_encode_query(&note)));
-                // Past the "]]": count the characters the match used.
-                let used = rest[..close + 2].graphemes(true).count();
-                i = content_start + used;
+                i = close + 2;
                 continue;
             }
         }
@@ -148,6 +148,16 @@ mod tests {
     #[test]
     fn an_empty_wikilink_gives_an_empty_link_where_swift_traps() {
         assert_eq!(process_wikilinks("[[]]"), "[](obsidian://open?file=)");
+    }
+
+    #[test]
+    fn a_bracket_joined_by_a_combining_mark_does_not_close_a_wikilink() {
+        // "]" then "]" plus U+0301 is two Characters, the second not "]".
+        assert_eq!(process_wikilinks("[[a]]\u{301} b"), "[[a]]\u{301} b");
+        assert_eq!(
+            process_wikilinks("[[a]]\u{301}b]] c"),
+            "[a]]\u{301}b](obsidian://open?file=a%5D%5D%CC%81b) c"
+        );
     }
 
     #[test]
