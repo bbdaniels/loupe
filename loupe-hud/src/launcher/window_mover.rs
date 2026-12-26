@@ -6,10 +6,11 @@
 //! `kAXFocusedWindowAttribute`, `kAXPositionAttribute` and `kAXSizeAttribute`
 //! read and written as AXValue `cgPoint` and `cgSize`) is macOS interface
 //! code and needs this helper's own Accessibility grant; the real
-//! [`Window`] is deferred to the Launcher's shell, and so is the AXValue
-//! round trip the Swift tests pin (a point and a size survive
+//! [`Window`] is `platform::accessibility::AxWindow` (macOS), whose tests
+//! pin the AXValue round trip of the Swift tests (a point and a size survive
 //! `AXValueCreate` and `AXValueGetValue`, and a size is never read as a
-//! point, because `point` checks `AXValueGetType` first).
+//! point, because `point` checks `AXValueGetType` first); they run only on
+//! a Mac.
 
 use super::snap_layout::Rect;
 

@@ -3,20 +3,25 @@
 //!
 //! The Launcher is a separate program: Loupe starts it from
 //! `Loupe.app/Contents/Helpers` and supervises it, so that it can crash alone.
-//! This module is compiled into loupe-hud for now only so its tests run with
-//! the crate's; it will be built as its own binary. It therefore keeps no
-//! state of the other modules and uses none of them, except the stateless
-//! LoupeKit ports the Swift Launcher links too: `procs::parent_watch` (the
-//! `LOUPE_PID` watch) and `procs::permission_report` (the launch line).
+//! It is its own binary, `loupe-launcher` (src/bin/loupe-launcher.rs), built
+//! from this crate's library; loupe-hud runs none of it. It keeps no state
+//! of the other modules and uses none of them, except the stateless LoupeKit
+//! ports the Swift Launcher links too: `procs::parent_watch` (the
+//! `LOUPE_PID` watch) and `procs::permission_report` (the launch line), and
+//! on macOS the stateless platform helpers (`platform::launcher`,
+//! `platform::carbon`, `platform::accessibility`, `platform::logger`,
+//! `platform::defaults`, `platform::main_thread`, `platform::checks`).
 //!
 //! Each file names its Swift source. Decisions are plain functions; every
 //! system effect (Carbon hot keys, Accessibility, NSWorkspace, NSMetadataQuery,
-//! UserDefaults, the NSPanel, NSApplication) sits behind a trait, with a real
-//! implementation so far only for the Info.plist reads and, on macOS, the
-//! NSWorkspace call that opens the chosen app.
+//! UserDefaults, the NSPanel, NSApplication) sits behind a trait, whose real
+//! implementation is in `platform` and [`appkit`] (macOS), the AppKit shell
+//! and panel built by hand through objc2.
 
 pub mod app;
 pub mod app_index;
+#[cfg(target_os = "macos")]
+pub mod appkit;
 pub mod hotkeys;
 pub mod matcher;
 pub mod panel;

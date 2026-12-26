@@ -106,6 +106,16 @@ pub struct WorkspaceFrontApp;
 
 impl crate::askbox::watch::FrontApp for WorkspaceFrontApp {
     fn front(&self) -> (Option<String>, Option<i32>) {
-        super::launcher::front_app()
+        front_app()
+    }
+}
+
+/// `NSWorkspace.shared.frontmostApplication`: its localized name and pid.
+/// Stateless, so both programs call it: the ask box here and the
+/// Launcher's snap system (`super::launcher::SystemSnap`).
+pub fn front_app() -> (Option<String>, Option<i32>) {
+    match NSWorkspace::sharedWorkspace().frontmostApplication() {
+        Some(app) => (app.localizedName().map(|n| n.to_string()), Some(app.processIdentifier())),
+        None => (None, None),
     }
 }

@@ -212,7 +212,8 @@ pub fn rank(query: &str, candidates: &[Candidate], limit: usize, bonus: impl Fn(
 /// `rank` only reaches this for names of equal score and folded length. The
 /// root collation stands in for Ben's locale (en_US, which adds nothing to
 /// it). Kept here rather than shared with the vault's collator because the
-/// Launcher is built as its own binary.
+/// Launcher is its own binary, `loupe-launcher`, and keeps no other module's
+/// state.
 fn localized_standard_cmp(a: &str, b: &str) -> Ordering {
     use icu_collator::options::{CollatorOptions, Strength};
     use icu_collator::preferences::CollationNumericOrdering;
@@ -240,7 +241,7 @@ const REFERENCE_DATE_SINCE_1970: f64 = 978_307_200.0;
 
 /// The store the frecency is kept in: UserDefaults' `data(forKey:)` and
 /// `set(_:forKey:)`. The real one (NSUserDefaults.standardUserDefaults
-/// through objc2) is macOS interface code, deferred to the Launcher's shell.
+/// through objc2) is `platform::defaults::UserDefaults` (macOS).
 pub trait Defaults {
     fn data(&self, key: &str) -> Option<Vec<u8>>;
     fn set_data(&mut self, key: &str, data: Vec<u8>);

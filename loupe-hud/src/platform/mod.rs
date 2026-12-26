@@ -14,7 +14,7 @@
 //!   permission report's check, and the front window's title
 //!   (`AskBoxWatch.swift`).
 //! - [`workspace`]: `NSWorkspace` and `NSAlert` for the terminal slice,
-//!   and the ask box's front app.
+//!   and the front app (the ask box's, and the Launcher's snap system's).
 //! - [`carbon`]: `HotKeyCenter`'s Carbon calls.
 //! - [`key_monitors`]: `HotkeyService`'s two NSEvent keyDown monitors.
 //! - [`timers`]: the menu bar's NSTimers.
@@ -23,8 +23,8 @@
 //! - [`launcher`]: the Launcher's app index sources (the Spotlight query,
 //!   the running apps and their launch and quit notifications, Finder's
 //!   display names) and its snap system (`AppIndex.swift`, `Snapper.swift`).
-//!   It uses only launcher types and the stateless helpers, so it can move
-//!   into the Launcher's own binary; the frecency store's `Defaults` is
+//!   It uses only launcher types and the stateless helpers, and only the
+//!   `loupe-launcher` binary runs it; the frecency store's `Defaults` is
 //!   [`defaults`].
 //! - [`cover`]: the screen cover's sleep assertion, screen lock read,
 //!   shield level, event tap and its thread, `LAContext`, NSEvent monitors
@@ -36,11 +36,14 @@
 //!   the security tool, for the header's usage meter (slice V3).
 //! - [`projects`]: the Projects tab's open, stop, reap, launch and
 //!   Manuscriptor effects (slice V4).
-//! - [`selftest`]: `--selftest-platform`, the checks that are safe to run
-//!   without a window, a setting change or a prompt.
+//! - [`selftest`]: `--selftest-platform`, loupe-hud's checks that are safe
+//!   to run without a window, a setting change or a prompt.
+//! - [`checks`]: the run loop pump and the report lines both programs'
+//!   selftests print.
 
 pub mod accessibility;
 pub mod carbon;
+pub mod checks;
 pub mod cf;
 pub mod claude_web;
 pub mod cover;

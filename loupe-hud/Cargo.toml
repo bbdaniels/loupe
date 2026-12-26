@@ -76,6 +76,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "block2",
     # The inline markdown runs (ui/markdown.rs).
     "NSRange",
+    # The Launcher's row selection (launcher/appkit/panel.rs).
+    "NSIndexSet",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "libc",
@@ -155,6 +157,18 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     # The screen cover (ui/cover.rs): the hidden cursor and the fades.
     "NSCursor",
     "NSAnimationContext",
+    # Loupe Launcher's panel (launcher/appkit/panel.rs): the result table,
+    # its reused cells and emphasized row view, and the icon preload's
+    # 64 pixel bitmaps.
+    "NSTableView",
+    "NSTableColumn",
+    "NSTableRowView",
+    "NSTableCellView",
+    "NSTableHeaderView",
+    "NSUserInterfaceItemIdentification",
+    "NSBitmapImageRep",
+    "NSImageRep",
+    "NSGraphicsContext",
 ] }
 # The hidden claude.ai web view (platform/claude_web.rs).
 objc2-web-kit = { version = "0.3", default-features = false, features = [

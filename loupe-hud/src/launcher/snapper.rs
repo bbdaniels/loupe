@@ -9,20 +9,26 @@
 //! the grant opens the system's prompt once, and that cannot happen while
 //! Magnet runs, since the chords are not bound then.
 //!
-//! The decisions are here and tested. What they read and do sits behind
-//! [`SnapSystem`]; its real implementation is macOS interface code and is
-//! deferred to the Launcher's shell: NSWorkspace's didLaunch and
-//! didTerminate notifications calling [`Snapper::apps_changed`],
+//! The decisions are here and tested, and so are the os.Logger lines
+//! (category Snap), made from [`Binding`] and [`SnapOutcome`] by
+//! [`binding_lines`] and [`snap_line`]. What the snapper reads and does
+//! sits behind [`SnapSystem`]; its real implementation is
+//! `platform::launcher::SystemSnap` (macOS):
 //! `NSRunningApplication.runningApplications(withBundleIdentifier:)` for
 //! Magnet, `AXIsProcessTrusted` and `AXIsProcessTrustedWithOptions` with
 //! the prompt, the frontmost app's focused window (window_mover), and
-//! `NSScreen.screens`. The os.Logger lines (category Snap) are returned as
-//! [`SnapOutcome`] and [`Snapper::apps_changed`]'s answer rather than logged.
+//! `NSScreen.screens`. The Launcher's shell (`super::appkit`) calls
+//! [`Snapper::apps_changed`] from NSWorkspace's didLaunch and didTerminate
+//! notifications and logs the lines.
 
 use super::hotkeys::{CarbonHotKeys, HotKeyCenter, OsStatus};
 use super::snap_layout::{self, Chord, Rect, Screen};
 use super::window_mover::{self, Window};
+use super::app::Level;
 use super::Action;
+
+/// The os.Logger category.
+pub const LOG_CATEGORY: &str = "Snap";
 
 /// Magnet's bundle id.
 pub const MAGNET: &str = "com.crowdcafe.windowmagnet";
@@ -64,6 +70,34 @@ pub enum SnapOutcome {
     Moved(Rect),
     /// "the window did not take <target>".
     Refused(Rect),
+}
+
+/// What Swift logs for a change in the running apps: each refused chord at
+/// error ("chord 124/256 refused: -9878", key code and Carbon modifiers in
+/// decimal), then the count bound at info; the release at info; nothing
+/// when unchanged.
+pub fn binding_lines(binding: &Binding) -> Vec<(Level, String)> {
+    match binding {
+        Binding::Bound { bound, refused } => refused
+            .iter()
+            .map(|(c, status)| (Level::Error, format!("chord {}/{} refused: {status}", c.key_code, c.modifiers)))
+            .chain([(Level::Info, format!("Magnet is not running: bound {bound} snapping chords"))])
+            .collect(),
+        Binding::Released => vec![(Level::Info, "Magnet is running: snapping chords released".into())],
+        Binding::Unchanged => Vec::new(),
+    }
+}
+
+/// What Swift logs for a snap: the missing grant at error on every press
+/// (prompted or not), a refused move at error with the target as
+/// `NSStringFromRect` writes it (`describe`, Foundation's own call in the
+/// shell), nothing otherwise.
+pub fn snap_line(outcome: &SnapOutcome, describe: impl Fn(&Rect) -> String) -> Option<(Level, String)> {
+    match outcome {
+        SnapOutcome::NoGrant { .. } => Some((Level::Error, "no Accessibility grant: cannot move windows".into())),
+        SnapOutcome::Refused(target) => Some((Level::Error, format!("the window did not take {}", describe(target)))),
+        SnapOutcome::NoWindow | SnapOutcome::Unbound | SnapOutcome::Moved(_) => None,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -251,5 +285,31 @@ mod tests {
         assert_eq!(sys.log.borrow().calls, ["size 490x923", "position 980,33", "size 490x923"]);
         let unbound = Chord { key_code: snap_layout::DOWN, modifiers: snap_layout::CONTROL };
         assert_eq!(s.snap(unbound, &mut sys), SnapOutcome::Unbound);
+    }
+
+    #[test]
+    fn the_log_lines_read_as_swifts() {
+        let up = Chord { key_code: snap_layout::UP, modifiers: snap_layout::CMD };
+        let lines = binding_lines(&Binding::Bound { bound: 7, refused: vec![(up, -9878)] });
+        assert_eq!(
+            lines,
+            [
+                (Level::Error, "chord 126/256 refused: -9878".to_string()),
+                (Level::Info, "Magnet is not running: bound 7 snapping chords".to_string()),
+            ]
+        );
+        assert_eq!(binding_lines(&Binding::Released), [(Level::Info, "Magnet is running: snapping chords released".to_string())]);
+        assert!(binding_lines(&Binding::Unchanged).is_empty());
+        let describe = |r: &Rect| format!("{{{{{}, {}}}, {{{}, {}}}}}", r.x, r.y, r.width, r.height);
+        assert_eq!(
+            snap_line(&SnapOutcome::Refused(Rect::new(980.0, 33.0, 490.0, 923.0)), describe),
+            Some((Level::Error, "the window did not take {{980, 33}, {490, 923}}".to_string()))
+        );
+        let no_grant = (Level::Error, "no Accessibility grant: cannot move windows".to_string());
+        assert_eq!(snap_line(&SnapOutcome::NoGrant { prompted: true }, describe), Some(no_grant.clone()));
+        assert_eq!(snap_line(&SnapOutcome::NoGrant { prompted: false }, describe), Some(no_grant));
+        assert_eq!(snap_line(&SnapOutcome::NoWindow, describe), None);
+        assert_eq!(snap_line(&SnapOutcome::Unbound, describe), None);
+        assert_eq!(snap_line(&SnapOutcome::Moved(Rect::new(0.0, 0.0, 1.0, 1.0)), describe), None);
     }
 }

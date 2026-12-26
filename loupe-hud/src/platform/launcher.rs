@@ -1,12 +1,12 @@
 //! The Launcher's system sources: Finder's display names, the running
 //! apps, the Spotlight query over the application folders and the
 //! workspace's launch and quit notifications (LoupeLauncher/AppIndex.swift),
-//! the snap system (LoupeLauncher/Snapper.swift) and the front app.
+//! and the snap system (LoupeLauncher/Snapper.swift).
 //!
-//! Launcher code, meant for the Launcher's own binary: it uses only
+//! Launcher code, run only by the `loupe-launcher` binary: it uses only
 //! launcher types and the stateless helpers ([`super::accessibility`],
-//! [`super::logger`]), never another module's state, so the Launcher can
-//! still crash alone. The HUD borrows [`front_app`], a stateless call.
+//! [`super::logger`], [`super::workspace::front_app`]), never another
+//! module's state, so the Launcher can crash alone.
 
 use std::ptr::NonNull;
 
@@ -55,14 +55,6 @@ pub fn running_apps() -> Vec<RunningApp> {
         .collect()
 }
 
-/// `NSWorkspace.shared.frontmostApplication`: its localized name and pid.
-pub fn front_app() -> (Option<String>, Option<i32>) {
-    match NSWorkspace::sharedWorkspace().frontmostApplication() {
-        Some(app) => (app.localizedName().map(|n| n.to_string()), Some(app.processIdentifier())),
-        None => (None, None),
-    }
-}
-
 fn rect(r: NSRect) -> Rect {
     Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height)
 }
@@ -100,7 +92,7 @@ impl SnapSystem for SystemSnap {
         accessibility::prompt_for_trust()
     }
     fn focused_window(&mut self) -> Option<Box<dyn Window>> {
-        let pid = front_app().1?;
+        let pid = super::workspace::front_app().1?;
         accessibility::focused_window(pid).map(|w| Box::new(w) as Box<dyn Window>)
     }
     fn screens(&self) -> Vec<Screen> {

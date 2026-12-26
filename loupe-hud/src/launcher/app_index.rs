@@ -9,23 +9,36 @@
 //! keystroke never asks for them.
 //!
 //! Here: the scopes, the filter and naming of Spotlight's paths, the merge
-//! with the running apps, and the index's state, all tested. The bundle's
-//! Info.plist is read with the plist crate ([`InfoPlistFiles`], real).
-//! Deferred to the Launcher's shell, as macOS interface code: the
-//! NSMetadataQuery (predicate `kMDItemContentType ==
+//! with the running apps, the index's state and its log line, all tested.
+//! The bundle's Info.plist is read with the plist crate ([`InfoPlistFiles`],
+//! real). The system sources are `platform::launcher` (macOS): the
+//! NSMetadataQuery (`SpotlightApps`: predicate `kMDItemContentType ==
 //! 'com.apple.application-bundle'` over [`scopes`], its DidFinishGathering
-//! and DidUpdate notifications, read with updates disabled, the build on the
-//! queue "com.bbdaniels.loupe.launcher.index" at user-initiated QoS and the
-//! merge back on the main thread), NSWorkspace's running applications and
-//! its didLaunch and didTerminate notifications, and
-//! `FileManager.displayName(atPath:)` ([`DisplayNames`]), which is Finder's
-//! localized name. The "indexed N applications" log line is not ported.
+//! and DidUpdate notifications, read with updates disabled), NSWorkspace's
+//! running applications and its didLaunch and didTerminate notifications
+//! (`RunningWatch`), and `FileManager.displayName(atPath:)` (`FinderNames`,
+//! Finder's localized name). The Launcher's shell (`super::appkit`) builds
+//! on its own serial worker, [`QUEUE_LABEL`], and merges back on the main
+//! thread with [`AppIndex::indexed_built`], logging [`indexed_line`].
 
 use super::matcher::Candidate;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const CORE_SERVICES: &str = "/System/Library/CoreServices";
+
+/// The os.Logger category.
+pub const LOG_CATEGORY: &str = "Index";
+/// Swift's build queue, `DispatchQueue(label:qos: .userInitiated)`: serial,
+/// so gatherings are built in the order they came. The shell names its
+/// worker thread this.
+pub const QUEUE_LABEL: &str = "com.bbdaniels.loupe.launcher.index";
+
+/// Logged at info after each merge of a gathering, with the count built
+/// (before the running apps are added).
+pub fn indexed_line(built: usize) -> String {
+    format!("indexed {built} applications")
+}
 
 /// Where Spotlight looks: /Applications, /System/Applications,
 /// ~/Applications and CoreServices.
@@ -231,7 +244,13 @@ impl AppIndex {
     /// Spotlight finished gathering or updated: the candidates are rebuilt
     /// and merged with the apps running now.
     pub fn gathered(&mut self, paths: &[String], info: &dyn BundleInfo, names: &dyn DisplayNames, running_now: &[RunningApp]) {
-        self.indexed = candidates(paths, info, names);
+        self.indexed_built(candidates(paths, info, names), running_now);
+    }
+
+    /// The main thread's half of [`AppIndex::gathered`]: the candidates the
+    /// worker built from Spotlight's paths, merged with the apps running now.
+    pub fn indexed_built(&mut self, built: Vec<Candidate>, running_now: &[RunningApp]) {
+        self.indexed = built;
         self.candidates = merge(&self.indexed, running_now);
     }
 
@@ -412,5 +431,15 @@ mod tests {
         assert!(is_ui_element(&InfoPlistFiles.info_dictionary(platform.to_str().unwrap()).unwrap()));
         assert!(InfoPlistFiles.info_dictionary(file.to_str().unwrap()).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_index_line_counts_what_was_built() {
+        assert_eq!(indexed_line(214), "indexed 214 applications");
+        let mut idx = AppIndex::default();
+        let running = [RunningApp { regular: true, bundle_path: Some("/opt/Tool.app".into()), localized_name: Some("Tool".into()) }];
+        idx.indexed_built(vec![Candidate::new("Mail", "/Applications/Mail.app")], &running);
+        let names: Vec<&str> = idx.candidates().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Mail", "Tool"], "the running app from elsewhere is merged after the built ones");
     }
 }

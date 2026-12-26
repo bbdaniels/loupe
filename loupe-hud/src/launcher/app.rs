@@ -8,10 +8,11 @@
 //! the app; `applicationDidFinishLaunching` then logs the permission
 //! line, watches Loupe through `LOUPE_PID` (quitting when it exits), makes the
 //! controller, arms the one-time icon preload, starts the index, binds
-//! Command-Space to the panel and starts the Snapper. [`launch`] keeps that
-//! order against a [`Shell`]; the NSApplication shell, os.Logger and the
-//! bundle build and signing (hardened runtime, identity "Loupe Dev") are
-//! macOS work and deferred.
+//! Command-Space to the panel and starts the Snapper. [`before_run`] and
+//! [`did_finish_launching`] keep that order against a [`Shell`]; the real
+//! one is `super::appkit` (macOS), the `loupe-launcher` binary. The bundle
+//! build and signing (hardened runtime, identity "Loupe Dev") belong to
+//! the packaging slice, not here.
 
 use super::hotkeys::OsStatus;
 use super::snap_layout::{Chord, CMD};
@@ -62,7 +63,7 @@ pub enum Level {
 
 /// The effects of launching. The real one is NSApplication, os.Logger,
 /// `parent_watch::watch` with `NSApp.terminate`, the AppIndex queries, the
-/// HotKeyCenter and the Snapper; it is macOS interface code and deferred.
+/// HotKeyCenter and the Snapper: `super::appkit` (macOS).
 pub trait Shell {
     /// `LauncherDelegate()`: make the HotKeyCenter, which installs its
     /// handler on the application event target, and the AppIndex.
@@ -87,8 +88,24 @@ pub fn launch(
     environment: &HashMap<String, String>,
     check: &dyn permission_report::PermissionCheck,
 ) {
+    before_run(shell);
+    did_finish_launching(shell, environment, check);
+}
+
+/// `main` before `app.run()`.
+pub fn before_run(shell: &mut dyn Shell) {
     shell.make_delegate();
     shell.set_activation_policy_accessory();
+}
+
+/// `applicationDidFinishLaunching`. Swift makes the controller before the
+/// index starts, so the controller's warm-up rank runs over an empty index;
+/// kept.
+pub fn did_finish_launching(
+    shell: &mut dyn Shell,
+    environment: &HashMap<String, String>,
+    check: &dyn permission_report::PermissionCheck,
+) {
     shell.log(permission_report::CATEGORY, Level::Notice, permission_report::line(check));
     if let Some(pid) = parent_watch::parent_pid(environment) {
         shell.watch_parent(pid);
@@ -102,6 +119,34 @@ pub fn launch(
     };
     shell.log(LOG_CATEGORY, line.0, line.1);
     shell.start_snapper();
+}
+
+/// What `loupe-launcher` was asked to do. The Swift app takes no
+/// arguments; `--selftest` is the port's, as loupe-hud's `--selftest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Run,
+    /// Build the panel and the index, show nothing, bind nothing, move
+    /// nothing; one line per part.
+    Selftest,
+    Help,
+}
+
+pub const USAGE: &str = "usage: loupe-launcher [--selftest]\n\n\
+  (no argument)  run Loupe Launcher: Command-Space opens the panel, and\n\
+                 Magnet's snapping chords are bound while Magnet is not running\n\
+  --selftest     build the panel and the app index without showing a window,\n\
+                 binding a hot key or moving a window; one line per part\n";
+
+/// The arguments after the program name; an error names the one not known.
+pub fn parse_args(args: &[String]) -> Result<Command, String> {
+    match args {
+        [] => Ok(Command::Run),
+        [a] if a == "--selftest" => Ok(Command::Selftest),
+        [a] if a == "--help" || a == "-h" => Ok(Command::Help),
+        [a] if a.starts_with('-') => Err(format!("unknown option {a}")),
+        _ => Err(format!("unexpected arguments: {}", args.join(" "))),
+    }
 }
 
 /// What the parent watch logs before it terminates the app.
@@ -221,5 +266,27 @@ mod tests {
         assert_eq!(d.get("LSMinimumSystemVersion").and_then(|v| v.as_string()), Some("14.0"));
         assert_eq!(d.len(), 12);
         assert_eq!(parent_exit_line(7), "Loupe (7) exited: quitting");
+    }
+
+    #[test]
+    fn the_launch_splits_at_the_run_loop() {
+        let mut r = Recorder::default();
+        before_run(&mut r);
+        assert_eq!(r.steps, ["delegate", "accessory"]);
+        did_finish_launching(&mut r, &HashMap::new(), &Trusted(true));
+        assert_eq!(r.steps[2], "log Permissions Notice permissions: Accessibility=yes");
+        assert_eq!(r.steps.last().unwrap(), "snapper");
+    }
+
+    #[test]
+    fn the_arguments_choose_run_selftest_or_help() {
+        let a = |v: &[&str]| parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(a(&[]), Ok(Command::Run));
+        assert_eq!(a(&["--selftest"]), Ok(Command::Selftest));
+        assert_eq!(a(&["-h"]), Ok(Command::Help));
+        assert_eq!(a(&["--help"]), Ok(Command::Help));
+        assert_eq!(a(&["--selftest-platform"]), Err("unknown option --selftest-platform".into()));
+        assert_eq!(a(&["--selftest", "x"]), Err("unexpected arguments: --selftest x".into()));
+        assert!(USAGE.starts_with("usage: loupe-launcher [--selftest]"));
     }
 }

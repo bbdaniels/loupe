@@ -1,68 +1,38 @@
 //! `loupe-hud --selftest-platform`: exercises each platform call that is
 //! safe to make without showing a window, changing a setting or prompting,
 //! and prints one line per check. A check that reads state (the grant, the
-//! screens, the front app) prints what it read; a check that waits on the
-//! run loop (the main-thread hop, the timers, FSEvents, Spotlight) fails if
-//! its callback does not come in time. The exit code is the failure count.
+//! front app) prints what it read; a check that waits on the run loop (the
+//! main-thread hop, the timers, FSEvents) fails if its callback does not
+//! come in time. The exit code is the failure count.
+//!
+//! Only loupe-hud's own calls are here. The Launcher's (the screens, the
+//! running apps, Magnet, Finder's names, the Carbon handler, the Spotlight
+//! query, the focused window's frame) are checked by `loupe-launcher
+//! --selftest`, the program that runs them.
 //!
 //! Not exercised, because each would show a window, change a setting or
 //! prompt: the claude.ai web view (an offscreen panel), the sleep
-//! assertion, the key monitors and hot key registration, the workspace's
-//! open, activate and alerts, the Accessibility prompt and window moves.
+//! assertion, the key monitors, the workspace's open, activate and alerts,
+//! and the Accessibility prompt.
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use objc2::MainThreadMarker;
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
 
+use super::checks::{pump_until, Report};
 use super::logger::{Level, Logger};
-use super::{accessibility, carbon, cover, defaults, launcher, main_thread, timers, vault_watch};
-use crate::launcher::app_index::DisplayNames;
-use crate::launcher::hotkeys::CarbonHotKeys;
-use crate::launcher::snapper::MAGNET;
-
-/// Runs the main run loop until `done` or `limit` passes; whether `done`.
-fn pump_until(limit: Duration, done: impl Fn() -> bool) -> bool {
-    let start = Instant::now();
-    let run_loop = NSRunLoop::currentRunLoop();
-    while !done() {
-        if start.elapsed() >= limit {
-            return false;
-        }
-        let until = NSDate::dateWithTimeIntervalSinceNow(0.05);
-        run_loop.runMode_beforeDate(unsafe { NSDefaultRunLoopMode }, &until);
-    }
-    true
-}
-
-struct Report {
-    failures: i32,
-}
-
-impl Report {
-    fn info(&self, name: &str, detail: impl std::fmt::Display) {
-        println!("ok    {name}: {detail}");
-    }
-    fn check(&mut self, name: &str, passed: bool, detail: impl std::fmt::Display) {
-        if passed {
-            println!("ok    {name}: {detail}");
-        } else {
-            self.failures += 1;
-            println!("FAIL  {name}: {detail}");
-        }
-    }
-}
+use super::{accessibility, cover, defaults, main_thread, timers, vault_watch, workspace};
 
 pub fn run() -> i32 {
     let Some(mtm) = MainThreadMarker::new() else {
         println!("FAIL  main thread: the selftest did not start on the main thread");
         return 1;
     };
-    let mut r = Report { failures: 0 };
+    let mut r = Report::default();
 
     // The main thread helper: a hop from a background thread, then a post.
     r.check("main thread", main_thread::is_main(), "the selftest runs on the main thread");
@@ -108,32 +78,15 @@ pub fn run() -> i32 {
     let trusted = accessibility::is_trusted();
     r.info("accessibility", format!("trusted = {trusted}"));
 
-    // The workspace and the screens.
-    let (front_name, front_pid) = launcher::front_app();
+    // The ask box's reads: the front app and its window's title.
+    let (front_name, front_pid) = workspace::front_app();
     r.info("front app", format!("{front_name:?}, pid {front_pid:?}"));
     if trusted {
         if let Some(pid) = front_pid {
             r.info("window title", format!("{:?}", accessibility::window_title(pid)));
-            let frame = accessibility::focused_window(pid)
-                .and_then(|w| crate::launcher::window_mover::Window::frame(&w));
-            r.info("focused window frame", format!("{frame:?}"));
         }
     }
-    let screens = launcher::screens(mtm);
-    r.check("screens", !screens.is_empty(), format!("{} screens, the first {:?}", screens.len(), screens.first()));
-    let running = launcher::running_apps();
-    r.check("running apps", !running.is_empty(), format!("{} running", running.len()));
-    r.info("magnet", format!("running = {}", launcher::is_running(MAGNET)));
-    let name = launcher::FinderNames.display_name("/Applications");
-    r.check("display name", !name.is_empty(), format!("/Applications shows as {name:?}"));
     r.info("screen lock", format!("locked = {}", cover::screen_is_locked()));
-
-    // Carbon: the application event handler, installed and removed (no
-    // hot key is registered).
-    let mut events = carbon::CarbonEvents::new(Box::new(|_| -9874));
-    let status = events.install_handler();
-    events.remove_handler();
-    r.check("carbon handler", status == 0, format!("InstallEventHandler answered {status}"));
 
     // Timers on the main run loop.
     let fired = Rc::new(Cell::new(0));
@@ -165,18 +118,6 @@ pub fn run() -> i32 {
         None => r.check("fsevents", false, "FSEventStreamCreate failed"),
     }
     let _ = std::fs::remove_dir_all(&dir);
-
-    // Spotlight: the Launcher's application query over /Applications.
-    let gathered = Rc::new(Cell::new(None::<usize>));
-    let g = gathered.clone();
-    let query = launcher::SpotlightApps::start(&["/Applications".into()], move |paths| {
-        if g.get().is_none() {
-            g.set(Some(paths.len()))
-        }
-    });
-    let done = pump_until(Duration::from_secs(10), || gathered.get().is_some());
-    r.check("spotlight", done, format!("the application query gathered {:?} bundles", gathered.get()));
-    drop(query);
 
     println!("{} failed", r.failures);
     r.failures

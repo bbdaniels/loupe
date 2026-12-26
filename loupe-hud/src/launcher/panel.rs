@@ -6,26 +6,28 @@
 //! speed bar: as fast as Raycast at the hotkey and at each keystroke). The
 //! panel is the field alone until a query matches, as Raycast's is.
 //!
-//! Here, and tested: the sizes, the layout for a number of rows with the top
-//! edge kept, the placement on the screen under the mouse, the keys, the
-//! selection, and the order of opening (hide, record the use, save it, then
-//! open). The window sits behind [`PanelWindow`], and its real
-//! implementation is macOS interface code deferred to the Launcher's shell:
-//! a borderless, nonactivating, full-size-content NSPanel subclass that can
-//! become key and never main, level modalPanel, floating, not hidden on
-//! deactivate, clear and shadowed, no animation, collection behavior
-//! canJoinAllSpaces, fullScreenAuxiliary, transient and ignoresCycle; an
-//! NSVisualEffectView (material popover, behind window, active, corner
-//! radius 12); the field (borderless, no background or focus ring, system
-//! font 24 light, placeholder "Open an app", single line, scrolling); a
-//! separator box; a plain, headerless table of 44 point rows whose row view
-//! stays emphasized (the selection stays blue while the field has the
-//! keyboard), each row a 32 point icon at (10,6), the name at 15 pt and
-//! "Running" right-aligned at 12 pt in the secondary label color; the
-//! warm-up off screen at (-10000, -10000) with alpha 0; hiding when the
-//! panel resigns key; and the icons, cached per path and preloaded once as
-//! 64 pixel bitmaps drawn at 32 points. The two timing log lines (hotkey to
-//! shown, keystroke to results) are not ported.
+//! Here, and tested: the sizes, every value the window is built with (its
+//! style mask, level and collection behavior, the fonts, the cell frames,
+//! the warm-up), the layout for a number of rows with the top edge kept,
+//! the placement on the screen under the mouse, the keys, the selection,
+//! the order of opening (hide, record the use, save it, then open), which
+//! icons the preload reads, and the log lines. The window sits behind
+//! [`PanelWindow`]; its real implementation is `super::appkit::panel`
+//! (macOS only), which builds the NSPanel from these values: a borderless,
+//! nonactivating, full-size-content NSPanel subclass that can become key
+//! and never main, level modalPanel, floating, not hidden on deactivate,
+//! clear and shadowed, no animation, collection behavior canJoinAllSpaces,
+//! fullScreenAuxiliary, transient and ignoresCycle; an NSVisualEffectView
+//! (material popover, behind window, active, corner radius 12); the field
+//! (borderless, no background or focus ring, system font 24 light,
+//! placeholder "Open an app", single line, scrolling); a separator box; a
+//! plain, headerless table of 44 point rows whose row view stays emphasized
+//! (the selection stays blue while the field has the keyboard), each row a
+//! 32 point icon at (10,6), the name at 15 pt and "Running" right-aligned
+//! at 12 pt in the secondary label color; the warm-up off screen at
+//! (-10000, -10000) with alpha 0; hiding when the panel resigns key; and the
+//! icons, cached per path and preloaded once as 64 pixel bitmaps drawn at
+//! 32 points.
 //!
 //! [`AppOpener`] is how the chosen app comes forward. Swift calls
 //! `NSWorkspace.openApplication(at:configuration:)` with `activates` true:
@@ -49,6 +51,101 @@ pub const ROW_HEIGHT: f64 = 44.0;
 pub const MAX_ROWS: usize = 8;
 pub const PLACEHOLDER: &str = "Open an app";
 pub const RUNNING_LABEL: &str = "Running";
+
+/// The os.Logger categories: the open error, and the two timing lines.
+pub const LOG_CATEGORY: &str = "Panel";
+pub const TIMING_CATEGORY: &str = "Timing";
+
+/// `NSWindowStyleMask`: borderless (0), nonactivatingPanel (1 << 7) and
+/// fullSizeContentView (1 << 15).
+pub const STYLE_MASK: usize = 1 << 7 | 1 << 15;
+/// `NSWindow.Level.modalPanel`, `kCGModalPanelWindowLevel`.
+pub const LEVEL: isize = 8;
+/// `NSWindowCollectionBehavior`: canJoinAllSpaces (1 << 0), transient
+/// (1 << 3), ignoresCycle (1 << 6) and fullScreenAuxiliary (1 << 8).
+pub const COLLECTION_BEHAVIOR: usize = 1 | 1 << 3 | 1 << 6 | 1 << 8;
+/// The effect view's layer.
+pub const CORNER_RADIUS: f64 = 12.0;
+/// `.systemFont(ofSize: 24, weight: .light)`.
+pub const FIELD_FONT_SIZE: f64 = 24.0;
+pub const NAME_FONT_SIZE: f64 = 15.0;
+pub const STATE_FONT_SIZE: f64 = 12.0;
+/// The table's one column, `NSTableColumn(identifier: "app")`.
+pub const COLUMN_IDENTIFIER: &str = "app";
+pub const COLUMN_WIDTH: f64 = WIDTH - 16.0;
+/// The reused cell's identifier, and the tag of its "Running" label.
+pub const CELL_IDENTIFIER: &str = "cell";
+pub const STATE_TAG: isize = 7;
+/// The warm-up: the window is ordered in once here, at alpha 0, and out.
+pub const WARM_UP_ORIGIN: (f64, f64) = (-10_000.0, -10_000.0);
+/// The warm-up also ranks this query once. Swift builds the controller
+/// before `index.start()`, so the index is still empty then and the rank
+/// runs over no candidates; kept.
+pub const WARM_UP_QUERY: &str = "a";
+/// An icon is shown at 32 points and preloaded as a 64 pixel bitmap.
+pub const ICON_POINTS: f64 = 32.0;
+pub const ICON_PIXELS: isize = 64;
+
+/// The frames inside a row's cell (`makeCell`), and how each resizes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellFrames {
+    pub image: Rect,
+    /// Autoresizing width.
+    pub name: Rect,
+    /// The "Running" label, right-aligned; autoresizing min x margin.
+    pub state: Rect,
+}
+
+pub fn cell_frames() -> CellFrames {
+    CellFrames {
+        image: Rect::new(10.0, 6.0, ICON_POINTS, ICON_POINTS),
+        name: Rect::new(54.0, 12.0, WIDTH - 200.0, 20.0),
+        state: Rect::new(WIDTH - 136.0, 13.0, 100.0, 18.0),
+    }
+}
+
+/// `String(format: "%.1f", ms)`. Both C's printf and Rust round the exact
+/// binary value, a tie to even.
+pub fn format_ms(ms: f64) -> String {
+    format!("{ms:.1}")
+}
+
+/// The Timing line at the end of `show()`; `seconds` since the show began
+/// (Swift's "after the hotkey handler began" is measured from there).
+pub fn shown_line(seconds: f64) -> String {
+    format!("shown in {} ms after the hotkey handler began", format_ms(seconds * 1000.0))
+}
+
+/// The Timing line after a keystroke's results are drawn; `seconds` since
+/// the key event's timestamp. Swift writes it only when there is a current
+/// event.
+pub fn keystroke_line(seconds: f64, rows: usize) -> String {
+    format!("keystroke to results drawn: {} ms ({rows} rows)", format_ms(seconds * 1000.0))
+}
+
+/// The field editor's command, by selector name.
+pub fn key_for_selector(name: &str) -> Key {
+    match name {
+        "moveDown:" => Key::Down,
+        "moveUp:" => Key::Up,
+        "insertNewline:" => Key::Return,
+        "cancelOperation:" => Key::Escape,
+        _ => Key::Other,
+    }
+}
+
+/// `preloadIcons`: the candidates' paths not cached yet, in index order.
+pub fn icons_to_preload(candidates: &[Candidate], cached: impl Fn(&str) -> bool) -> Vec<String> {
+    candidates.iter().map(|c| c.path.clone()).filter(|p| !cached(p)).collect()
+}
+
+/// The preload's result, back on the main thread: only the paths a row
+/// has not cached meanwhile are filled.
+pub fn fill_missing<V>(cache: &mut std::collections::HashMap<String, V>, loaded: Vec<(String, V)>) {
+    for (path, image) in loaded {
+        cache.entry(path).or_insert(image);
+    }
+}
 
 /// The frames inside the panel for `rows` result rows (AppKit coordinates,
 /// from the panel's bottom left).
@@ -118,8 +215,11 @@ pub trait PanelWindow {
     fn show(&mut self, top_left: Option<(f64, f64)>);
     /// Order out and alpha 0.
     fn hide(&mut self);
-    /// Reload the rows, select one (None clears), lay out for their count.
+    /// Reload the rows, select one when there is one (Some(0) when the
+    /// rows are not empty), lay out for their count, and draw.
     fn show_rows(&mut self, rows: &[Candidate], selected: Option<usize>);
+    /// `move`: select the row and scroll it into view, no reload.
+    fn select(&mut self, row: usize);
 }
 
 /// Opens an app bundle, bringing it forward.
@@ -135,9 +235,8 @@ pub fn open_failed_line(path: &str, error: &str) -> String {
 /// The real [`AppOpener`]: `NSWorkspace.shared.openApplication(at:
 /// configuration:)` with `activates` true, as Swift calls it. The call
 /// returns at once; the completion handler, on a queue of Launch Services'
-/// choosing, writes [`open_failed_line`] with the error's localized
-/// description to stderr, where Swift's os.Logger writes it at error level
-/// (os.Logger itself is the shell's).
+/// choosing, logs [`open_failed_line`] with the error's localized
+/// description at error level, category Panel, both values public.
 #[cfg(target_os = "macos")]
 pub struct WorkspaceOpener;
 
@@ -153,7 +252,9 @@ impl AppOpener for WorkspaceOpener {
         let done = block2::RcBlock::new(move |_app: *mut NSRunningApplication, error: *mut NSError| {
             // SAFETY: Launch Services hands the handler a valid NSError or nil.
             if let Some(error) = unsafe { error.as_ref() } {
-                eprintln!("{}", open_failed_line(&owned, &error.localizedDescription().to_string()));
+                let line = open_failed_line(&owned, &error.localizedDescription().to_string());
+                crate::platform::logger::Logger::new(super::app::BUNDLE_ID, LOG_CATEGORY)
+                    .log_public(crate::platform::logger::Level::Error, &line);
             }
         });
         NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(&url, &config, Some(&done));
@@ -256,7 +357,7 @@ impl<W: PanelWindow, O: AppOpener, D: Defaults> LauncherController<W, O, D> {
         let current = self.selected.map_or(-1, |s| s as i64);
         let row = (current + by).clamp(0, self.results.len() as i64 - 1) as usize;
         self.selected = Some(row);
-        self.window.show_rows(&self.results, self.selected);
+        self.window.select(row);
     }
 
     fn open_selected(&mut self, now: f64) {
@@ -331,6 +432,9 @@ mod tests {
         fn show_rows(&mut self, rows: &[Candidate], selected: Option<usize>) {
             self.calls.push(format!("rows {} {selected:?}", rows.len()));
         }
+        fn select(&mut self, row: usize) {
+            self.calls.push(format!("select {row}"));
+        }
     }
     #[test]
     fn a_failed_open_is_logged_as_swift_logs_it() {
@@ -404,7 +508,8 @@ mod tests {
         assert!(p.defaults.0.contains_key("LauncherUses"), "the use is saved before the app opens");
         assert_eq!(
             p.window().calls,
-            ["show Some((360.0, 822.0))", "rows 3 Some(0)", "rows 3 Some(0)", "rows 3 Some(1)", "rows 3 Some(2)", "rows 3 Some(2)", "hide"]
+            ["show Some((360.0, 822.0))", "rows 3 Some(0)", "select 0", "select 1", "select 2", "select 2", "hide"],
+            "a move selects and scrolls, with no reload"
         );
     }
 
@@ -453,5 +558,48 @@ mod tests {
         }]);
         assert_eq!(running_label(&idx, "/Applications/Mail.app"), "Running");
         assert_eq!(running_label(&idx, "/Applications/Maps.app"), "");
+    }
+
+    #[test]
+    fn the_window_is_built_with_swifts_values() {
+        assert_eq!(STYLE_MASK, 0x8080);
+        assert_eq!(COLLECTION_BEHAVIOR, 0x149);
+        assert_eq!(LEVEL, 8);
+        assert_eq!(COLUMN_WIDTH, 734.0);
+        let cell = cell_frames();
+        assert_eq!(cell.image, Rect::new(10.0, 6.0, 32.0, 32.0));
+        assert_eq!(cell.name, Rect::new(54.0, 12.0, 550.0, 20.0));
+        assert_eq!(cell.state, Rect::new(614.0, 13.0, 100.0, 18.0));
+        assert_eq!(cell.state.max_x(), COLUMN_WIDTH - 20.0, "the label ends 20 points inside the column");
+    }
+
+    #[test]
+    fn the_timing_lines_read_as_swifts() {
+        assert_eq!(shown_line(0.00123), "shown in 1.2 ms after the hotkey handler began");
+        assert_eq!(keystroke_line(0.0175, 3), "keystroke to results drawn: 17.5 ms (3 rows)");
+        // printf's "%.1f" on an exact tie keeps the even digit.
+        assert_eq!(format_ms(0.25), "0.2");
+        assert_eq!(format_ms(0.75), "0.8");
+        assert_eq!(format_ms(12.0), "12.0");
+    }
+
+    #[test]
+    fn the_field_editor_commands_map_to_keys() {
+        assert_eq!(key_for_selector("moveDown:"), Key::Down);
+        assert_eq!(key_for_selector("moveUp:"), Key::Up);
+        assert_eq!(key_for_selector("insertNewline:"), Key::Return);
+        assert_eq!(key_for_selector("cancelOperation:"), Key::Escape);
+        assert_eq!(key_for_selector("insertTab:"), Key::Other);
+    }
+
+    #[test]
+    fn the_preload_reads_only_uncached_icons_and_fills_only_missing_ones() {
+        let idx = index();
+        let want = icons_to_preload(idx.candidates(), |p| p.ends_with("/Maps.app"));
+        assert_eq!(want, ["/Applications/Mail.app", "/Applications/Messages.app", "/Applications/Safari.app"]);
+        let mut cache = HashMap::from([("/Applications/Mail.app".to_string(), "shown")]);
+        fill_missing(&mut cache, vec![("/Applications/Mail.app".into(), "preloaded"), ("/Applications/Safari.app".into(), "preloaded")]);
+        assert_eq!(cache["/Applications/Mail.app"], "shown", "a row's own icon is kept");
+        assert_eq!(cache["/Applications/Safari.app"], "preloaded");
     }
 }

@@ -13,9 +13,9 @@
 //! `GetApplicationEventTarget()` with a C callback given the center as
 //! unretained user data, `GetEventParameter` for the `EventHotKeyID`,
 //! `RegisterEventHotKey`, `UnregisterEventHotKey`, `RemoveEventHandler`) is
-//! macOS interface code and is deferred to the Launcher's shell. That shell
-//! must keep the Swift rule the handler depends on: the center outlives its
-//! handler, so dropping it removes the handler and releases every chord.
+//! `platform::carbon::CarbonEvents` (macOS), which keeps the Swift rule the
+//! handler depends on: the center outlives its handler, so dropping it
+//! removes the handler and releases every chord.
 //!
 //! One change of form: Swift's `fire` runs the action itself; here the
 //! action is a value the caller runs, as in the HUD's hotkeys port.
@@ -254,8 +254,8 @@ mod tests {
         // The Swift test binds Control-Option-Shift-Command-F19 (kVK_F19 is
         // 80) through Carbon itself; here the same call reaches the fake,
         // which accepts it. Whether Carbon really accepts the chord is a
-        // property of the deferred Carbon implementation and is tested only
-        // once that exists, on macOS; a refusal's handling is pinned below.
+        // property of Carbon itself, tested through `platform::carbon` on
+        // macOS only; a refusal's handling is pinned below.
         let target = Fake::default();
         let mut center = HotKeyCenter::new(target.clone());
         let mods = 0x0100 | 0x0200 | 0x0800 | 0x1000;
