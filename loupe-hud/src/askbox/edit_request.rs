@@ -11,7 +11,7 @@
 //! helpers/LoupeHUD/Services/EditRequest.swift. Geometry is AppKit's, y up,
 //! in plain structs for `CGPoint`, `CGSize` and `CGRect`.
 
-use crate::procs::json_int;
+use crate::procs::{json_decoder_input, json_int};
 use crate::sessions::swift_has_suffix;
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
@@ -52,9 +52,12 @@ fn int(obj: &serde_json::Map<String, Value>, key: &str) -> Option<i64> {
 }
 
 /// The request in `data`. The version is read first, so a request of a newer
-/// version is reported as such even when its other fields changed.
+/// version is reported as such even when its other fields changed. The file
+/// may be UTF-8, UTF-16 or UTF-32, with or without a BOM, as `JSONDecoder`
+/// reads it ([`json_decoder_input`]).
 pub fn parse(data: &[u8]) -> Result<EditRequest, Failure> {
-    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(data) else { return Err(Failure::Malformed) };
+    let Some(data) = json_decoder_input(data) else { return Err(Failure::Malformed) };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&data) else { return Err(Failure::Malformed) };
     let Some(version) = int(&obj, "version") else { return Err(Failure::Malformed) };
     if version != CURRENT_VERSION {
         return Err(Failure::UnknownVersion(version));
@@ -178,6 +181,24 @@ mod tests {
                 remote: true
             })
         );
+    }
+
+    /// `JSONDecoder` finds a UTF-16 or UTF-32 file, and a BOM, by itself.
+    #[test]
+    fn a_request_in_utf16_or_utf32_or_with_a_bom_is_read_as_jsondecoder_reads_it() {
+        let text = r#"{"version":1,"pane_id":7,"file":"/tmp/café.edit.md","shown":"café.edit.md","remote":false}"#;
+        let want = parse(text.as_bytes()).unwrap();
+        assert_eq!(want.file, "/tmp/café.edit.md");
+        let utf16_le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf16_be_bom: Vec<u8> = "\u{feff}".encode_utf16().chain(text.encode_utf16()).flat_map(u16::to_be_bytes).collect();
+        let utf32_be: Vec<u8> = text.chars().flat_map(|c| (c as u32).to_be_bytes()).collect();
+        let utf8_bom = [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat();
+        for data in [utf16_le, utf16_be_bom, utf32_be, utf8_bom] {
+            assert_eq!(parse(&data), Ok(want.clone()));
+        }
+        // A lone surrogate makes the whole file unreadable.
+        let lone: Vec<u8> = [0x7B, 0x22, 0xD800, 0x22, 0x3A, 0x31, 0x7D].iter().flat_map(|u: &u16| u.to_le_bytes()).collect();
+        assert_eq!(parse(&lone), Err(Failure::Malformed));
     }
 
     /// A version LoupeHUD does not know is reported as such, even when its

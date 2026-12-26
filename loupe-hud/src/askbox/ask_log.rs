@@ -11,16 +11,17 @@
 //! spaces of indent, `"key" : value`, "/" escaped as "\/".
 //!
 //! Kept from Swift: `.iso8601` writes whole seconds, so a fraction of a
-//! second is dropped on the way to the file, and reads only whole seconds,
-//! so a date written with a fraction is refused and with it the whole log.
-//!
-//! Not verified against Foundation: how its pretty printer writes an empty
-//! array (written here as `[]`), and the letter case of a `\u` escape.
-//! Both read back the same.
+//! second is dropped on the way to the file. It reads what Foundation 6.2
+//! (macOS 26) reads, a fraction and several forms of zone among them
+//! ([`decode_iso8601`]). The pretty printer writes an empty array as `[`,
+//! two newlines, the indent and `]`, and a control character with no short
+//! escape as `\u00` and two lowercase hexadecimal digits (swift-foundation's
+//! `JSONWriter`). The file may be UTF-16 or UTF-32, as `JSONDecoder` finds
+//! ([`crate::procs::json_decoder_input`]).
 
 use super::ask_box::Outcome;
-use crate::procs::json_int;
-use crate::procs::snapshot::parse_iso8601;
+use crate::procs::snapshot::days_from_civil;
+use crate::procs::{json_decoder_input, json_int};
 use crate::sessions::filing::civil_from_days;
 use serde_json::Value;
 
@@ -181,7 +182,8 @@ impl AskLog {
     /// Keys it does not know are ignored. As in the earlier slices, an id
     /// written as a float with an integer value is read as that integer.
     pub fn decode(data: &[u8]) -> Option<AskLog> {
-        let Ok(Value::Object(top)) = serde_json::from_slice::<Value>(data) else { return None };
+        let data = json_decoder_input(data)?;
+        let Ok(Value::Object(top)) = serde_json::from_slice::<Value>(&data) else { return None };
         let Value::Array(list) = top.get("entries")? else { return None };
         let mut entries = Vec::with_capacity(list.len());
         for v in list {
@@ -196,7 +198,7 @@ impl AskLog {
             };
             entries.push(Entry {
                 id: json_int(e.get("id")?)?,
-                asked_at: parse_whole_seconds(e.get("askedAt")?.as_str()?)?,
+                asked_at: decode_iso8601(e.get("askedAt")?.as_str()?)?,
                 question: string("question")?,
                 in_front: optional("inFront")?,
                 state: State::from_raw(e.get("state")?.as_str()?)?,
@@ -211,7 +213,9 @@ impl AskLog {
     pub fn encoded(&self) -> String {
         let mut out = String::from("{\n  \"entries\" : ");
         if self.entries.is_empty() {
-            out += "[]";
+            // JSONWriter opens every array with a newline and closes it
+            // with a newline and the indent, with nothing between.
+            out += "[\n\n  ]";
         } else {
             out += "[\n";
             for (n, e) in self.entries.iter().enumerate() {
@@ -255,12 +259,146 @@ pub fn format_whole_seconds(t: f64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// `.iso8601` decoding: `.withInternetDateTime` without fractional seconds.
-fn parse_whole_seconds(s: &str) -> Option<f64> {
-    if s.contains('.') {
+/// `JSONDecoder`'s `.iso8601` date: `Date.ISO8601FormatStyle().parse`, as
+/// swift-foundation 6.2 (macOS 26) writes it, in seconds since 1970.
+///
+/// - Date: year, "-", month, "-", day, each of 1 to 10 digits, within
+///   1..<144684, 1...12 and 1...31; then "T".
+/// - Time: hour, minute and second of 1 or 2 digits, within 0...24, 0...59
+///   and 0...60, joined by ":". A second of 60 is read as 59. An hour of 24
+///   is allowed only as 24:00:00, and is the next day's midnight.
+/// - An optional fraction: "." and 1 to 9 digits (10 or more fail).
+/// - Zone, required: "Z" or "z"; "GMT" or "UTC" in any case, alone or
+///   followed by an offset; or "+" or "-" and an offset. An offset is hours
+///   of 1 or 2 digits (0...24), then optionally minutes (an optional ":" and
+///   1 or 2 digits, 0...59), then optionally seconds (an optional ":" and 1
+///   or 2 digits, 0...60, 60 read as 59). It must be within 18 hours.
+/// - Anything after the zone is ignored.
+///
+/// The day is not checked against its month: `Calendar.date(from:)` is
+/// lenient, so April 31 is May 1, as here. Not reproduced: the Gregorian
+/// calendar's switch from the Julian before October 15, 1582; dates here
+/// are proleptic Gregorian. No file this program writes holds such a date.
+pub(crate) fn decode_iso8601(s: &str) -> Option<f64> {
+    struct It<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl It<'_> {
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.i).copied()
+        }
+        fn next(&mut self) -> Option<u8> {
+            let c = self.peek()?;
+            self.i += 1;
+            Some(c)
+        }
+        fn expect(&mut self, c: u8) -> Option<()> {
+            (self.next()? == c).then_some(())
+        }
+        /// `digits(maxDigits:)`: up to `max` digits (never more than 10),
+        /// at least one; the value and how many digits it had.
+        fn digits(&mut self, max: usize) -> Option<(i64, u32)> {
+            let (mut v, mut n) = (0i64, 0u32);
+            while let Some(c) = self.peek().filter(u8::is_ascii_digit) {
+                v = v * 10 + i64::from(c - b'0');
+                self.i += 1;
+                n += 1;
+                if n as usize >= max.min(10) {
+                    break;
+                }
+            }
+            (n > 0).then_some((v, n))
+        }
+        fn within(&mut self, max: usize, range: std::ops::Range<i64>) -> Option<i64> {
+            let (v, _) = self.digits(max)?;
+            range.contains(&v).then_some(v)
+        }
+        fn letter(&mut self, c: u8) -> bool {
+            self.next().is_some_and(|n| n.eq_ignore_ascii_case(&c))
+        }
+    }
+    let mut it = It { b: s.as_bytes(), i: 0 };
+    if s.is_empty() {
         return None;
     }
-    parse_iso8601(s)
+    let year = it.within(10, 1..144_684)?;
+    it.expect(b'-')?;
+    let month = it.within(10, 1..13)?;
+    it.expect(b'-')?;
+    let day = it.within(10, 1..32)?;
+    it.expect(b'T')?;
+    let hour = it.within(2, 0..25)?;
+    it.expect(b':')?;
+    let minute = it.within(2, 0..60)?;
+    it.expect(b':')?;
+    let second = it.within(2, 0..61)?.min(59);
+    let mut nanosecond = 0;
+    if it.peek() == Some(b'.') {
+        it.next();
+        let (v, n) = it.digits(10)?;
+        if n > 9 {
+            return None;
+        }
+        nanosecond = v * 10i64.pow(9 - n);
+    }
+    if hour == 24 && (minute != 0 || second != 0 || nanosecond != 0) {
+        return None;
+    }
+    let offset = match it.next()? {
+        b'Z' | b'z' => 0,
+        first => {
+            let named = match first {
+                b'G' | b'g' => it.letter(b'M') && it.letter(b'T'),
+                b'U' | b'u' => it.letter(b'T') && it.letter(b'C'),
+                _ => false,
+            };
+            let sign = match (named, first) {
+                (true, _) => match it.peek() {
+                    Some(b'+') => Some(1),
+                    Some(b'-') => Some(-1),
+                    _ => None,
+                },
+                (false, b'+') => Some(1),
+                (false, b'-') => Some(-1),
+                _ => return None,
+            };
+            match sign {
+                None => 0,
+                Some(sign) => {
+                    if named {
+                        it.next();
+                    }
+                    let hours = it.within(2, 0..25)?;
+                    let mut total = hours * 3600;
+                    let more = match it.peek() {
+                        Some(b':') => {
+                            it.next();
+                            true
+                        }
+                        Some(c) => c.is_ascii_digit(),
+                        None => false,
+                    };
+                    if more {
+                        total += it.within(2, 0..60)? * 60;
+                        if it.peek() == Some(b':') {
+                            it.next();
+                        }
+                        if it.peek().is_some_and(|c| c.is_ascii_digit()) {
+                            total += it.within(2, 0..61)?.min(59);
+                        }
+                    }
+                    if total > 18 * 3600 {
+                        return None;
+                    }
+                    sign * total
+                }
+            }
+        }
+    };
+    let days = days_from_civil(year, month, 1) + day - 1;
+    let whole = days * 86_400 + hour * 3600 + minute * 60 + second - offset;
+    Some(whole as f64 + nanosecond as f64 / 1e9)
 }
 
 #[cfg(test)]
@@ -359,19 +497,94 @@ mod tests {
              {\n      \"askedAt\" : \"1970-01-01T00:00:00Z\",\n      \"id\" : 2,\n      \"question\" : \"next\",\n      \
              \"state\" : \"sending\",\n      \"text\" : \"\"\n    }\n  ]\n}"
         );
-        assert_eq!(AskLog::new().encoded(), "{\n  \"entries\" : []\n}");
+        assert_eq!(AskLog::new().encoded(), "{\n  \"entries\" : [\n\n  ]\n}");
         assert_eq!(AskLog::decode(AskLog::new().encoded().as_bytes()), Some(AskLog::new()));
     }
 
     #[test]
-    fn a_fraction_of_a_second_is_dropped_on_writing_and_refused_on_reading() {
+    fn a_fraction_of_a_second_is_dropped_on_writing_and_read_back_whole() {
         let mut log = AskLog::new();
         log.add("q", 1_800_000_000.75);
         let back = AskLog::decode(log.encoded().as_bytes()).unwrap();
         assert_eq!(back.entries()[0].asked_at, 1_800_000_000.0);
         assert_eq!(format_whole_seconds(-0.5), "1969-12-31T23:59:59Z");
+        // Foundation 6.2 reads a fraction, whatever the style says.
         let fraction = r#"{"entries":[{"askedAt":"2027-01-15T08:00:00.5Z","id":1,"question":"q","state":"sending","text":""}]}"#;
-        assert_eq!(AskLog::decode(fraction.as_bytes()), None);
+        assert_eq!(AskLog::decode(fraction.as_bytes()).unwrap().entries()[0].asked_at, 1_800_000_000.5);
+    }
+
+    /// The forms `Date.ISO8601FormatStyle().parse` takes, read as swift-foundation 6.2 reads them.
+    #[test]
+    fn dates_are_read_as_foundation_reads_iso8601() {
+        let t = 1_800_000_000.0; // 2027-01-15T08:00:00Z
+        for (text, want) in [
+            ("2027-01-15T08:00:00Z", t),
+            ("2027-01-15T08:00:00z", t),
+            ("2027-01-15T08:00:00.25Z", t + 0.25),
+            ("2027-01-15T08:00:00.123456789Z", t + 0.123456789),
+            ("2027-01-15T09:00:00+01:00", t),
+            ("2027-01-15T09:00:00+0100", t),
+            ("2027-01-15T09:00:00+01", t),
+            ("2027-01-15T09:00:00+1", t),
+            ("2027-01-15T07:30:00-00:30", t),
+            ("2027-01-15T09:00:30+01:00:30", t),
+            ("2027-01-15T09:00:30+010030", t),
+            ("2027-01-15T08:00:00GMT", t),
+            ("2027-01-15T08:00:00utc", t),
+            ("2027-01-15T09:00:00GMT+01:00", t),
+            ("2027-01-15T07:00:00UTC-1", t),
+            ("2027-01-15T08:00:00GMTjunk", t),
+            ("2027-01-15T08:00:00Z and more", t),
+            ("2027-1-15T8:0:0Z", t),
+            ("02027-01-15T08:00:00Z", t),
+            ("2027-01-15T08:00:60Z", t + 59.0),
+            ("2027-01-14T24:00:00Z", t - 8.0 * 3600.0),
+            ("2027-02-29T00:00:00Z", 1_803_859_200.0), // March 1
+            ("2027-01-15T08:00:00+18:00", t - 18.0 * 3600.0),
+        ] {
+            assert_eq!(decode_iso8601(text), Some(want), "{text}");
+        }
+        for text in [
+            "",
+            "2027-01-15T08:00:00",
+            "2027-01-15 08:00:00Z",
+            "2027-01-15t08:00:00Z",
+            "2027-13-15T08:00:00Z",
+            "2027-01-32T08:00:00Z",
+            "0000-01-15T08:00:00Z",
+            "2027-01-15T25:00:00Z",
+            "2027-01-15T24:00:01Z",
+            "2027-01-15T08:60:00Z",
+            "2027-01-15T08:00:61Z",
+            "2027-01-15T08:00:00.Z",
+            "2027-01-15T08:00:00.1234567890Z",
+            "2027-01-15T08:00:00+",
+            "2027-01-15T08:00:00+01:",
+            "2027-01-15T08:00:00+18:01",
+            "2027-01-15T08:00:00+25",
+            "2027-01-15T08:00:00GMX",
+            "2027-01-15T08:00:00EST",
+        ] {
+            assert_eq!(decode_iso8601(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_control_character_is_escaped_in_lowercase_hexadecimal() {
+        let mut log = AskLog::new();
+        log.add("a\u{1f}b\u{1}c\u{7f}\n\t\u{8}\u{c}\r", 0.0);
+        let text = log.encoded();
+        assert!(text.contains(r#""question" : "a\u001fb\u0001c"#), "{text}");
+        assert!(text.contains("c\u{7f}\\n\\t\\b\\f\\r\""), "{text}");
+        assert_eq!(AskLog::decode(text.as_bytes()), Some(log));
+    }
+
+    #[test]
+    fn a_log_in_utf16_is_read() {
+        let mut log = AskLog::new();
+        log.add("caf\u{e9}", 1_800_000_000.0);
+        let utf16: Vec<u8> = log.encoded().encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(AskLog::decode(&utf16), Some(log));
     }
 
     #[test]
