@@ -15,8 +15,8 @@
 //! macOS interface code (the Remote Control agent's launchctl, files, ps and
 //! its UserDefaults read; the menu bar enforcer lookup through libproc). The
 //! menu bar restrictor's logic is here over a framework trait; its
-//! MenuBarClientCore binding is left to the app shell, so menu bar hiding
-//! does nothing yet in a running HUD. The cover's windows, event tap, IOKit
+//! MenuBarClientCore binding is `platform/menu_bar.rs` and its driver the
+//! status item shell (slice D1). The cover's windows, event tap, IOKit
 //! assertions, monitors, observers and LocalAuthentication are the real
 //! [`screen_cover::CoverSystem`] in `ui/cover.rs` over `platform/cover.rs`
 //! (slice V6).

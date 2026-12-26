@@ -49,6 +49,7 @@ use crate::platform::key_monitors;
 use crate::platform::logger::{Level, Logger};
 use crate::platform::main_thread;
 use crate::platform::timers::RunLoopTimer;
+use crate::system::menu_bar_hiding::MenuBarHiding;
 use crate::platform::workspace::{AppKitWorkspace, WorkspaceFrontApp};
 use crate::procs::classifier::ClassifiedWorker;
 use crate::procs::gate::{GateRunner, SystemGate};
@@ -852,14 +853,85 @@ fn toggle_panel(mtm: MainThreadMarker) {
 
 // MARK: - Menu bar hiding
 
-/// `menuBarHiding.toggleReveal()`. The hiding itself (the restrictor of
-/// macOS 27's allow-list) was deferred with slice S7, so hiding is never
-/// available here and, as in Swift when it is not, a reveal does nothing.
-fn reveal_menu_bar_items() {
-    if let Some(false) = with_shell(|s| s.hiding.is_available) {
-        logger(status_items::MENU_BAR_LOG_CATEGORY)
-            .log_public(Level::Info, "menu bar items: hiding is not available, nothing to reveal");
+thread_local! {
+    /// `menuBarHiding`. Swift makes it with the app delegate, which
+    /// resolves MenuBarClientCore at launch; here it is made on first use,
+    /// which is the chevron's making at launch.
+    static HIDING: RefCell<Option<MenuBarHiding>> = const { RefCell::new(None) };
+    /// Set by `onChange` while the state machine runs: `showChevron` reads
+    /// the machine, so the chevron is redrawn once the call returns.
+    static HIDING_CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `MenuBarHiding()`: the real restrictor over MenuBarClientCore, the
+/// standard defaults, the main bundle's identifier and the run loop's
+/// timers.
+fn make_hiding(mtm: MainThreadMarker) -> MenuBarHiding {
+    use crate::system::menu_bar_hiding as mbh;
+    // The restrictor's answers arrive on the main queue. One for a machine
+    // that is gone is dropped, which invalidates a grant.
+    let deliver: mbh::Deliver = Arc::new(|ticket, answer: mbh::SentAnswer| {
+        let answer: mbh::Answer = answer.map(|r| r as Box<dyn mbh::MenuBarRestriction>);
+        drive_hiding(move |h| h.answered(ticket, answer));
+    });
+    let restrictor = mbh::AssessmentModeRestrictor::new(
+        crate::platform::menu_bar::ClientCore::resolve(),
+        Arc::new(main_thread::DispatchMain),
+        deliver,
+        Box::new(mbh::menu_bar_agent_pid),
+    );
+    let clock = crate::platform::timers::RunLoopClock::new(mtm, Rc::new(|w| drive_hiding(move |h| h.wake(w))));
+    let bundle = objc2_foundation::NSBundle::mainBundle()
+        .bundleIdentifier()
+        .map(|b| b.to_string())
+        .unwrap_or_else(|| mbh::DEFAULT_OWN_BUNDLE_IDENTIFIER.to_string());
+    let mut h = MenuBarHiding::new(
+        Box::new(restrictor),
+        Box::new(crate::platform::defaults::UserDefaults::standard()),
+        &bundle,
+        Box::new(clock),
+    );
+    // `onChange = { showChevron() }`.
+    h.on_change = Some(Box::new(|| HIDING_CHANGED.with(|c| c.set(true))));
+    h
+}
+
+/// What the menu item and the chevron read of the machine now.
+fn hiding_snapshot(h: &MenuBarHiding) -> Hiding {
+    Hiding {
+        is_available: h.is_available(),
+        is_on: h.is_on(),
+        is_remembered: h.is_remembered(),
+        is_revealed: h.is_revealed(),
+        last_error: h.last_error().map(str::to_string),
     }
+}
+
+/// Runs `f` on `menuBarHiding` (made if need be), then keeps the menu's
+/// copy of its state and, when `onChange` fired, redraws the chevron. Never
+/// called inside `with_shell`.
+fn drive_hiding(f: impl FnOnce(&mut MenuBarHiding)) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let snapshot = HIDING.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let h = slot.get_or_insert_with(|| make_hiding(mtm));
+        f(h);
+        hiding_snapshot(h)
+    });
+    let changed = HIDING_CHANGED.with(|c| c.replace(false));
+    with_shell(|s| {
+        s.hiding = snapshot;
+        if changed {
+            if let Some(item) = &s.chevron {
+                show_chevron(mtm, item, &s.hiding);
+            }
+        }
+    });
+}
+
+/// `menuBarHiding.toggleReveal()`: the chevron and Ctrl+Opt+Cmd+B.
+fn reveal_menu_bar_items() {
+    drive_hiding(|h| h.toggle_reveal());
 }
 
 /// `showChevron`.
@@ -989,8 +1061,8 @@ fn menu_action(mtm: MainThreadMarker, tag: isize) {
             close_orphan(mtm, w);
         }
         Action::ToggleScreenCover => super::cover::toggle(),
-        // Disabled while hiding is unavailable, which it always is here.
-        Action::ToggleMenuBarHiding => {}
+        // `menuBarHiding.toggle()`; the item is disabled while unavailable.
+        Action::ToggleMenuBarHiding => drive_hiding(|h| h.toggle()),
     }
 }
 
@@ -1171,6 +1243,8 @@ impl LaunchSteps for Launch {
 
     fn make_chevron(&mut self) {
         let mtm = self.mtm;
+        // The machine, so the chevron reads whether hiding is available.
+        drive_hiding(|_| {});
         with_shell(|s| {
             let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
             item.setAutosaveName(Some(&NSString::from_str(status_items::CHEVRON_AUTOSAVE_NAME)));
@@ -1185,10 +1259,10 @@ impl LaunchSteps for Launch {
         });
     }
 
-    /// `menuBarHiding.restore()`: hiding is unavailable here (its
-    /// restrictor was deferred with slice S7), so there is nothing to
-    /// restore and the chevron stays hidden.
-    fn restore_menu_bar_hiding(&mut self) {}
+    /// `menuBarHiding.restore()`: hide, unless Ben turned it off.
+    fn restore_menu_bar_hiding(&mut self) {
+        drive_hiding(|h| h.restore());
+    }
 
     fn register_panel_hotkey(&mut self) {
         with_shell(|s| {
@@ -1395,8 +1469,13 @@ impl TearDown for Down {
         });
     }
 
-    /// No hiding is ever held here.
-    fn release_menu_bar_hiding(&mut self) {}
+    /// `menuBarHiding.release()`: at quit, keep the setting for the next
+    /// launch. A machine never made holds nothing, so none is made here.
+    fn release_menu_bar_hiding(&mut self) {
+        if HIDING.with(|h| h.borrow().is_some()) {
+            drive_hiding(|h| h.release());
+        }
+    }
 }
 
 fn new_shell(mtm: MainThreadMarker, lights: Option<Retained<super::Target>>) -> Shell {
@@ -1428,8 +1507,8 @@ fn new_shell(mtm: MainThreadMarker, lights: Option<Retained<super::Target>>) -> 
         vault_fallback: None,
         ingest: Arc::new(Mutex::new(crate::vault::ingest::IngestSnapshot::default())),
         ingest_timer: None,
-        // Hiding itself waits for slice S7 (never available); the stored
-        // choice is read now, as `isRemembered` reads it.
+        // Until the chevron makes the machine: the stored choice, as
+        // `isRemembered` reads it.
         hiding: Hiding {
             is_remembered: crate::system::menu_bar_hiding::is_remembered(
                 &crate::platform::defaults::UserDefaults::standard(),

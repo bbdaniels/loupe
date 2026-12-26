@@ -18,6 +18,8 @@
 //! - [`carbon`]: `HotKeyCenter`'s Carbon calls.
 //! - [`key_monitors`]: `HotkeyService`'s two NSEvent keyDown monitors.
 //! - [`timers`]: the menu bar's NSTimers.
+//! - [`menu_bar`]: MenuBarClientCore's assessment mode classes, resolved
+//!   at run time, for the menu bar restrictor (slice D1).
 //! - [`vault_watch`]: `VaultProjectService`'s FSEvents stream and its 60 s
 //!   fallback timer.
 //! - [`launcher`]: the Launcher's app index sources (the Spotlight query,
@@ -53,6 +55,7 @@ pub mod launch;
 pub mod launcher;
 pub mod logger;
 pub mod main_thread;
+pub mod menu_bar;
 pub mod projects;
 pub mod selftest;
 pub mod timers;

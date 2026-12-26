@@ -20,16 +20,16 @@
 //! enforcer lookup by process name ([`first_pid_named`], and on macOS
 //! [`menu_bar_agent_pid`] through libproc).
 //!
-//! Deferred: the restrictor's [`AssessmentFramework`], which `dlopen`s
+//! The restrictor's [`AssessmentFramework`], which `dlopen`s
 //! `/System/Library/PrivateFrameworks/MenuBarClientCore.framework/MenuBarClientCore`
 //! (`RTLD_NOW | RTLD_LOCAL`), resolves `MBAssessmentModeConfiguration`
 //! (`initWithAllowedSystemItems:allowedBundleIdentifiers:`, an NSArray of
 //! NSNumber and an NSArray of NSString) and `MBAssessmentModeAssertion`
 //! (`init`, `activateWithConfiguration:completionHandler:` with an escaping
-//! `(NSError?)` block, `invalidate`) and calls them through objc2 and block2.
-//! It is private Objective-C interface code with no Linux route. The real
-//! timers (a one-shot and a repeating `Timer` on the main run loop, common
-//! modes) are the app shell's run loop; see [`MenuBarClock`].
+//! `(NSError?)` block, `invalidate`), is `platform/menu_bar.rs` (slice D1).
+//! The real timers (a one-shot and a repeating `Timer` on the main run
+//! loop, common modes) are `platform/timers.rs`'s [`MenuBarClock`], and the
+//! driver that owns the machine is the status item shell, `ui/shell.rs`.
 //!
 //! Swift answers a request through a completion closure that holds `self`
 //! weakly and runs on the main queue. Here the restrictor is handed a
@@ -439,8 +439,7 @@ pub type Deliver = std::sync::Arc<dyn Fn(Ticket, SentAnswer) + Send + Sync>;
 
 /// The real restrictor's logic over the framework: Swift's
 /// `AssessmentModeRestrictor`, less the Objective-C calls, which are its
-/// [`AssessmentFramework`]. The real framework binding (deferred, see the
-/// module doc) is the one piece left; the race, the main-queue hops, the
+/// [`AssessmentFramework`] (on macOS, `platform/menu_bar.rs`). The race, the main-queue hops, the
 /// invalidation on a refusal or a timeout and the held handle are here.
 pub struct AssessmentModeRestrictor<F: AssessmentFramework> {
     framework: F,
