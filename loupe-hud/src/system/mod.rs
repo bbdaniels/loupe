@@ -15,10 +15,11 @@
 //! macOS interface code (the Remote Control agent's launchctl, files, ps and
 //! its UserDefaults read; the menu bar enforcer lookup through libproc). The
 //! menu bar restrictor's logic is here over a framework trait; its
-//! MenuBarClientCore binding, the NSEvent monitors, the cover's windows,
-//! event tap, IOKit assertions and LocalAuthentication are left to the app
-//! shell, so as built the cover, the hotkeys and menu bar hiding do nothing
-//! yet in a running HUD.
+//! MenuBarClientCore binding is left to the app shell, so menu bar hiding
+//! does nothing yet in a running HUD. The cover's windows, event tap, IOKit
+//! assertions, monitors, observers and LocalAuthentication are the real
+//! [`screen_cover::CoverSystem`] in `ui/cover.rs` over `platform/cover.rs`
+//! (slice V6).
 
 pub mod hotkeys;
 pub mod launch;

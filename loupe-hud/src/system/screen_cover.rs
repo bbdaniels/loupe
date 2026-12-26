@@ -9,8 +9,8 @@
 //! and global monitors' decisions, the event mask, the timings and the
 //! settings. Every effect goes through [`CoverSystem`].
 //!
-//! Deferred, as macOS interface code with no Linux route: the real
-//! [`CoverSystem`], which is the `CoverWindow`s (borderless, at
+//! The real [`CoverSystem`] is macOS interface code, in `ui/cover.rs`
+//! over `platform/cover.rs` (slice V6): it is the `CoverWindow`s (borderless, at
 //! `CGShieldingWindowLevel()` or `.statusBar`, all spaces, fade in 0.30 s
 //! and out 0.25 s, never `close()`d), the SwiftUI cover view, the
 //! `CGEvent.tapCreate` session tap on its own run-loop thread, the NSEvent

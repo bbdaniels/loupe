@@ -310,11 +310,10 @@ define_class!(
             self.show_popover(&content, sender);
         }
 
-        /// `screenCoverService.cover()`: the cover's windows, event tap and
-        /// LAContext are not ported, so the lock beeps, as the menu's does.
+        /// `screenCoverService.cover()`.
         #[unsafe(method(coverClicked:))]
         fn cover_clicked(&self, _sender: Option<&AnyObject>) {
-            objc2_app_kit::NSBeep();
+            super::cover::cover();
         }
 
         #[unsafe(method(resumeClicked:))]

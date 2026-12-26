@@ -152,6 +152,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSTextContainer",
     "NSSegmentedControl",
     "NSSound",
+    # The screen cover (ui/cover.rs): the hidden cursor and the fades.
+    "NSCursor",
+    "NSAnimationContext",
 ] }
 # The hidden claude.ai web view (platform/claude_web.rs).
 objc2-web-kit = { version = "0.3", default-features = false, features = [
@@ -188,6 +191,9 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "CAMediaTimingFunction",
     "CAFrameRateRange",
     "CATransaction",
+    # The screen cover's glow and fallback gem glyph (ui/cover.rs).
+    "CAGradientLayer",
+    "CATextLayer",
 ] }
 objc2-core-text = { version = "0.3", default-features = false, features = [
     "std",

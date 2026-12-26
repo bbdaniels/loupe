@@ -608,6 +608,10 @@ struct Shell {
     /// service was started on (`watch_vault`).
     vault_watch: Option<crate::platform::vault_watch::VaultStream>,
     vault_fallback: Option<crate::platform::vault_watch::MainQueueTimer>,
+    /// `appState.vaultIngestService`'s last snapshot, for the Vault tab, and
+    /// its 30 s poll (`start_ingest`).
+    ingest: Arc<Mutex<crate::vault::ingest::IngestSnapshot>>,
+    ingest_timer: Option<RunLoopTimer>,
     hiding: Hiding,
 }
 
@@ -930,9 +934,7 @@ fn present_context_menu(mtm: MainThreadMarker, sessions: Vec<SessionMenuEntry>) 
             sessions: &sessions,
             report: &report,
             now: crate::procs::now(),
-            // The screen cover's windows are not ported (S7 deferred them):
-            // the screen is never covered here.
-            is_covered: false,
+            is_covered: super::cover::is_covered(),
             hiding: &s.hiding,
         });
         s.sessions = sessions;
@@ -987,8 +989,7 @@ fn menu_action(mtm: MainThreadMarker, tag: isize) {
             let Some(Some(w)) = with_shell(|s| s.orphans.get(i).cloned()) else { return };
             close_orphan(mtm, w);
         }
-        // The cover's windows, event tap and LAContext are not ported.
-        Action::ToggleScreenCover => beep(),
+        Action::ToggleScreenCover => super::cover::toggle(),
         // Disabled while hiding is unavailable, which it always is here.
         Action::ToggleMenuBarHiding => {}
     }
@@ -1112,6 +1113,8 @@ impl LaunchSteps for Launch {
             process_table: Arc::new(|| SystemControl::new().process_table()),
             loupe_launch: Arc::new(loupe_launch),
         });
+        // `ScreenCoverService(agents: agentsService)`.
+        super::cover::install(mtm, agents.clone());
         let session = AskSession::new(gate, Arc::new(SystemClock));
         let opener = agents.clone();
         let ask_session = session.clone();
@@ -1235,13 +1238,17 @@ impl launch::SetupSteps for AppSetup {
 
     /// `vaultProjectService.start(vaultPath:)` on the vault the app opens
     /// (`VaultManager.loadVaultSettings`): read from the app's defaults, the
-    /// folder scanned off the main thread and the result swapped in. The
-    /// vault watch and the ingest poll are the vault slice's.
+    /// folder scanned off the main thread and the result swapped in; and
+    /// `vaultIngestService.start(vaultPath:)`, its first refresh now and one
+    /// every 30 s, each scanned off the main thread.
     fn start_vault_services(&mut self) {
         let Some(projects) = with_shell(|s| s.projects.clone()) else { return };
         let path = crate::vault::access::current_vault_path(&crate::platform::defaults::UserDefaults::standard(), |p| {
             Path::new(p).is_dir()
         });
+        if let Some(mtm) = MainThreadMarker::new() {
+            start_ingest(mtm, path.clone());
+        }
         std::thread::spawn(move || {
             let mut fresh = VaultProjectService::shared_locator();
             fresh.start(path.clone().map(std::path::PathBuf::from));
@@ -1332,12 +1339,40 @@ fn loupe_launch() -> Option<(i32, f64)> {
     Some((app.processIdentifier(), launched))
 }
 
+/// `VaultIngestService.start`: one refresh now and one every
+/// [`INGEST_POLL_INTERVAL`] seconds, replacing any earlier timer. Each scan
+/// runs on its own thread and the last to finish wins, as Swift's detached
+/// tasks do.
+fn start_ingest(mtm: MainThreadMarker, vault: Option<String>) {
+    let Some(snapshot) = with_shell(|s| s.ingest.clone()) else { return };
+    let refresh = move || {
+        let (snapshot, vault) = (snapshot.clone(), vault.clone());
+        std::thread::spawn(move || {
+            let fresh = crate::vault::ingest::refresh(
+                vault.as_deref().map(Path::new),
+                &crate::procs::home_dir(),
+                crate::vault::now(),
+            );
+            *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+        });
+    };
+    refresh();
+    let timer = RunLoopTimer::repeating(mtm, INGEST_POLL_INTERVAL, None, refresh);
+    if let Some(Some(old)) = with_shell(|s| s.ingest_timer.replace(timer)) {
+        old.cancel();
+    }
+}
+
+/// `VaultIngestService.pollInterval`.
+const INGEST_POLL_INTERVAL: f64 = 30.0;
+
 /// `tearDown`.
 struct Down;
 
 impl TearDown for Down {
-    /// The screen is never covered here (the cover is not ported).
-    fn force_uncover(&mut self) {}
+    fn force_uncover(&mut self) {
+        super::cover::force_uncover();
+    }
 
     fn unregister_hotkeys(&mut self) {
         with_shell(|s| {
@@ -1378,6 +1413,8 @@ fn new_shell(mtm: MainThreadMarker, lights: Option<Retained<super::Target>>) -> 
         history: None,
         vault_watch: None,
         vault_fallback: None,
+        ingest: Arc::new(Mutex::new(crate::vault::ingest::IngestSnapshot::default())),
+        ingest_timer: None,
         // Hiding itself waits for slice S7 (never available); the stored
         // choice is read now, as `isRemembered` reads it.
         hiding: Hiding {

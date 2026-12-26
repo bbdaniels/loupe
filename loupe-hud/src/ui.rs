@@ -33,6 +33,7 @@ use objc2_foundation::{
 use crate::lights::{self, DotColor, TabLight};
 
 mod ask;
+mod cover;
 mod dancing_text;
 mod editor;
 mod header;
@@ -421,6 +422,11 @@ pub fn selftest(path: &Path) -> i32 {
         .chain(editor::selftest_lines(mtm))
         .chain(ask::selftest_lines(mtm))
     {
+        println!("{line}");
+    }
+    // The V6 screen cover's views, built off screen: no window is ordered,
+    // no event tap installed and no authentication asked for.
+    for line in cover::selftest_lines(mtm) {
         println!("{line}");
     }
     println!("selftest done in {} ms", started.elapsed().as_millis());

@@ -1,8 +1,9 @@
 //! What the vault's workers leave behind (VaultIngestService.swift): each
 //! session's ingest status from the projects' `Sessions.md` ledgers, and
 //! the last vault sync from `~/Library/Logs/obsidian-sync.log`. Read only.
-//! The Swift service polls every 30 seconds on a timer; that loop belongs
-//! to the panel and is not ported here. `refresh` is the one pass it runs.
+//! The Swift service polls every 30 seconds on a timer; that loop is the
+//! app shell's (`ui/shell.rs`, `start_ingest`). `refresh` is the one pass
+//! it runs.
 
 use std::collections::HashMap;
 use std::path::Path;

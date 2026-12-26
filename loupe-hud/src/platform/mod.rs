@@ -26,7 +26,9 @@
 //!   It uses only launcher types and the stateless helpers, so it can move
 //!   into the Launcher's own binary; the frecency store's `Defaults` is
 //!   [`defaults`].
-//! - [`cover`]: the screen cover's sleep assertion and screen lock read.
+//! - [`cover`]: the screen cover's sleep assertion, screen lock read,
+//!   shield level, event tap and its thread, `LAContext`, NSEvent monitors
+//!   and notification observers (slices S7 and V6).
 //! - [`claude_web`]: the hidden claude.ai web view.
 //! - [`launch`]: the header's launch path (`launchClaudeSession`'s ssh,
 //!   WezTerm tab, pre-trust and failure alert), slice V3.
