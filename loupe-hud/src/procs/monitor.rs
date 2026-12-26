@@ -16,7 +16,6 @@
 
 use super::classifier::{ClassifiedWorker, ClaudeProcessReport, ProcRow, ProcessTable};
 use super::snapshot::{self, run};
-use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// What closing reaches on the machine.
@@ -115,12 +114,10 @@ pub fn resolve_claude(home: &str, is_executable: impl Fn(&str) -> bool) -> Strin
     paths.into_iter().find(|p| is_executable(p)).unwrap_or_else(|| "claude".into())
 }
 
-/// `FileManager.isExecutableFile(atPath:)`: `access(path, X_OK) == 0` for a
-/// file that is not a folder.
+/// `FileManager.isExecutableFile(atPath:)`: `access(path, X_OK) == 0`. A
+/// searchable folder passes too, as it does in Foundation, so a folder at a
+/// candidate path is chosen and its launch fails, as in Swift.
 pub fn is_executable_file(path: &str) -> bool {
-    if Path::new(path).is_dir() {
-        return false;
-    }
     let Ok(c) = std::ffi::CString::new(path) else { return false };
     unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
 }
@@ -130,6 +127,32 @@ pub fn is_executable_file(path: &str) -> bool {
 pub fn termination_status(status: std::process::ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
     status.code().or_else(|| status.signal()).unwrap_or(-1)
+}
+
+/// `AgentsService.runCapture`: runs a program to its end with stdout and
+/// stderr on one pipe, so the two interleave as written, and gives its exit
+/// status and the first 20 000 bytes of output ("" when they are not UTF-8;
+/// -1 and "launch failed: …" when it cannot start). stdin is inherited.
+pub fn run_capture(program: &str, args: &[&str]) -> (i32, String) {
+    let launched = std::io::pipe().and_then(|(mut reader, writer)| {
+        let mut cmd = Command::new(program);
+        cmd.args(args).stdin(Stdio::inherit()).stdout(writer.try_clone()?).stderr(writer);
+        let child = cmd.spawn()?;
+        // The Command holds the pipe's write ends; drop it so the read ends
+        // when the child closes its own.
+        drop(cmd);
+        let mut bytes = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut reader, &mut bytes);
+        Ok((child, bytes))
+    });
+    match launched {
+        Ok((mut child, mut bytes)) => {
+            let status = child.wait().map(termination_status).unwrap_or(-1);
+            bytes.truncate(20_000);
+            (status, String::from_utf8(bytes).unwrap_or_default())
+        }
+        Err(e) => (-1, format!("launch failed: {e}")),
+    }
 }
 
 /// The real machine: ps, libc `kill`, the `claude` CLI, the system clock.
@@ -163,29 +186,14 @@ impl ProcessControl for SystemControl {
     }
 
     /// `AgentsService.stopAndWait`: `claude stop <short>` (through
-    /// `/usr/bin/env` when `claude` is a bare name), output capped at 20 000
-    /// bytes and "" when not UTF-8. Swift reads stdout and stderr through one
-    /// pipe, so the two interleave; here stdout comes first, then stderr.
-    /// `close` reads only the status.
+    /// `/usr/bin/env` when `claude` is a bare name), as [`run_capture`] runs
+    /// it. `close` reads only the status.
     fn claude_stop(&self, short: &str) -> (i32, String) {
         let claude = resolve_claude(&self.home, is_executable_file);
-        let mut cmd = if claude.starts_with('/') {
-            let mut c = Command::new(&claude);
-            c.args(["stop", short]);
-            c
+        if claude.starts_with('/') {
+            run_capture(&claude, &["stop", short])
         } else {
-            let mut c = Command::new("/usr/bin/env");
-            c.args([claude.as_str(), "stop", short]);
-            c
-        };
-        match cmd.stdin(Stdio::inherit()).output() {
-            Ok(out) => {
-                let mut bytes = out.stdout;
-                bytes.extend(out.stderr);
-                bytes.truncate(20_000);
-                (termination_status(out.status), String::from_utf8(bytes).unwrap_or_default())
-            }
-            Err(e) => (-1, format!("launch failed: {e}")),
+            run_capture("/usr/bin/env", &[claude.as_str(), "stop", short])
         }
     }
 
@@ -327,5 +335,31 @@ mod tests {
         assert_eq!(resolve_claude("/h", |p| p == "/opt/homebrew/bin/claude"), "/opt/homebrew/bin/claude");
         assert_eq!(resolve_claude("/h", |_| true), "/h/.local/bin/claude");
         assert_eq!(resolve_claude("/h", |_| false), "claude");
+    }
+
+    #[test]
+    fn a_searchable_folder_counts_as_executable_as_in_foundation() {
+        let dir = std::env::temp_dir().join(format!("loupe-hud-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("claude")).unwrap();
+        std::fs::write(dir.join("plain"), b"").unwrap();
+        let (folder, plain) = (dir.join("claude"), dir.join("plain"));
+        let (f, p) = (is_executable_file(folder.to_str().unwrap()), is_executable_file(plain.to_str().unwrap()));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(f, "a folder with its search bit set passes access(X_OK)");
+        assert!(!p, "a file without an execute bit does not");
+    }
+
+    #[test]
+    fn captured_output_interleaves_stdout_and_stderr_as_written() {
+        let (code, out) = run_capture("/bin/sh", &["-c", "echo one; echo two >&2; echo three; exit 3"]);
+        assert_eq!((code, out.as_str()), (3, "one\ntwo\nthree\n"));
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_gives_minus_one() {
+        let (code, out) = run_capture("/nonexistent/claude", &["stop", "x"]);
+        assert_eq!(code, -1);
+        assert!(out.starts_with("launch failed: "), "{out}");
     }
 }

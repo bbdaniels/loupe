@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// What one scan reads from the machine.
 pub trait SnapshotSource {
@@ -69,8 +70,7 @@ pub fn transcript_slug(cwd: &str) -> String {
 /// `~/.claude/projects/<slug of cwd>/<sessionId>.jsonl`, with cwd and session
 /// id falling back to the roster's. The name is the trimmed `name` when not
 /// empty, else the first 60 characters of `intent`, else the short id.
-/// (Swift counts those 60 as grapheme clusters, here as Unicode scalars; the
-/// two differ only for combined characters.)
+/// Characters are grapheme clusters, as Swift's `Character` is.
 pub fn read_job(src: &dyn SnapshotSource, claude_dir: &Path, short: &str, roster: &DaemonRoster) -> Option<JobRecord> {
     let url = jobs_dir(claude_dir).join(short).join("state.json");
     let data = src.read(&url)?;
@@ -93,7 +93,7 @@ pub fn read_job(src: &dyn SnapshotSource, claude_dir: &Path, short: &str, roster
     let name = string("name")
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty())
-        .or_else(|| string("intent").map(|i| i.chars().take(60).collect()))
+        .or_else(|| string("intent").map(|i| i.graphemes(true).take(60).collect()))
         .unwrap_or_else(|| short.to_string());
     Some(JobRecord {
         short: short.to_string(),
@@ -255,8 +255,11 @@ impl SnapshotSource for SystemSource {
         std::fs::read(path).ok()
     }
 
+    /// `FileManager.attributesOfItem(atPath:)[.modificationDate]`, which does
+    /// not follow a final symbolic link: a symlinked transcript or state.json
+    /// is dated by the link itself, so `lstat`, not `stat`.
     fn mtime(&self, path: &Path) -> Option<f64> {
-        let m = std::fs::metadata(path).ok()?.modified().ok()?;
+        let m = std::fs::symlink_metadata(path).ok()?.modified().ok()?;
         Some(match m.duration_since(std::time::UNIX_EPOCH) {
             Ok(d) => d.as_secs_f64(),
             Err(e) => -e.duration().as_secs_f64(),
@@ -429,5 +432,39 @@ mod tests {
     #[test]
     fn the_slug_replaces_slashes_and_dots() {
         assert_eq!(transcript_slug("/Users/u/Projects/a.b"), "-Users-u-Projects-a-b");
+    }
+
+    #[test]
+    fn a_symlinked_file_is_dated_by_the_link_and_not_its_target() {
+        let dir = std::env::temp_dir().join(format!("loupe-hud-mtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.jsonl");
+        let link = dir.join("link.jsonl");
+        let f = std::fs::File::create(&target).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000)).unwrap();
+        drop(f);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (t, l) = (SystemSource.mtime(&target).unwrap(), SystemSource.mtime(&link).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(t, 1_000.0);
+        assert!(l > NOW - 400.0 * 86_400.0, "the link's own date, not the target's: {l}");
+    }
+
+    #[test]
+    fn the_intent_is_cut_at_sixty_characters_as_a_person_sees_them() {
+        // 59 letters, then a family emoji (one character of five scalars
+        // joined by zero width joiners), then more: the cut keeps the whole
+        // emoji, as Swift's `prefix(60)` on Characters does.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let intent = format!("{}{family}tail", "a".repeat(59));
+        let mut fake = Fake::default();
+        let dir = Path::new("/c");
+        fake.files.insert(
+            jobs_dir(dir).join("s1").join("state.json"),
+            serde_json::to_vec(&serde_json::json!({ "intent": intent })).unwrap(),
+        );
+        let j = read_job(&fake, dir, "s1", &DaemonRoster::default()).unwrap();
+        assert_eq!(j.name, format!("{}{family}", "a".repeat(59)));
     }
 }

@@ -27,7 +27,7 @@
 //! entries naming the same pid wins, the order of ended jobs updated at the
 //! same instant) the Rust result is the first by key.
 
-use super::{is_hex_digit, json_int, json_str, last_path_component};
+use super::{is_hex_digit, json_int, json_str, last_path_component, swift_string_cmp};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -653,11 +653,10 @@ pub fn classify(
     });
     report.recently_ended = ended;
 
-    // Swift compares the lowercased names as Swift strings (by Unicode
-    // canonical ordering); here by scalar value. The two agree on ASCII.
+    // By the lowercased names as Swift strings compare, then by root pid.
     report.workers.sort_by(|a, b| {
         let (pa, pb) = (a.project().to_lowercase(), b.project().to_lowercase());
-        pa.cmp(&pb).then(a.root_pid.cmp(&b.root_pid))
+        swift_string_cmp(&pa, &pb).then(a.root_pid.cmp(&b.root_pid))
     });
     report
 }

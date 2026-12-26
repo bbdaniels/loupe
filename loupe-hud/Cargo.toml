@@ -11,6 +11,10 @@ serde_json = "1"
 # kill (signals and the liveness check), access (is the claude binary
 # executable), and the parent watch's kqueue on macOS and pidfd on Linux.
 libc.workspace = true
+# Swift String semantics: `prefix(60)` counts grapheme clusters, and `<`
+# compares the NFC forms.
+unicode-segmentation.workspace = true
+unicode-normalization.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

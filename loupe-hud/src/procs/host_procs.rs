@@ -116,7 +116,8 @@ pub const PROCS_TIMEOUT: Duration = Duration::from_secs(20);
 /// The `reap` timeout.
 pub const REAP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `obj["ok"] as? Bool == true`.
+/// `obj["ok"] as? Bool == true`. A JSON boolean only: NSNumber's bridging
+/// of the number 1 to `true` is left out, as [`super::json_int`] explains.
 fn ok_true(obj: &serde_json::Map<String, Value>) -> bool {
     obj.get("ok").and_then(Value::as_bool) == Some(true)
 }

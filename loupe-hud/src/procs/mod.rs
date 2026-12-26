@@ -28,6 +28,8 @@ pub mod permission_report;
 pub mod snapshot;
 
 use serde_json::Value;
+use std::cmp::Ordering;
+use unicode_normalization::UnicodeNormalization;
 
 /// A JSON value read the way Foundation's `JSONSerialization` result answers
 /// `as? Int`: an integer, or a float with an exact integer value, that fits
@@ -59,6 +61,14 @@ pub(crate) fn json_f64(v: &Value) -> Option<f64> {
 /// `as? String`.
 pub(crate) fn json_str(v: &Value) -> Option<&str> {
     v.as_str()
+}
+
+/// Swift's `String` `<` and `==`: canonically equivalent strings are equal,
+/// and the order is that of the Unicode scalars of the NFC forms. A name
+/// spelled with a combining accent (as a macOS file name can be) sorts
+/// where its precomposed form does.
+pub(crate) fn swift_string_cmp(a: &str, b: &str) -> Ordering {
+    a.nfc().cmp(b.nfc())
 }
 
 /// The home folder, as `NSHomeDirectory()` and
@@ -106,6 +116,14 @@ mod tests {
         assert_eq!(json_int(&serde_json::json!(15674.0)), Some(15674));
         assert_eq!(json_int(&serde_json::json!(1.5)), None);
         assert_eq!(json_int(&serde_json::json!("12")), None);
+    }
+
+    #[test]
+    fn strings_compare_as_swift_does_by_their_canonical_forms() {
+        // "e" with a combining acute accent is "é" (U+00E9), which comes after "f".
+        assert_eq!(swift_string_cmp("e\u{301}", "\u{e9}"), Ordering::Equal);
+        assert_eq!(swift_string_cmp("e\u{301}", "f"), Ordering::Greater);
+        assert_eq!(swift_string_cmp("alpha", "beta"), Ordering::Less);
     }
 
     #[test]
