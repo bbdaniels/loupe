@@ -865,6 +865,8 @@ pub(crate) fn load_built_in_fonts(font_info: &mut Vec<ParsedFont>) -> anyhow::Re
         &[font!("../../assets/fonts/NotoColorEmoji.ttf")],
         #[cfg(any(test, feature = "vendor-nerd-font-symbols"))]
         &[font!("../../assets/fonts/SymbolsNerdFontMono-Regular.ttf")],
+        #[cfg(feature = "font-programs")]
+        &[font!("../../assets/fonts/LoupeCharts.ttf")],
     ];
     for bundle in built_ins {
         for (data, name) in bundle.iter() {

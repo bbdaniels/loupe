@@ -23,6 +23,8 @@ use wezterm_term::UnicodeVersion;
 mod background;
 mod bell;
 mod cell;
+#[cfg(feature = "font-programs")]
+pub mod chart;
 mod color;
 mod config;
 mod daemon;

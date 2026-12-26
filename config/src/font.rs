@@ -613,6 +613,15 @@ impl TextStyle {
         // Add symbols that many people end up using via patched fonts
         font.push(FontAttributes::new_fallback("Symbols Nerd Font Mono"));
 
+        // Draws a chart from a run of codepoints; see chart.rs.
+        // It has no use for OpenType features, and HarfBuzz 11.2.1 leaks the
+        // copy of the feature list it makes for a font program on every call.
+        #[cfg(feature = "font-programs")]
+        font.push(FontAttributes {
+            harfbuzz_features: Some(vec![]),
+            ..FontAttributes::new_fallback("Loupe Charts")
+        });
+
         font
     }
 }

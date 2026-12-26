@@ -11,7 +11,9 @@ publish = false
 default = []
 # Compile HarfBuzz's WebAssembly shaper, so a font carrying a `Wasm` table is
 # shaped by its own program. Needs the WebAssembly Micro Runtime: set WAMR_DIR
-# to a prefix holding include/wasm_export.h and lib/libiwasm.a.
+# to a prefix holding include/wasm_export.h and lib/libiwasm.a. Build it with
+# WAMR_DISABLE_HW_BOUND_CHECK=1: by default it installs signal handlers and runs
+# only on the thread that started it.
 font-programs = []
 
 [dependencies]

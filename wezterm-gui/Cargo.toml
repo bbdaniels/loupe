@@ -23,6 +23,9 @@ vendored-fonts = [
   "vendor-roboto-font",
   "vendor-noto-emoji-font"
 ]
+# Draw charts from text with a font that carries a program. Needs WAMR_DIR;
+# see deps/harfbuzz/Cargo.toml.
+font-programs = ["wezterm-font/font-programs"]
 dhat-heap = ["dhat"]    # if you are doing heap profiling
 dhat-ad-hoc = ["dhat"]  # if you are doing ad hoc profiling
 

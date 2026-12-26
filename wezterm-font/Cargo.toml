@@ -12,6 +12,9 @@ vendor-jetbrains = []
 vendor-roboto = []
 vendor-noto-emoji = []
 vendor-nerd-font-symbols = []
+# Shape a font that carries a program with that program, and load Loupe Charts,
+# which draws a chart from text. Needs WAMR_DIR; see deps/harfbuzz/Cargo.toml.
+font-programs = ["config/font-programs", "harfbuzz/font-programs"]
 
 [dependencies]
 anyhow.workspace = true

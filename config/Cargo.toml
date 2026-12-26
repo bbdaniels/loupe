@@ -12,6 +12,8 @@ env_logger.workspace = true
 
 [features]
 distro-defaults = []
+# The encoder for charts drawn from text, and Loupe Charts in the fallback list.
+font-programs = []
 
 [dependencies]
 anyhow.workspace = true

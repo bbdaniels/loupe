@@ -1130,3 +1130,128 @@ impl FontConfiguration {
         self.inner.match_style(config, attrs)
     }
 }
+
+#[cfg(test)]
+mod chart_font {
+    use super::*;
+
+    const DPI: usize = 144;
+
+    /// Load the default font the way the gui does, with its fallbacks.
+    fn default_font() -> (FontConfiguration, Rc<LoadedFont>) {
+        let fonts = FontConfiguration::new(Some(ConfigHandle::default_config()), DPI).unwrap();
+        let font = fonts.default_font().unwrap();
+        (fonts, font)
+    }
+
+    fn families(font: &LoadedFont) -> Vec<String> {
+        font.clone_handles()
+            .iter()
+            .map(|h| h.names().family.clone())
+            .collect()
+    }
+
+    #[cfg(not(feature = "font-programs"))]
+    #[test]
+    fn not_loaded_without_the_feature() {
+        let (_fonts, font) = default_font();
+        let families = families(&font);
+        eprintln!("{families:?}");
+        assert!(families.iter().any(|f| f == "Symbols Nerd Font Mono"));
+        assert!(!families.iter().any(|f| f == "Loupe Charts"));
+        assert!(!FontDatabase::with_built_in()
+            .unwrap()
+            .list_available()
+            .iter()
+            .any(|f| f.names().family == "Loupe Charts"));
+    }
+
+    #[cfg(feature = "font-programs")]
+    mod with_the_feature {
+        use super::*;
+        use config::chart::encode;
+
+        fn shape(font: &LoadedFont, text: &str) -> Vec<GlyphInfo> {
+            font.blocking_shape(text, None, Direction::LeftToRight, None, None)
+                .unwrap()
+        }
+
+        /// Shape a chart, check everything that holds for any chart, and
+        /// return the level (0 to 63) of the bar drawn for each point.
+        fn levels(font: &LoadedFont, values: &[i64]) -> Vec<u32> {
+            let cell = shape(font, "a")[0].x_advance;
+            let chart_idx = families(font)
+                .iter()
+                .position(|f| f == "Loupe Charts")
+                .unwrap();
+            let glyphs = shape(font, &encode(values));
+            assert_eq!(glyphs.len(), values.len());
+            glyphs
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    assert_eq!(g.font_idx, chart_idx);
+                    assert_eq!(g.cluster as usize, i * 4);
+                    assert_eq!(g.num_cells, 1);
+                    assert_eq!(g.x_advance, cell);
+                    // Glyphs 0 and 1 are .notdef and the dot of the cmap.
+                    g.glyph_pos.checked_sub(2).expect("a bar")
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_run_is_scaled_to_its_own_range() {
+            let (_fonts, font) = default_font();
+            let small = levels(&font, &[3, 5, 2, 8]);
+            let large = levels(&font, &[3, 5, 2, 800]);
+            eprintln!("[3, 5, 2, 8] -> {small:?}; [3, 5, 2, 800] -> {large:?}");
+            assert_eq!(small, [11, 32, 0, 63]);
+            assert_eq!(large, [0, 0, 0, 63]);
+        }
+
+        #[test]
+        fn the_whole_range_of_values_is_covered() {
+            let (_fonts, font) = default_font();
+            assert_eq!(levels(&font, &[0, 32767]), [0, 63]);
+        }
+
+        #[test]
+        fn a_run_without_a_range_is_drawn_at_the_middle() {
+            let (_fonts, font) = default_font();
+            assert_eq!(levels(&font, &[7, 7, 7]), [32, 32, 32]);
+            assert_eq!(levels(&font, &[0]), [32]);
+            assert_eq!(levels(&font, &[32767]), [32]);
+        }
+
+        #[test]
+        fn text_around_a_chart_keeps_its_font() {
+            let (_fonts, font) = default_font();
+            let glyphs = shape(&font, &format!("a{}b", encode(&[1, 2, 3])));
+            let bars: Vec<_> = glyphs.iter().map(|g| (g.font_idx, g.glyph_pos)).collect();
+            let idx = bars[1].0;
+            assert_eq!((bars[0].0, bars[4].0), (0, 0));
+            assert_ne!(idx, 0);
+            assert_eq!(bars[1..4], [(idx, 2), (idx, 34), (idx, 65)]);
+        }
+
+        #[test]
+        fn bars_stay_inside_the_cell() {
+            let (_fonts, font) = default_font();
+            let metrics = font.metrics();
+            let ascent = metrics.cell_height.get() + metrics.descender.get();
+            let glyphs = shape(&font, &encode(&[0, 63]));
+            let mut heights = vec![];
+            for g in &glyphs {
+                let bar = font.rasterize_glyph(g.glyph_pos, g.font_idx).unwrap();
+                assert!(bar.width > 0 && bar.bearing_x.get() >= 0.);
+                assert!(bar.bearing_x.get() + bar.width as f64 <= metrics.cell_width.get());
+                assert!(bar.bearing_y.get() <= ascent);
+                assert!(bar.height as f64 <= bar.bearing_y.get().ceil());
+                heights.push(bar.height);
+            }
+            eprintln!("bar heights {heights:?} px, room above the baseline {ascent}");
+            assert!(heights[0] < heights[1]);
+        }
+    }
+}
