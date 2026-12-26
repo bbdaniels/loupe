@@ -32,12 +32,16 @@ use objc2_foundation::{
 
 use crate::lights::{self, DotColor, TabLight};
 
+mod ask;
 mod dancing_text;
+mod editor;
 mod header;
 mod katex;
 mod markdown;
+mod note;
 mod projects;
 mod shell;
+mod today;
 
 pub struct Ivars {
     path: PathBuf,
@@ -408,6 +412,15 @@ pub fn selftest(path: &Path) -> i32 {
     }
     // The V4 Projects tab, its rows, lines and new project sheet, off screen.
     for line in projects::selftest_lines(mtm) {
+        println!("{line}");
+    }
+    // The V5 Today tab, note window, inline editor and Ask tab, off screen.
+    for line in today::selftest_lines(mtm)
+        .into_iter()
+        .chain(note::selftest_lines(mtm))
+        .chain(editor::selftest_lines(mtm))
+        .chain(ask::selftest_lines(mtm))
+    {
         println!("{line}");
     }
     println!("selftest done in {} ms", started.elapsed().as_millis());

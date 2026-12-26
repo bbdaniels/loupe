@@ -143,6 +143,15 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSPopUpButton",
     "NSFontManager",
     "NSSecureTextField",
+    # The Today tab, the note windows, the inline editor and the Ask tab
+    # (ui/today.rs, ui/note.rs, ui/editor.rs, ui/ask.rs): the text views,
+    # their measure, the edit and preview switch and the beep.
+    "NSTextView",
+    "NSTextStorage",
+    "NSLayoutManager",
+    "NSTextContainer",
+    "NSSegmentedControl",
+    "NSSound",
 ] }
 # The hidden claude.ai web view (platform/claude_web.rs).
 objc2-web-kit = { version = "0.3", default-features = false, features = [

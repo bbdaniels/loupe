@@ -51,6 +51,11 @@ mod markdown;
 // tested functions; `ui/projects.rs` builds its views.
 #[allow(dead_code)]
 mod projects;
+// Slice V5: the Today tab, the note windows, the inline editor and the Ask
+// tab as plain tested values; `ui/today.rs`, `ui/note.rs`, `ui/editor.rs`
+// and `ui/ask.rs` build their views.
+#[allow(dead_code)]
+mod today;
 // The real macOS side of the service traits the slices above left to the
 // system (`platform/mod.rs` maps each file to the Swift it replaces);
 // nothing in the binary uses it but `--selftest-platform`.

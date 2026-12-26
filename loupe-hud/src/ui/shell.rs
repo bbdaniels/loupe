@@ -96,6 +96,13 @@ pub fn make_window(mtm: MainThreadMarker, s: &WindowSpec) -> Retained<NSPanel> {
         NSBackingStoreType::Buffered,
         s.defer,
     );
+    apply_spec(&panel, s);
+    panel
+}
+
+/// Every setting of `spec` but the content size, style and `defer:` the
+/// panel was made with (the inline editor's panel subclass is made apart).
+pub fn apply_spec(panel: &NSPanel, s: &WindowSpec) {
     unsafe { panel.setReleasedWhenClosed(s.released_when_closed) };
     panel.setLevel(s.level);
     panel.setFloatingPanel(s.floating_panel);
@@ -119,7 +126,6 @@ pub fn make_window(mtm: MainThreadMarker, s: &WindowSpec) -> Retained<NSPanel> {
     if let Some((w, h)) = s.min_size {
         panel.setMinSize(NSSize::new(w, h));
     }
-    panel
 }
 
 /// `HUDPanelController.createPanel`: the spec, the hud background and the
@@ -574,6 +580,8 @@ struct Shell {
     hotkeys: Option<Rc<RefCell<crate::system::hotkeys::HotkeyService<Hotkey>>>>,
     agents: Option<Arc<AgentsService>>,
     ask: Option<Arc<AskBoxWatch>>,
+    /// The session box's session, which the Ask tab reads and sends through.
+    ask_session: Option<Arc<AskSession>>,
     ask_panel: Option<Retained<NSPanel>>,
     dictation: DictationWatch,
     dictation_timer: Option<RunLoopTimer>,
@@ -662,11 +670,7 @@ define_class!(
                 list.iter().filter_map(|u| u.absoluteString()).map(|s| s.to_string()).collect();
             let (files, links) = urls::split(&all);
             if !files.is_empty() {
-                // The editor panels (EditorPanelManager) are slice V5.
-                logger("Editor").log_public(
-                    Level::Error,
-                    &format!("{} file(s) opened, but the editor panels are not ported yet", files.len()),
-                );
+                super::editor::open_urls(self.mtm(), &files);
             }
             if let Some(Some(agents)) = with_shell(|s| s.agents.clone()) {
                 for url in links {
@@ -806,14 +810,20 @@ fn toggle_panel(mtm: MainThreadMarker) {
                 gate_live: s.gate_live.clone(),
             }),
         };
+        let today_deps = super::today::TodayDeps { projects: s.projects.clone() };
+        let ask_deps = super::ask::AskDeps { session: s.ask_session.clone(), agents: s.agents.clone() };
         Some(spec::panel_to_show(&mut s.panel, || {
             // HUDContentView: the header, then the active tab's body, the
             // Projects tab first (VaultTabView). The probe's lights list is
             // still built, and owns the panel, but is no longer shown.
             super::build_with(mtm, &lights, |body| match services {
                 Some(services) => {
-                    let tab = super::projects::projects_view(mtm, projects_deps);
-                    super::header::panel_content(mtm, services, &tab)
+                    let bodies = super::header::TabBodies {
+                        projects: super::projects::projects_view(mtm, projects_deps),
+                        today: super::today::today_view(mtm, today_deps),
+                        ask: super::ask::ask_view(mtm, ask_deps),
+                    };
+                    super::header::panel_content(mtm, services, bodies)
                 }
                 None => body.retain(),
             })
@@ -1104,6 +1114,7 @@ impl LaunchSteps for Launch {
         });
         let session = AskSession::new(gate, Arc::new(SystemClock));
         let opener = agents.clone();
+        let ask_session = session.clone();
         let ask = Arc::new(AskBoxWatch::new(
             loupe,
             session,
@@ -1131,6 +1142,7 @@ impl LaunchSteps for Launch {
             s.dictation = DictationWatch::new(loupe);
             s.agents = Some(agents);
             s.ask = Some(ask);
+            s.ask_session = Some(ask_session);
             s.gate_live = Some(gate_live);
             s.usage = Some(usage);
             if !s.observing {
@@ -1241,10 +1253,16 @@ impl launch::SetupSteps for AppSetup {
         });
     }
 
-    // The daily note, the session history (its scan runs the titler, which
-    // calls claude, and the iMac mirror), Remote Control and the Touch ID
-    // unlock belong to their own slices and are not started here.
-    fn ensure_daily_note(&mut self) {}
+    /// `VaultManager.ensureDailyNote()` at launch: today's note made from
+    /// the template if missing, off the main thread.
+    fn ensure_daily_note(&mut self) {
+        let Some(projects) = with_shell(|s| s.projects.clone()) else { return };
+        super::today::ensure_daily_note(projects, crate::vault::now(), None);
+    }
+
+    // The session history (its scan runs the titler, which calls claude,
+    // and the iMac mirror), Remote Control and the Touch ID unlock belong
+    // to their own slices and are not started here.
     fn start_remote_control(&mut self) {}
 
     /// `sessionHistoryService.vaultProjects = vaultProjectService` and its
@@ -1344,6 +1362,7 @@ fn new_shell(mtm: MainThreadMarker, lights: Option<Retained<super::Target>>) -> 
         hotkeys: None,
         agents: None,
         ask: None,
+        ask_session: None,
         ask_panel: None,
         dictation: DictationWatch::new(None),
         dictation_timer: None,

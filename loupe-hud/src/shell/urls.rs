@@ -2,9 +2,8 @@
 //! `loupe` scheme name a live session (`AgentsService.open(sessionLink:)`);
 //! everything else is a file for the editor panels (Loupe's inline edit
 //! requests, `.loupeedit`).
-//!
-//! Deferred: the editor panels themselves (EditorPanelManager, slice V5).
-//! Until then the shell logs each file it is handed and opens none.
+//! The editor panels themselves (EditorPanelManager) are slice V5's
+//! `ui/editor.rs`, which the shell hands each file.
 
 /// `SessionLink.scheme`.
 pub const SESSION_LINK_SCHEME: &str = "loupe";

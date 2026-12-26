@@ -62,7 +62,7 @@ pub fn sync<R: Send, F: FnOnce(MainThreadMarker) -> R + Send>(f: F) -> R {
     }
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+pub type Job = Box<dyn FnOnce() + Send>;
 
 extern "C" fn run_job(ctx: *mut c_void) {
     let job = unsafe { Box::from_raw(ctx as *mut Job) };
@@ -76,6 +76,24 @@ extern "C" fn run_job(ctx: *mut c_void) {
 pub fn post(job: Job) {
     let ctx = Box::into_raw(Box::new(job)) as *mut c_void;
     unsafe { dispatch_async_f(main_queue(), ctx, run_job) };
+}
+
+/// `DispatchQueue.main.async` from the main thread, for a job that holds
+/// main thread objects (a view, a weak target): bound to the main thread
+/// so it may ride the queue, and unbound when it runs there.
+pub fn post_local(_mtm: objc2::MainThreadMarker, job: impl FnOnce() + 'static) {
+    /// A job made on the main thread and run (and so dropped) there only.
+    struct Bound(Box<dyn FnOnce()>);
+    // SAFETY: made on the main thread (the marker proves it) and only
+    // touched again by the main queue's job, which runs on the main thread
+    // and always runs, so the job is never used or dropped elsewhere.
+    unsafe impl Send for Bound {}
+    let bound = Bound(Box::new(job));
+    post(Box::new(move || {
+        assert!(objc2::MainThreadMarker::new().is_some(), "the main queue runs on the main thread");
+        let bound = bound;
+        (bound.0)()
+    }));
 }
 
 /// `DispatchQueue.main.asyncAfter(deadline: .now() + seconds)`.

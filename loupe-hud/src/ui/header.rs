@@ -5,8 +5,9 @@
 //! SessionDetailRow), UsagePopover and InfoPopover.
 //!
 //! The panel is header, divider at 0.5, then the active tab's body. The
-//! Projects body is VaultTabView (slice V4, [`super::projects`]); Today and
-//! Ask say they come with slice V5.
+//! Projects body is VaultTabView (slice V4, [`super::projects`]); the Today
+//! and Ask bodies are TodayTabView and AskTabView (slice V5,
+//! [`super::today`] and [`super::ask`]).
 //!
 //! Where SwiftUI draws what AppKit cannot draw alike, the nearest AppKit is
 //! used and the difference named where it is made (and listed as deferred
@@ -226,7 +227,7 @@ pub struct Ivars {
     tab_slots: RefCell<Vec<(FixedTab, Retained<NSBox>, Retained<NSButton>)>>,
     meter: RefCell<Option<Retained<NSStackView>>>,
     body: RefCell<Option<Retained<NSStackView>>>,
-    projects_body: RefCell<Option<Retained<NSView>>>,
+    bodies: RefCell<Option<TabBodies>>,
     sessions_view: RefCell<Option<Retained<NSStackView>>>,
     sessions_list: RefCell<Option<Retained<NSStackView>>>,
     search_field: RefCell<Option<Retained<NSTextField>>>,
@@ -419,7 +420,7 @@ impl HeaderTarget {
             tab_slots: RefCell::new(vec![]),
             meter: RefCell::new(None),
             body: RefCell::new(None),
-            projects_body: RefCell::new(None),
+            bodies: RefCell::new(None),
             sessions_view: RefCell::new(None),
             sessions_list: RefCell::new(None),
             search_field: RefCell::new(None),
@@ -497,21 +498,33 @@ impl HeaderTarget {
         let mtm = self.mtm();
         clear(&body);
         let view: Retained<NSView> = match self.ivars().active.get() {
-            FixedTab::Vault => match self.ivars().projects_body.borrow().clone() {
-                // VaultTabView's `onAppear`, each time the tab is shown.
+            // Each body's `onAppear`, each time its tab is shown. Only the
+            // selftest builds the header without the bodies.
+            FixedTab::Vault => match self.ivars().bodies.borrow().as_ref().map(|b| b.projects.clone()) {
                 Some(v) => {
                     super::projects::appeared();
                     v
                 }
-                // Only the selftest builds the header without the tab.
                 None => NSView::new(mtm),
             },
             FixedTab::History => {
                 let v = self.sessions_view();
                 Retained::into_super(v)
             }
-            FixedTab::Today => placeholder(mtm, "The Today tab comes with slice V5."),
-            FixedTab::Ask => placeholder(mtm, "The Ask tab comes with slice V5."),
+            FixedTab::Today => match self.ivars().bodies.borrow().as_ref().map(|b| b.today.clone()) {
+                Some(v) => {
+                    super::today::appeared();
+                    v
+                }
+                None => NSView::new(mtm),
+            },
+            FixedTab::Ask => match self.ivars().bodies.borrow().as_ref().map(|b| b.ask.clone()) {
+                Some(v) => {
+                    super::ask::appeared();
+                    v
+                }
+                None => NSView::new(mtm),
+            },
         };
         add(&body, &view);
         view.widthAnchor().constraintEqualToAnchor(&body.widthAnchor()).setActive(true);
@@ -876,11 +889,6 @@ fn header_bar(mtm: MainThreadMarker, target: &HeaderTarget, visible: &[FixedTab]
     lock.setToolTip(Some(&NSString::from_str(launch::COVER_TIP)));
     add(&row, &lock);
     row
-}
-
-fn placeholder(mtm: MainThreadMarker, text: &str) -> Retained<NSView> {
-    let l = label(mtm, text, &app_font(AppFont::Small, 1.0), &NSColor::secondaryLabelColor());
-    Retained::into_super(centered(mtm, &l))
 }
 
 pub(super) fn centered(mtm: MainThreadMarker, view: &NSView) -> Retained<NSStackView> {
@@ -1338,17 +1346,26 @@ fn info_popover_content(mtm: MainThreadMarker, target: &HeaderTarget, inp: &Info
 // MARK: - The panel's content
 
 /// The panel's content view: the header, its divider and the active tab's
-/// body. `projects` is the Projects body, [`super::projects::projects_view`].
-pub fn panel_content(mtm: MainThreadMarker, services: HeaderServices, projects: &NSView) -> Retained<NSView> {
+/// body. `bodies` are the tabs built by their own slices.
+pub fn panel_content(mtm: MainThreadMarker, services: HeaderServices, bodies: TabBodies) -> Retained<NSView> {
     let target = HeaderTarget::new(mtm, Some(services));
-    let root = build_root(mtm, &target, Some(projects), &current_tabs());
+    let root = build_root(mtm, &target, Some(bodies), &current_tabs());
     HEADER.with(|h| *h.borrow_mut() = Some(target));
     root
 }
 
-fn build_root(mtm: MainThreadMarker, target: &HeaderTarget, projects: Option<&NSView>, visible: &[FixedTab]) -> Retained<NSView> {
+/// The tab bodies built by their own slices: the Projects body
+/// ([`super::projects::projects_view`]), the Today body
+/// ([`super::today::today_view`]) and the Ask body ([`super::ask::ask_view`]).
+pub struct TabBodies {
+    pub projects: Retained<NSView>,
+    pub today: Retained<NSView>,
+    pub ask: Retained<NSView>,
+}
+
+fn build_root(mtm: MainThreadMarker, target: &HeaderTarget, bodies: Option<TabBodies>, visible: &[FixedTab]) -> Retained<NSView> {
     target.ivars().scale.set(scale_for_width(crate::header::scale::MIN_WIDTH.max(crate::header::scale::REFERENCE_WIDTH)));
-    *target.ivars().projects_body.borrow_mut() = projects.map(|p| p.retain());
+    *target.ivars().bodies.borrow_mut() = bodies;
     if let Some(first) = visible.first() {
         if !visible.contains(&target.ivars().active.get()) {
             target.ivars().active.set(*first);

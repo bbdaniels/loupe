@@ -187,7 +187,7 @@ pub fn inline_markdown(md: &str, font: &NSFont, color: &NSColor, look: LinkLook)
 }
 
 /// HighlightedMarkdownText's line spacing over the whole string.
-fn add_line_spacing(s: &NSMutableAttributedString, spacing: f64) {
+pub(super) fn add_line_spacing(s: &NSMutableAttributedString, spacing: f64) {
     let style = NSMutableParagraphStyle::new();
     style.setLineSpacing(spacing);
     unsafe { s.addAttribute_value_range(NSParagraphStyleAttributeName, &style, NSRange::new(0, s.length())) };

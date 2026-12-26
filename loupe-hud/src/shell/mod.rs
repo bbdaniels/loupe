@@ -26,8 +26,7 @@
 //!
 //! Deferred, each with its reason in the row's file: Release workflow (a
 //! GitHub workflow outside this crate), the build pipeline itself (the
-//! Swift helpers' xcodebuild; this crate is not installed), the editor
-//! panels for opened files (slice V5), and what SwiftUI draws that AppKit
+//! Swift helpers' xcodebuild; this crate is not installed) and what SwiftUI draws that AppKit
 //! draws differently. New Claude Session runs slice V3's launcher
 //! (`header::launch`).
 
