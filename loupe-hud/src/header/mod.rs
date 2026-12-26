@@ -13,6 +13,7 @@
 //! - [`launch`]: the launch path and the failure alert.
 //! - [`info`]: the info popover's checks and text.
 
+pub mod drag_area;
 pub mod info;
 pub mod launch;
 pub mod relative;

@@ -956,6 +956,75 @@ fn current_tabs() -> Vec<FixedTab> {
 // MARK: - The header row
 
 define_class!(
+    // The header row, which is also Swift's `WindowDragArea` behind it: a
+    // press that no control in front takes moves the panel, and a double
+    // click zooms it ([`crate::header::drag_area`]).
+    #[unsafe(super(NSStackView, NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudHeaderRow"]
+    struct HeaderRow;
+
+    impl HeaderRow {
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let Some(window) = self.window() else { return };
+            match crate::header::drag_area::press(event.clickCount()) {
+                crate::header::drag_area::Press::Zoom => window.performZoom(None),
+                crate::header::drag_area::Press::Drag => window.performWindowDragWithEvent(event),
+            }
+        }
+
+        /// The view hit when it or a view above it up to the row takes the
+        /// press; otherwise the row, as the drag area behind.
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+            hit.map(|hit| self.press_target(hit))
+        }
+    }
+);
+
+impl HeaderRow {
+    /// The view hit, or the row when nothing between them takes the press.
+    fn press_target(&self, hit: Retained<NSView>) -> Retained<NSView> {
+        let me: &NSView = self.as_ref();
+        let mut chain = vec![];
+        let mut at = Some(hit.clone());
+        while let Some(v) = at {
+            if std::ptr::eq(&*v, me) {
+                break;
+            }
+            chain.push(crate::header::drag_area::HitView {
+                is_control: v.isKindOfClass(objc2_app_kit::NSControl::class()),
+                has_gestures: !v.gestureRecognizers().is_empty(),
+                is_tab_press: v.isKindOfClass(TabPressView::class()),
+            });
+            at = unsafe { v.superview() };
+        }
+        if crate::header::drag_area::moves_window(&chain) {
+            me.retain()
+        } else {
+            hit
+        }
+    }
+
+    /// A horizontal stack, as [`stack`] makes one.
+    fn new(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
+        let this: Retained<Self> = unsafe { msg_send![Self::alloc(mtm), initWithFrame: NSRect::ZERO] };
+        let s: Retained<NSStackView> = Retained::into_super(this);
+        s.setOrientation(objc2_app_kit::NSUserInterfaceLayoutOrientation::Horizontal);
+        s.setAlignment(NSLayoutAttribute::CenterY);
+        s.setSpacing(spacing);
+        s
+    }
+}
+
+define_class!(
     // A tab slot's press: TabBar's `onTapGesture` and its
     // `DragGesture(minimumDistance: 6)`, laid over the slot's icon. A press
     // that moves 6 points is a drag that reorders; one that does not is a
@@ -1096,11 +1165,11 @@ fn fill_meter(mtm: MainThreadMarker, meter: &NSStackView, s: &UsageSnapshot, sca
 /// The header row: tabs (the flexible element), the meter, `>_`, info and
 /// lock, 8 apart, padded 14 by 2. Its tooltips are the HUD chip
 /// ([`super::hud_tip`]) but the meter's, which is `.help` in Swift; its
-/// empty space does not move the window (Swift's
-/// WindowDragArea; deferred).
+/// empty space moves the window ([`HeaderRow`], Swift's WindowDragArea).
 fn header_bar(mtm: MainThreadMarker, target: &HeaderTarget, visible: &[FixedTab], snapshot: &UsageSnapshot) -> Retained<NSStackView> {
     let scale = target.ivars().scale.get();
-    let row = stack(mtm, false, ITEM_SPACING);
+    // `.background(WindowDragArea())`: the row is the drag area.
+    let row = HeaderRow::new(mtm, ITEM_SPACING);
     row.setEdgeInsets(NSEdgeInsets { top: 2.0, left: 14.0, bottom: 2.0, right: 14.0 });
     row.setDistribution(NSStackViewDistribution::Fill);
 
@@ -1740,6 +1809,22 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         .filter(|(_, _, b)| b.subviews().iter().any(|v| v.isKindOfClass(TabPressView::class())))
         .count();
     lines.push(format!("tab strip: press views={pressed}"));
+    // The row laid out at the reference width and pressed at the middle of
+    // each item: only the empty space (the spacer) moves the window.
+    bar.setFrameSize(NSSize::new(420.0, 29.0));
+    bar.layoutSubtreeIfNeeded();
+    let moves: Vec<String> = bar
+        .arrangedSubviews()
+        .iter()
+        .map(|v| {
+            let f = v.frame();
+            let at = NSPoint::new(f.origin.x + f.size.width / 2.0, f.origin.y + f.size.height / 2.0);
+            let me: &NSView = bar.as_ref();
+            let hit = bar.hitTest(at);
+            (hit.is_some_and(|h| std::ptr::eq(&*h, me)) as u8).to_string()
+        })
+        .collect();
+    lines.push(format!("header drag area: moves the window by item=[{}]", moves.join(",")));
     let (list, ids) = sections_view(mtm, &target, &sample_rows(now), &HashMap::new(), &HashSet::new(), &HashSet::new(), &HashMap::new(), 1.0);
     lines.push(format!("sessions tab: rows={} text=\"{}\"", ids.len(), summary(&list)));
     let (search, _, _) = search_bar(mtm, &target, 1.0);
