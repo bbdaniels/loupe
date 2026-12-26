@@ -25,6 +25,19 @@ pub fn updated_scale(current: f64, width: f64) -> Option<f64> {
     ((new - current).abs() > 0.01).then_some(new)
 }
 
+/// What a new panel width asks of the views drawn at `scale` for `width`:
+/// a new scale (by [`updated_scale`]), and whether the text lays out again,
+/// which SwiftUI does at every change of width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Resize {
+    pub scale: Option<f64>,
+    pub reflow: bool,
+}
+
+pub fn resized(scale: f64, width: f64, new_width: f64) -> Resize {
+    Resize { scale: updated_scale(scale, new_width), reflow: new_width != width }
+}
+
 /// The app fonts: family, base size and whether semibold or medium.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AppFont {
@@ -93,6 +106,17 @@ mod tests {
     fn the_scale_changes_only_by_more_than_a_hundredth() {
         assert_eq!(updated_scale(1.0, 424.0), None);
         assert!(updated_scale(1.0, 430.0).is_some());
+    }
+
+    #[test]
+    fn a_new_width_reflows_the_text_and_rescales_only_past_a_hundredth() {
+        assert_eq!(resized(1.0, 420.0, 420.0), Resize { scale: None, reflow: false });
+        assert_eq!(resized(1.0, 420.0, 421.0), Resize { scale: None, reflow: true });
+        let r = resized(1.0, 420.0, 504.0);
+        assert!(r.reflow && (r.scale.unwrap() - 1.2).abs() < 1e-9);
+        assert_eq!(resized(1.0, 420.0, 300.0), Resize { scale: Some(0.85), reflow: true });
+        // Past the bounds the scale stays put while the text still reflows.
+        assert_eq!(resized(1.4, 1000.0, 1200.0), Resize { scale: None, reflow: true });
     }
 
     #[test]

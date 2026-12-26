@@ -52,7 +52,7 @@ use objc2_foundation::{
 
 use super::header::{add, app_font, chip, clear, code, label, line, scrolling, spacer, summary, wrapping};
 use super::markdown::{custom_box, divider, pin_size, stack};
-use crate::header::scale::{scale_for_width, AppFont, MIN_WIDTH, REFERENCE_WIDTH};
+use crate::header::scale::AppFont;
 use crate::lights::Light;
 use crate::markdown::layout::Tint;
 use crate::platform::defaults::UserDefaults;
@@ -125,9 +125,9 @@ fn system(size: f64, weight: NSFontWeight) -> Retained<NSFont> {
     NSFont::systemFontOfSize_weight(size, weight)
 }
 
-/// The header's font scale, as `header.rs` reads it.
+/// The panel's font scale now, as the header reads it.
 fn scale() -> f64 {
-    scale_for_width(MIN_WIDTH.max(REFERENCE_WIDTH))
+    super::header::panel_scale()
 }
 
 /// An SF Symbol at a point size and weight (`Image(systemName:)` under
@@ -1367,6 +1367,20 @@ pub fn changed() {
     main_thread::post(Box::new(|| {
         with_projects(|t| t.refresh(false));
     }));
+}
+
+/// The panel's font scale changed: the tab built again at it, the search
+/// text kept (the field loses the keyboard focus).
+pub(super) fn rescaled(mtm: MainThreadMarker) -> Option<Retained<NSView>> {
+    with_projects(|t| {
+        let view = root(mtm, t);
+        if let Some(f) = t.ivars().search_field.borrow().as_ref() {
+            f.setStringValue(&NSString::from_str(&t.ivars().search.borrow()));
+        }
+        t.show_clear();
+        t.refresh(true);
+        view
+    })
 }
 
 /// The tab was selected (`onAppear`).

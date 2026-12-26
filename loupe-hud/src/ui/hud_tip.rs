@@ -144,6 +144,12 @@ pub fn hud_tip(mtm: MainThreadMarker, view: &NSView, text: &str) {
     });
 }
 
+/// The scale the chips' caption is drawn at (the panel's, as it follows
+/// its width).
+pub fn set_scale(scale: f64) {
+    SCALE.with(|s| s.set(scale));
+}
+
 /// How many tipped views are alive, for the selftest.
 pub fn tipped_count() -> usize {
     OWNERS.with(|o| o.borrow().iter().filter(|x| x.ivars().view.load().is_some()).count())

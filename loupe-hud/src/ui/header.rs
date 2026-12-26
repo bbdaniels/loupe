@@ -35,7 +35,7 @@ use super::markdown::{custom_box, divider, family_font, highlighted_text, pin_si
 use crate::header::info::{self, CookieRow};
 use crate::header::launch::{self, LaunchEffects, LaunchRequest};
 use crate::header::relative::abbreviated;
-use crate::header::scale::{scale_for_width, AppFont, Weight};
+use crate::header::scale::{AppFont, Weight};
 use crate::header::sessions_tab::{self as st, Body, HistoryRow, RecencyBucket, ResumeCheck};
 use crate::header::tabs::{self, FixedTab, SLOT_HEIGHT, SLOT_WIDTH};
 use crate::header::usage::{Band, PopoverBody, UsageSnapshot, SEGMENT_COUNT};
@@ -566,6 +566,41 @@ impl HeaderTarget {
         *self.ivars().tab_slots.borrow_mut() = slots;
     }
 
+    /// The panel's font scale changed: the header row and each tab built
+    /// again at it (SwiftUI draws every view again with the new
+    /// `fontScale`).
+    fn rescaled(&self, root: &NSStackView, scale: f64) {
+        let mtm = self.mtm();
+        self.ivars().scale.set(scale);
+        if let Some(old) = root.arrangedSubviews().iter().next() {
+            root.removeArrangedSubview(&old);
+            old.removeFromSuperview();
+            root.insertArrangedSubview_atIndex(&header_bar(mtm, self, &current_tabs(), &self.snapshot()), 0);
+        }
+        if let Some(b) = self.ivars().bodies.borrow_mut().as_mut() {
+            if let Some(v) = super::projects::rescaled(mtm) {
+                b.projects = v;
+            }
+            if let Some(v) = super::today::rescaled(mtm) {
+                b.today = v;
+            }
+            if let Some(v) = super::ask::rescaled(mtm) {
+                b.ask = v;
+            }
+        }
+        self.show_body();
+    }
+
+    /// The panel's width changed at the same scale: the wrapped text laid
+    /// out again at the new width.
+    fn reflowed(&self) {
+        if self.ivars().active.get() == FixedTab::History {
+            self.rebuild_sessions();
+        }
+        super::today::reflowed();
+        super::ask::reflowed();
+    }
+
     /// The tab strip again, after a tab was hidden or shown.
     fn rebuild_tab_strip(&self) {
         let Some(strip) = self.ivars().tab_slots.borrow().first().and_then(|(_, s, _)| unsafe { s.superview() }) else { return };
@@ -841,6 +876,53 @@ const COOKIE_SAVE_TAG: isize = 7001;
 
 thread_local! {
     static HEADER: RefCell<Option<Retained<HeaderTarget>>> = const { RefCell::new(None) };
+    /// The panel's font scale and width now. Swift starts the scale at 1
+    /// (`@State fontScale = 1.0`) until the first geometry change.
+    static PANEL: Cell<(f64, f64)> = const { Cell::new((1.0, crate::header::scale::REFERENCE_WIDTH)) };
+    /// The panel content's root, the frame change observer on it, and
+    /// whether a resize is already posted for this turn of the run loop.
+    static ROOT: RefCell<Option<Retained<NSStackView>>> = const { RefCell::new(None) };
+    static RESIZE_OBSERVER: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>> = const { RefCell::new(None) };
+    static RESIZE_POSTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The panel's font scale now (`@Environment(\.fontScale)`).
+pub(super) fn panel_scale() -> f64 {
+    PANEL.with(|p| p.get().0)
+}
+
+/// The panel's width now, at which the tabs wrap their text.
+pub(super) fn panel_width() -> f64 {
+    PANEL.with(|p| p.get().1)
+}
+
+/// `onGeometryChange(for: width)`: the root's frame changed. The views are
+/// rebuilt once a turn of the run loop, after AppKit's layout, never during
+/// it: at a new scale everything, at a new width only the wrapped text.
+fn root_frame_changed(mtm: MainThreadMarker) {
+    if RESIZE_POSTED.with(|p| p.replace(true)) {
+        return;
+    }
+    main_thread::post_local(mtm, move || {
+        RESIZE_POSTED.with(|p| p.set(false));
+        let Some(root) = ROOT.with(|r| r.borrow().clone()) else { return };
+        let width = root.frame().size.width;
+        let (scale, old_width) = PANEL.with(|p| p.get());
+        let r = crate::header::scale::resized(scale, old_width, width);
+        if !r.reflow && r.scale.is_none() {
+            return;
+        }
+        PANEL.with(|p| p.set((r.scale.unwrap_or(scale), width)));
+        match r.scale {
+            Some(k) => {
+                super::hud_tip::set_scale(k);
+                with_header(|t| t.rescaled(&root, k));
+            }
+            None => {
+                with_header(|t| t.reflowed());
+            }
+        }
+    });
 }
 
 fn with_header<R>(f: impl FnOnce(&HeaderTarget) -> R) -> Option<R> {
@@ -1526,7 +1608,25 @@ pub fn panel_content(mtm: MainThreadMarker, services: HeaderServices, bodies: Ta
     let target = HeaderTarget::new(mtm, Some(services));
     let root = build_root(mtm, &target, Some(bodies), &current_tabs());
     HEADER.with(|h| *h.borrow_mut() = Some(target));
+    observe_width(mtm, &root);
     root
+}
+
+/// The root posts its frame changes; each one is [`root_frame_changed`].
+fn observe_width(mtm: MainThreadMarker, root: &NSView) {
+    let Ok(stack) = root.retain().downcast::<NSStackView>() else { return };
+    root.setPostsFrameChangedNotifications(true);
+    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| root_frame_changed(mtm));
+    let token = unsafe {
+        objc2_foundation::NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSViewFrameDidChangeNotification),
+            Some(root.as_ref()),
+            Some(&objc2_foundation::NSOperationQueue::mainQueue()),
+            &block,
+        )
+    };
+    ROOT.with(|r| *r.borrow_mut() = Some(stack));
+    RESIZE_OBSERVER.with(|o| *o.borrow_mut() = Some(token));
 }
 
 /// The tab bodies built by their own slices: the Projects body
@@ -1539,7 +1639,7 @@ pub struct TabBodies {
 }
 
 fn build_root(mtm: MainThreadMarker, target: &HeaderTarget, bodies: Option<TabBodies>, visible: &[FixedTab]) -> Retained<NSView> {
-    target.ivars().scale.set(scale_for_width(crate::header::scale::MIN_WIDTH.max(crate::header::scale::REFERENCE_WIDTH)));
+    target.ivars().scale.set(panel_scale());
     *target.ivars().bodies.borrow_mut() = bodies;
     if let Some(first) = visible.first() {
         if !visible.contains(&target.ivars().active.get()) {
@@ -1655,6 +1755,14 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     lines.push(format!("info popover: sections={} text=\"{}\"", info_v.arrangedSubviews().count(), summary(&info_v)));
     let root = build_root(mtm, &target, None, &FixedTab::ALL);
     lines.push(format!("panel content: active={} views={}", target.ivars().active.get().raw_value(), root.subviews().count()));
+    // The header row built again at a wider panel's scale (the live
+    // observer is not attached: the selftest root is never resized).
+    if let Ok(stack) = root.downcast::<NSStackView>() {
+        let k = crate::header::scale::scale_for_width(504.0);
+        target.rescaled(&stack, k);
+        let first = stack.arrangedSubviews().iter().next().map(|v| summary(&v)).unwrap_or_default();
+        lines.push(format!("panel rescaled: scale={:.2} header=\"{}\"", target.ivars().scale.get(), first));
+    }
     // Tracking areas only: no hover is simulated, so no chip is shown.
     lines.push(format!("hud tips: tipped views={}", super::hud_tip::tipped_count()));
     lines

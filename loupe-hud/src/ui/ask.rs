@@ -10,8 +10,8 @@
 //! what SwiftUI draws alike, the nearest AppKit is used and the difference
 //! named where it is made (listed as deferred in the slice's report): the
 //! question field keeps one line's height rather than growing to five,
-//! the text wraps at the panel's reference
-//! width, and `LazyVStack` is a plain stack.
+//! and `LazyVStack` is a plain stack. The text wraps at the panel's width
+//! now, laid out again as the panel is resized.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -30,13 +30,15 @@ use super::markdown::stack;
 use super::today::{as_view, row_stack, rule, scale};
 use crate::askbox::ask_log::{Entry, State};
 use crate::askbox::session::AskSession;
-use crate::header::scale::{AppFont, REFERENCE_WIDTH};
+use crate::header::scale::AppFont;
 use crate::terminal::agents::AgentsService;
 use crate::today::ask as plain;
 
-/// The width the exchanges wrap at: the panel's reference width less the
-/// list's 14 at each side.
-const TEXT_WIDTH: f64 = REFERENCE_WIDTH - 2.0 * plain::ENTRIES_PADDING;
+/// The width the exchanges wrap at: the panel's width now less the list's
+/// 14 at each side.
+fn text_width() -> f64 {
+    super::header::panel_width() - 2.0 * plain::ENTRIES_PADDING
+}
 
 /// What the tab reads and acts through.
 pub struct AskDeps {
@@ -199,7 +201,7 @@ impl AskTarget {
         let entries = self.ivars().entries.borrow().clone();
         let k = scale();
         if entries.is_empty() {
-            let text = wrapping(mtm, plain::EMPTY_TEXT, &app_font(AppFont::Small, k), &NSColor::secondaryLabelColor(), REFERENCE_WIDTH - 2.0 * plain::EMPTY_PADDING);
+            let text = wrapping(mtm, plain::EMPTY_TEXT, &app_font(AppFont::Small, k), &NSColor::secondaryLabelColor(), super::header::panel_width() - 2.0 * plain::EMPTY_PADDING);
             text.setAlignment(objc2_app_kit::NSTextAlignment::Center);
             let holder = stack(mtm, true, 0.0);
             holder.setAlignment(NSLayoutAttribute::CenterX);
@@ -238,11 +240,11 @@ impl AskTarget {
             add(&meta, &label(mtm, s, &caption, &color));
         }
         add(&col, &meta);
-        let question = wrapping(mtm, &e.question, &app_font(AppFont::BodyMedium, k), &NSColor::labelColor(), TEXT_WIDTH);
+        let question = wrapping(mtm, &e.question, &app_font(AppFont::BodyMedium, k), &NSColor::labelColor(), text_width());
         question.setSelectable(true);
         add(&col, &question);
         if let Some(front) = &e.in_front {
-            let f = wrapping(mtm, &plain::in_front_text(front), &caption, &NSColor::secondaryLabelColor(), TEXT_WIDTH);
+            let f = wrapping(mtm, &plain::in_front_text(front), &caption, &NSColor::secondaryLabelColor(), text_width());
             f.setMaximumNumberOfLines(plain::IN_FRONT_LINES as isize);
             f.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingMiddle);
             add(&col, &f);
@@ -250,7 +252,7 @@ impl AskTarget {
         let answer = plain::answer(e);
         if !answer.is_empty() {
             let color = if plain::answer_is_primary(e.state) { NSColor::labelColor() } else { NSColor::secondaryLabelColor() };
-            let a = wrapping(mtm, &answer, &app_font(AppFont::Body, k), &color, TEXT_WIDTH);
+            let a = wrapping(mtm, &answer, &app_font(AppFont::Body, k), &color, text_width());
             a.setSelectable(true);
             add(&col, &a);
         }
@@ -358,6 +360,26 @@ pub fn ask_view(mtm: MainThreadMarker, deps: AskDeps) -> Retained<NSView> {
     target.start_watching();
     ASK.with(|a| *a.borrow_mut() = Some(target));
     view
+}
+
+/// The panel's font scale changed: the tab built again at it, the draft
+/// kept (the field loses the keyboard focus).
+pub(super) fn rescaled(mtm: MainThreadMarker) -> Option<Retained<NSView>> {
+    let t = ASK.with(|a| a.borrow().clone())?;
+    let draft = t.ivars().field.borrow().as_ref().map(|f| f.stringValue());
+    let view = root(mtm, &t);
+    if let (Some(draft), Some(f)) = (draft, t.ivars().field.borrow().as_ref()) {
+        f.setStringValue(&draft);
+    }
+    t.show_send();
+    Some(view)
+}
+
+/// The panel's width changed: the exchanges wrap at the new width.
+pub(super) fn reflowed() {
+    if let Some(t) = ASK.with(|a| a.borrow().clone()) {
+        t.rebuild();
+    }
 }
 
 /// The tab was chosen.

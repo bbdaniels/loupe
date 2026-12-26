@@ -7,9 +7,9 @@
 //! `dayOffset`, the open headings and the capture; [`appeared`] does the
 //! same. Where AppKit cannot draw what SwiftUI draws alike, the nearest
 //! AppKit is used and the difference named where it is made (listed as
-//! deferred in the slice's report): the collapse animation, the text wrapped at the panel's reference
-//! width rather than its live width, and `.textSelection(.enabled)` as
-//! selectable labels, one row at a time.
+//! deferred in the slice's report): the collapse animation and
+//! `.textSelection(.enabled)` as selectable labels, one row at a time. The
+//! text wraps at the panel's width now, laid out again as it is resized.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -30,7 +30,7 @@ use objc2_foundation::{NSAttributedString, NSDictionary, NSEdgeInsets, NSNotific
 
 use super::header::{add, app_font, clear, code, label, scrolling, spacer, summary};
 use super::markdown::{add_line_spacing, custom_box, inline_markdown, pin_width, stack, text_field};
-use crate::header::scale::{scale_for_width, AppFont, Weight, MIN_WIDTH, REFERENCE_WIDTH};
+use crate::header::scale::{AppFont, Weight};
 use crate::markdown::inline::LinkLook;
 use crate::markdown::layout::Tint;
 use crate::platform::defaults::UserDefaults;
@@ -73,9 +73,9 @@ pub(super) fn regular() -> NSFontWeight {
     unsafe { NSFontWeightRegular }
 }
 
-/// The panel's scale at its reference width (as the Projects tab takes it).
+/// The panel's font scale now (`@Environment(\.fontScale)`).
 pub(super) fn scale() -> f64 {
-    scale_for_width(MIN_WIDTH.max(REFERENCE_WIDTH))
+    super::header::panel_scale()
 }
 
 /// An SF Symbol at a point size and weight.
@@ -203,9 +203,11 @@ fn as_any<T: objc2::Message + AsRef<AnyObject>>(o: &T) -> Retained<AnyObject> {
 
 // MARK: - Layout the panel gives the tab
 
-/// The width the rows wrap at: the panel's reference width less the
-/// section's 14 at each side (SwiftUI wraps at the live width).
-const ROWS_WIDTH: f64 = REFERENCE_WIDTH - 2.0 * daily::BAR_PADDING.0;
+/// The width the rows wrap at: the panel's width now less the section's
+/// 14 at each side.
+fn rows_width() -> f64 {
+    super::header::panel_width() - 2.0 * daily::BAR_PADDING.0
+}
 
 /// The log the note made is written to: Swift's `VaultManager` logger.
 fn vault_logger() -> Logger {
@@ -630,14 +632,14 @@ impl TodayTarget {
                         under.setAlignment(NSLayoutAttribute::Width);
                         under.setEdgeInsets(NSEdgeInsets { top: 0.0, left: daily::EXPANDED_INDENT, bottom: 0.0, right: 0.0 });
                         for r in &s.rows {
-                            add(&under, &row_view(mtm, r, ROWS_WIDTH - daily::EXPANDED_INDENT));
+                            add(&under, &row_view(mtm, r, rows_width() - daily::EXPANDED_INDENT));
                         }
                         add(&v, &under);
                     }
                 }
                 None => {
                     for r in &s.rows {
-                        add(&v, &row_view(mtm, r, ROWS_WIDTH));
+                        add(&v, &row_view(mtm, r, rows_width()));
                     }
                 }
             }
@@ -657,7 +659,7 @@ impl TodayTarget {
         add(&row, &chevron);
         let font = super::header::sans(preview::heading_size(level) * k, Weight::Semibold);
         let s = inline_markdown(&preview::prettified(text), &font, &primary(1.0), LinkLook::Accent);
-        add(&row, &text_field(mtm, &s, ROWS_WIDTH - daily::CHEVRON_WIDTH - daily::BAR_SPACING, None));
+        add(&row, &text_field(mtm, &s, rows_width() - daily::CHEVRON_WIDTH - daily::BAR_SPACING, None));
         add(&row, &spacer_min(mtm, 0.0));
         let v = as_view(&row);
         if children {
@@ -777,6 +779,28 @@ pub fn today_view(mtm: MainThreadMarker, deps: TodayDeps) -> Retained<NSView> {
 /// The tab was chosen (TodayView made again).
 pub fn appeared() {
     with_today(|t| t.appeared());
+}
+
+/// The panel's font scale changed: the tab built again at it, the
+/// capture's text kept (the field loses the keyboard focus).
+pub(super) fn rescaled(mtm: MainThreadMarker) -> Option<Retained<NSView>> {
+    with_today(|t| {
+        let text = t.ivars().capture_field.borrow().as_ref().map(|f| f.stringValue());
+        *t.ivars().capture_row.borrow_mut() = None;
+        let view = root(mtm, t);
+        // Built now when the section is collapsed, so the text is not lost.
+        t.capture_row(mtm);
+        if let (Some(text), Some(f)) = (text, t.ivars().capture_field.borrow().as_ref()) {
+            f.setStringValue(&text);
+        }
+        t.show_send();
+        view
+    })
+}
+
+/// The panel's width changed: the rows' text wraps at the new width.
+pub(super) fn reflowed() {
+    with_today(|t| t.rebuild());
 }
 
 // MARK: - Selftest
