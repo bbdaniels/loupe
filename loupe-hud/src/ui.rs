@@ -36,6 +36,7 @@ mod dancing_text;
 mod header;
 mod katex;
 mod markdown;
+mod projects;
 mod shell;
 
 pub struct Ivars {
@@ -403,6 +404,10 @@ pub fn selftest(path: &Path) -> i32 {
     }
     // The V3 header, Sessions tab and popovers, built off screen.
     for line in header::selftest_lines(mtm) {
+        println!("{line}");
+    }
+    // The V4 Projects tab, its rows, lines and new project sheet, off screen.
+    for line in projects::selftest_lines(mtm) {
         println!("{line}");
     }
     println!("selftest done in {} ms", started.elapsed().as_millis());

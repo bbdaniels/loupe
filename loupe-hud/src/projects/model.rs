@@ -1,0 +1,953 @@
+//! What each view of the Projects tab shows, from the services' state: the
+//! General row, the recency sections and their rows, each row's header (its
+//! light, due chip, age and launch controls) and the session and lost tree
+//! lines beneath it, every text, color and padding decided here.
+
+use super::*;
+use crate::lights::{DotColor, Light};
+use crate::procs::gate::SessionHost;
+use crate::procs::host_procs::StrayTree;
+use crate::sessions::agent::{AgentSession, DISTANT_PAST};
+use crate::sessions::filing::{civil_from_days, days_from_civil};
+use crate::vault::active_tasks::{days_until, due_label, NextDue};
+use crate::vault::pane_color::{self, Rgb};
+use crate::vault::project::VaultProject;
+use crate::vault::service::VaultProjectService;
+use crate::vault::tree::{project_tree, LiveSessionCounts, LiveSessionLine, Node};
+use crate::vault::{civil, midnight, start_of_day, Zone, MONTHS, WEEKDAYS};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+// MARK: - Colors
+
+/// A color as the Swift views name it, before AppKit: `.primary` and
+/// `.secondary` at an opacity, a system color at an opacity, or an sRGB
+/// color at an opacity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Paint {
+    Primary(f64),
+    Secondary(f64),
+    System(DotColor, f64),
+    Rgb(Rgb, f64),
+}
+
+/// `PaneStyle`: a session panel's corner radius, outline width, the plate's
+/// offset right and down, its ink and its muted ink.
+pub const PANE_RADIUS: f64 = 2.0;
+pub const PANE_OUTLINE: f64 = 2.0;
+pub const PLATE_OFFSET: f64 = 3.0;
+pub const INK: Rgb = Rgb { r: 0, g: 0, b: 0 };
+pub const MUTED: Rgb = Rgb { r: 0x50, g: 0x50, b: 0x50 };
+
+pub fn rgb(v: u32) -> Rgb {
+    Rgb { r: (v >> 16 & 0xff) as u8, g: (v >> 8 & 0xff) as u8, b: (v & 0xff) as u8 }
+}
+
+/// `SessionLight.colorOnPastel`: the dot's hue darkened to read on a pastel.
+/// An unknown light is grey, as `color` makes it.
+pub fn on_pastel(light: &Light) -> Rgb {
+    match light {
+        Light::Running => rgb(0x15803d),
+        Light::Holding => rgb(0xc2410c),
+        Light::Attention => rgb(0xdc2626),
+        Light::NoTab | Light::Other(_) => rgb(0x6b7280),
+    }
+}
+
+/// A line's dot: on a panel the darkened hue, else the system color.
+pub fn dot_paint(light: &Light, on_panel: bool) -> Paint {
+    if on_panel {
+        Paint::Rgb(on_pastel(light), 1.0)
+    } else {
+        Paint::System(light.color(), 1.0)
+    }
+}
+
+/// The fixed colors of the bar, the section headers and the row controls,
+/// as VaultTabView names them.
+pub const BAR_SYMBOL_PAINT: Paint = Paint::Secondary(1.0);
+pub const CHEVRON_PAINT: Paint = Paint::Secondary(0.5);
+pub const SECTION_TITLE_PAINT: Paint = Paint::Secondary(0.7);
+pub const COUNT_PAINT: Paint = Paint::Secondary(0.6);
+pub const COUNT_FILL: Paint = Paint::Secondary(0.1);
+pub const AGE_PAINT: Paint = Paint::Secondary(0.5);
+/// The Manuscriptor button and the launch button at rest; Swift raises the
+/// launch button to 0.95 under the pointer (a hover, deferred).
+pub const CONTROL_PAINT: Paint = Paint::Secondary(0.45);
+pub const LAUNCHED_PAINT: Paint = Paint::System(DotColor::Green, 1.0);
+/// The session line's × on a plain line (`.primary.opacity(0.8)`) and on a
+/// panel (the ink).
+pub fn stop_mark_paint(on_panel: bool) -> Paint {
+    if on_panel {
+        Paint::Rgb(INK, 1.0)
+    } else {
+        Paint::Primary(0.8)
+    }
+}
+/// The launch button's symbol and color: the check mark in green for
+/// `LAUNCHED_SECONDS` after a launch.
+pub fn launch_symbol(launched: bool) -> (&'static str, Paint) {
+    if launched {
+        (SYMBOL_LAUNCHED, LAUNCHED_PAINT)
+    } else {
+        (SYMBOL_LAUNCH, CONTROL_PAINT)
+    }
+}
+
+// MARK: - Line frames
+
+/// A line's panel when its pane color is known (`paneLine`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneLook {
+    /// The panel's fill: the pastel of the pane color.
+    pub fill: Rgb,
+    /// The plate behind it, offset right and down: the pane color, shown
+    /// only while a tab here shows the session.
+    pub plate: Option<Rgb>,
+}
+
+/// The paddings around a line (`paneLine`): inside the panel (zero for a
+/// plain line) and outside it, and the hover wash's corner radius.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineFrame {
+    pub inner_h: f64,
+    pub inner_v: f64,
+    pub leading: f64,
+    pub trailing: f64,
+    pub top: f64,
+    pub bottom: f64,
+    pub radius: f64,
+}
+
+pub fn line_frame(inset: f64, pane: Option<&PaneLook>) -> LineFrame {
+    match pane {
+        Some(_) => LineFrame {
+            inner_h: 6.0,
+            inner_v: 2.0,
+            leading: inset,
+            trailing: 4.0 + PLATE_OFFSET,
+            top: 2.0,
+            bottom: 2.0 + PLATE_OFFSET,
+            radius: PANE_RADIUS,
+        },
+        None => LineFrame { inner_h: 0.0, inner_v: 0.0, leading: inset, trailing: 4.0, top: 2.0, bottom: 2.0, radius: 4.0 },
+    }
+}
+
+fn pane_look(pane: Option<Rgb>, plate: bool) -> Option<PaneLook> {
+    pane.map(|p| PaneLook { fill: pane_color::pastel(p), plate: plate.then_some(p) })
+}
+
+// MARK: - Session lines
+
+/// One session line (`SessionLineView`), as drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionLineModel {
+    /// The roster row's id, which a click opens.
+    pub id: String,
+    pub session_id: Option<String>,
+    pub is_imac: bool,
+    pub name: String,
+    pub machine: String,
+    pub dot: Paint,
+    /// The stop control works: not stopping and the session has an id.
+    pub stop_enabled: bool,
+    pub stopping: bool,
+    pub name_paint: Paint,
+    /// The clock shows: a click found it working and it opens when its turn ends.
+    pub waiting: bool,
+    pub meta_paint: Paint,
+    pub tip: &'static str,
+    pub pane: Option<PaneLook>,
+    pub frame: LineFrame,
+}
+
+pub fn session_line(
+    line: &LiveSessionLine,
+    inset: f64,
+    project_pane: Option<Rgb>,
+    waiting: &BTreeSet<String>,
+    stopping: bool,
+) -> SessionLineModel {
+    let pane = pane_color::session(line.cwd.as_deref(), project_pane);
+    let on_panel = pane.is_some();
+    let waiting = line.session_id.as_ref().is_some_and(|s| waiting.contains(s));
+    let name_paint = if on_panel {
+        Paint::Rgb(if stopping || !line.has_window { MUTED } else { INK }, 1.0)
+    } else {
+        Paint::Primary(if stopping { 0.45 } else if line.has_window { 0.85 } else { 0.6 })
+    };
+    let look = pane_look(pane, line.has_window);
+    SessionLineModel {
+        id: line.id.clone(),
+        session_id: line.session_id.clone(),
+        is_imac: line.is_imac,
+        name: line.name.clone(),
+        machine: line.machine.clone(),
+        dot: dot_paint(&line.light, on_panel),
+        stop_enabled: !stopping && line.session_id.is_some(),
+        stopping,
+        name_paint,
+        waiting,
+        meta_paint: if on_panel { Paint::Rgb(MUTED, 1.0) } else { Paint::Secondary(0.7) },
+        tip: if waiting {
+            LINE_TIP_WAITING
+        } else if line.has_window {
+            LINE_TIP_WINDOW
+        } else {
+            LINE_TIP_NO_TAB
+        },
+        frame: line_frame(inset, look.as_ref()),
+        pane: look,
+    }
+}
+
+/// The clock's color: muted ink on a panel, else `.secondary`.
+pub fn clock_paint(on_panel: bool) -> Paint {
+    if on_panel {
+        Paint::Rgb(MUTED, 1.0)
+    } else {
+        Paint::Secondary(1.0)
+    }
+}
+
+// MARK: - Lost tree lines
+
+/// One lost tree line (`LostTreeLineView`), as drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LostLineModel {
+    pub tree: StrayTree,
+    pub id: String,
+    pub dot: Paint,
+    pub command: String,
+    pub command_paint: Paint,
+    /// "iMac · 12m".
+    pub meta: String,
+    pub meta_paint: Paint,
+    /// The ×, at its resting opacity (hover brightens it to 1 in Swift).
+    pub stop_paint: Paint,
+    pub stopping: bool,
+    pub opacity: f64,
+    pub tip: String,
+    pub pane: Option<PaneLook>,
+    pub frame: LineFrame,
+}
+
+/// `LostTreeLineView.age`: "12m" (at least 1m), "5h", "3d".
+pub fn tree_age(seconds: i64) -> String {
+    if seconds < 3600 {
+        format!("{}m", (seconds / 60).max(1))
+    } else if seconds < 86_400 {
+        format!("{}h", seconds / 3600)
+    } else {
+        format!("{}d", seconds / 86_400)
+    }
+}
+
+/// The line's help: the command, then how many processes in which folder.
+pub fn lost_tip(tree: &StrayTree) -> String {
+    format!(
+        "Left running by a session that has ended: {}\n{} process{} in {}",
+        tree.command,
+        tree.processes,
+        if tree.processes == 1 { "" } else { "es" },
+        if tree.cwd.is_empty() { "?" } else { &tree.cwd }
+    )
+}
+
+pub fn lost_line(tree: &StrayTree, inset: f64, project_pane: Option<Rgb>, stopping: bool) -> LostLineModel {
+    let cwd = (!tree.cwd.is_empty()).then_some(tree.cwd.as_str());
+    // Swift passes `tree.cwd` as a non-optional; `session` reads an empty
+    // one as no directory, so this is the same.
+    let pane = pane_color::session(cwd, project_pane);
+    let on_panel = pane.is_some();
+    let machine = if tree.host == SessionHost::IMac { "iMac" } else { "MacBook" };
+    // Its session is gone, so no tab shows it: never a plate.
+    let look = pane_look(pane, false);
+    LostLineModel {
+        tree: tree.clone(),
+        id: tree.id(),
+        dot: if on_panel { Paint::Rgb(on_pastel(&Light::Attention), 1.0) } else { Paint::System(DotColor::Red, 1.0) },
+        command: tree.command.clone(),
+        command_paint: if on_panel { Paint::Rgb(MUTED, 1.0) } else { Paint::Primary(0.6) },
+        meta: format!("{machine} · {}", tree_age(tree.seconds)),
+        meta_paint: if on_panel { Paint::Rgb(MUTED, 1.0) } else { Paint::Secondary(0.7) },
+        stop_paint: if on_panel { Paint::Rgb(INK, 0.6) } else { Paint::Secondary(0.6) },
+        stopping,
+        opacity: if stopping { LOST_STOPPING_OPACITY } else { 1.0 },
+        tip: lost_tip(tree),
+        frame: line_frame(inset, look.as_ref()),
+        pane: look,
+    }
+}
+
+// MARK: - Row headers
+
+/// `HeaderLight`'s help.
+pub fn header_light_tip(light: &Light) -> &'static str {
+    match light {
+        Light::Running => "A session is running: click to open it",
+        Light::Holding => "A session is held by a long shell command, such as a dev server: click to open it",
+        _ => "A session waits on you: click to open it",
+    }
+}
+
+/// `DateFormatter.dateStyle = .full` in en_US: "Saturday, December 26, 2026".
+pub fn full_date(t: f64) -> String {
+    let c = civil(t, Zone::Local);
+    format!("{}, {} {}, {}", WEEKDAYS[c.weekday], MONTHS[(c.month - 1).clamp(0, 11) as usize], c.day, c.year)
+}
+
+/// The due chip (`DueChip`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DueChipModel {
+    pub text: String,
+    pub text_paint: Paint,
+    pub fill: Paint,
+    pub tip: String,
+}
+
+/// Red when late, orange within two days, else `.secondary`; the text in
+/// the tint at 0.95 (`.secondary` at 0.6), the fill in the tint at 0.12.
+/// The help keeps Swift's em dash: it is the shipped text.
+pub fn due_chip(due: &NextDue, today: f64) -> DueChipModel {
+    let days = days_until(due.date, today);
+    let tint = if days < 0 {
+        Some(DotColor::Red)
+    } else if days <= 2 {
+        Some(DotColor::Orange)
+    } else {
+        None
+    };
+    DueChipModel {
+        text: due_label(due.date, today),
+        text_paint: match tint {
+            Some(c) => Paint::System(c, 0.95),
+            None => Paint::Secondary(0.6),
+        },
+        fill: match tint {
+            Some(c) => Paint::System(c, 0.12),
+            None => Paint::Secondary(0.12),
+        },
+        tip: format!("{} \u{2014} due {}", due.title, full_date(due.date)),
+    }
+}
+
+/// `relativeAge`: whole days from `date` to `today` (not to the start of
+/// today, as Swift), "today" at none or fewer, then "3d", "2w", "4mo".
+pub fn relative_age(date: f64, today: f64) -> String {
+    let days = ((today - date) / 86_400.0) as i64;
+    if days <= 0 {
+        "today".into()
+    } else if days < 7 {
+        format!("{days}d")
+    } else if days < 30 {
+        format!("{}w", days / 7)
+    } else {
+        format!("{}mo", days / 30)
+    }
+}
+
+/// What a row's launch button starts (`magicLaunchButton`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaunchModel {
+    pub project_name: String,
+    /// The project's first launchable `cwds:` path, else the home folder.
+    pub cwd: String,
+    pub has_cwd: bool,
+    /// The project folder, handed on as the resolved vault path.
+    pub vault_folder: String,
+    pub tip: &'static str,
+}
+
+pub fn launch_model(project: &VaultProject, home: &str) -> LaunchModel {
+    let primary = project.primary_cwd();
+    LaunchModel {
+        project_name: project.name.clone(),
+        has_cwd: primary.is_some(),
+        tip: if primary.is_some() { LAUNCH_TIP_CWD } else { LAUNCH_TIP_HOME },
+        cwd: primary.unwrap_or_else(|| home.to_string()),
+        vault_folder: project.folder.to_string_lossy().into_owned(),
+    }
+}
+
+/// One project row (`ProjectRowView`), as drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectRowModel {
+    pub name: String,
+    pub is_child: bool,
+    /// Semibold for a parent, regular for a child.
+    pub semibold: bool,
+    pub light: Option<Light>,
+    pub light_tip: Option<&'static str>,
+    pub due: Option<DueChipModel>,
+    pub manuscript_dir: Option<String>,
+    pub age: Option<String>,
+    pub launch: LaunchModel,
+    /// The folders whose sessions a click on the light chooses among: the
+    /// family's for a parent, its own for a child.
+    pub badge_folders: Vec<String>,
+    pub leading: f64,
+    pub vertical: f64,
+    pub lines: Vec<SessionLineModel>,
+    pub lost: Vec<LostLineModel>,
+}
+
+/// The General row (`GeneralRowView`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeneralModel {
+    pub light: Option<Light>,
+    pub light_tip: Option<&'static str>,
+    pub lines: Vec<SessionLineModel>,
+    pub lost: Vec<LostLineModel>,
+}
+
+/// A recency section's header and, unless collapsed, its rows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SectionModel {
+    pub title: &'static str,
+    /// The title as shown: uppercased.
+    pub label: String,
+    /// Rows, not families: children are counted. Always shown, unlike the
+    /// Sessions tab's.
+    pub count: usize,
+    pub collapsed: bool,
+    pub chevron: &'static str,
+    pub tip: &'static str,
+    pub rows: Vec<ProjectRowModel>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabModel {
+    pub general: Option<GeneralModel>,
+    /// "No projects." or "No matches" when no section is left.
+    pub empty_text: Option<&'static str>,
+    pub sections: Vec<SectionModel>,
+}
+
+// MARK: - Recency sections
+
+/// `effectiveUpdated`: the later of `updated:` and the folder's newest
+/// history session, `distantPast` when neither.
+pub fn effective_updated(p: &VaultProject, folder_latest: &HashMap<String, f64>) -> f64 {
+    p.updated.unwrap_or(DISTANT_PAST).max(folder_latest.get(&p.name).copied().unwrap_or(DISTANT_PAST))
+}
+
+/// Local midnight `days` calendar days before the midnight `start`
+/// (`Calendar.date(byAdding: .day)`, which keeps the wall clock across a
+/// change of offset).
+fn days_before(start: f64, days: i64) -> f64 {
+    let c = civil(start, Zone::Local);
+    let (y, m, d) = civil_from_days(days_from_civil(c.year, c.month, c.day) - days);
+    midnight(y, m, d, Zone::Local).unwrap_or(start - days as f64 * 86_400.0)
+}
+
+/// The section a recency falls in: 0 today, 1 within the last seven days,
+/// 2 within thirty, 3 older (`recencySections.rank`).
+pub fn section_rank(recency: f64, today: f64) -> usize {
+    let start = start_of_day(today);
+    if recency >= start {
+        0
+    } else if recency >= days_before(start, 7) {
+        1
+    } else if recency >= days_before(start, 30) {
+        2
+    } else {
+        3
+    }
+}
+
+/// `recencySections`: the filtered tree grouped by its families' recency,
+/// each group in `ProjectTree.ordered`'s order, empty groups dropped.
+pub fn recency_sections(
+    nodes: &[Node],
+    live: &HashMap<String, LiveSessionCounts>,
+    folder_latest: &HashMap<String, f64>,
+    today: f64,
+    now: f64,
+) -> Vec<(&'static str, Vec<Node>)> {
+    let activity = |p: &VaultProject| effective_updated(p, folder_latest);
+    let mut out = Vec::new();
+    for (idx, title) in SECTION_TITLES.iter().enumerate() {
+        let group: Vec<Node> = nodes.iter().filter(|n| section_rank(n.recency(&activity), today) == idx).cloned().collect();
+        let group = project_tree::ordered(&group, live, &activity, now);
+        if !group.is_empty() {
+            out.push((*title, group));
+        }
+    }
+    out
+}
+
+// MARK: - The whole tab
+
+/// Everything the tab is built from, read once per redraw.
+#[derive(Clone, Copy)]
+pub struct TabInputs<'a> {
+    pub service: &'a VaultProjectService,
+    pub agents: &'a [AgentSession],
+    pub lost_trees: &'a [StrayTree],
+    pub search: &'a str,
+    pub collapsed: &'a BTreeSet<String>,
+    /// The day the chips and ages are read against (`VaultTabView.today`).
+    pub today: f64,
+    pub now: f64,
+    pub folder_latest: &'a HashMap<String, f64>,
+    /// Session ids that open when their turn ends (`IMacOpenWait.waiting`).
+    pub waiting: &'a BTreeSet<String>,
+    /// Line ids (roster ids and tree ids) whose stop was pressed.
+    pub stopping: &'a HashSet<String>,
+    pub home: &'a str,
+}
+
+fn lines_of(
+    lines: &[LiveSessionLine],
+    lost: &[StrayTree],
+    inset: f64,
+    pane: Option<Rgb>,
+    inp: &TabInputs,
+) -> (Vec<SessionLineModel>, Vec<LostLineModel>) {
+    (
+        lines.iter().map(|l| session_line(l, inset, pane, inp.waiting, inp.stopping.contains(&l.id))).collect(),
+        lost.iter().map(|t| lost_line(t, inset, pane, inp.stopping.contains(&t.id()))).collect(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_row(
+    project: &VaultProject,
+    is_child: bool,
+    effective: f64,
+    counts: LiveSessionCounts,
+    lines: &[LiveSessionLine],
+    lost: &[StrayTree],
+    badge_folders: Vec<String>,
+    inp: &TabInputs,
+) -> ProjectRowModel {
+    let pane = project.primary_cwd().map(|c| pane_color::color(&pane_color::folder_of(&c)));
+    let leading = if is_child { CHILD_INSET } else { PARENT_LEADING };
+    let (lines, lost) = lines_of(lines, lost, leading + LINE_INDENT, pane, inp);
+    let light = counts.light();
+    ProjectRowModel {
+        name: project.name.clone(),
+        is_child,
+        semibold: !is_child,
+        light_tip: light.as_ref().map(header_light_tip),
+        light,
+        due: project.next_due.as_ref().map(|d| due_chip(d, inp.today)),
+        manuscript_dir: project.manuscript_dir().map(String::from),
+        age: (effective > DISTANT_PAST).then(|| relative_age(effective, inp.today)),
+        launch: launch_model(project, inp.home),
+        badge_folders,
+        leading,
+        vertical: if is_child { CHILD_VERTICAL } else { PARENT_VERTICAL },
+        lines,
+        lost,
+    }
+}
+
+/// The tab's body (`VaultTabView.body`).
+pub fn build(inp: &TabInputs) -> TabModel {
+    let by_folder = inp.service.live_sessions_by_folder(inp.agents);
+    let live: HashMap<String, LiveSessionCounts> = by_folder
+        .iter()
+        .map(|(k, v)| {
+            let mut c = LiveSessionCounts::default();
+            for a in v {
+                c.add(&a.light(inp.now));
+            }
+            (k.clone(), c)
+        })
+        .collect();
+    let lines: HashMap<String, Vec<LiveSessionLine>> =
+        by_folder.iter().map(|(k, v)| (k.clone(), LiveSessionLine::lines(v, inp.now))).collect();
+    let lost = super::filing::lost_trees_by_folder(inp.service, inp.lost_trees);
+    let nodes = project_tree::filter(&project_tree::build(inp.service.projects()), inp.search);
+    let sections = recency_sections(&nodes, &live, inp.folder_latest, inp.today, inp.now);
+
+    let general_sessions = inp.service.general_sessions(inp.agents);
+    let general_lost = lost.get("").cloned().unwrap_or_default();
+    let general = ((!general_sessions.is_empty() || !general_lost.is_empty()) && inp.search.is_empty()).then(|| {
+        let glines = LiveSessionLine::lines(&general_sessions, inp.now);
+        let mut counts = LiveSessionCounts::default();
+        for l in &glines {
+            counts.add(&l.light);
+        }
+        let (lines, lost) = lines_of(&glines, &general_lost, GENERAL_LINE_INSET, None, inp);
+        let light = counts.light();
+        GeneralModel { light_tip: light.as_ref().map(header_light_tip), light, lines, lost }
+    });
+
+    let activity = |p: &VaultProject| effective_updated(p, inp.folder_latest);
+    let empty: Vec<LiveSessionLine> = Vec::new();
+    let no_trees: Vec<StrayTree> = Vec::new();
+    let sections: Vec<SectionModel> = sections
+        .into_iter()
+        .map(|(title, nodes)| {
+            let collapsed = inp.collapsed.contains(title);
+            let mut rows = Vec::new();
+            if !collapsed {
+                for node in &nodes {
+                    let name = &node.project.name;
+                    rows.push(project_row(
+                        &node.project,
+                        false,
+                        node.recency(&activity),
+                        node.live_counts(&live),
+                        lines.get(name).unwrap_or(&empty),
+                        lost.get(name).unwrap_or(&no_trees),
+                        node.folder_names(),
+                        inp,
+                    ));
+                    for child in node.children_by_recency(&activity) {
+                        rows.push(project_row(
+                            &child,
+                            true,
+                            activity(&child),
+                            live.get(&child.name).copied().unwrap_or_default(),
+                            lines.get(&child.name).unwrap_or(&empty),
+                            lost.get(&child.name).unwrap_or(&no_trees),
+                            vec![child.name.clone()],
+                            inp,
+                        ));
+                    }
+                }
+            }
+            SectionModel {
+                title,
+                label: title.to_uppercase(),
+                count: nodes.iter().map(|n| 1 + n.children.len()).sum(),
+                collapsed,
+                chevron: if collapsed { SYMBOL_COLLAPSED } else { SYMBOL_EXPANDED },
+                tip: if collapsed { EXPAND_TIP } else { COLLAPSE_TIP },
+                rows,
+            }
+        })
+        .collect();
+    TabModel {
+        general,
+        empty_text: sections.is_empty().then_some(if inp.search.is_empty() { NO_PROJECTS } else { NO_MATCHES }),
+        sections,
+    }
+}
+
+/// `toggleSection`: a collapsed title opens, an open one collapses.
+pub fn toggle_section(collapsed: &mut BTreeSet<String>, title: &str) {
+    if !collapsed.remove(title) {
+        collapsed.insert(title.to_string());
+    }
+}
+
+/// The stopping marks still meaningful: Swift's `stopping` is a view's own
+/// state and goes with the view, so a mark whose line has left the roster is
+/// dropped here.
+pub fn prune_stopping(stopping: &mut HashSet<String>, agents: &[AgentSession], trees: &[StrayTree]) {
+    let live: HashSet<String> = agents.iter().map(|a| a.id.clone()).chain(trees.iter().map(StrayTree::id)).collect();
+    stopping.retain(|id| live.contains(id));
+}
+
+/// One line per visible view, for `--selftest`.
+pub fn summary(m: &TabModel) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(g) = &m.general {
+        out.push(format!("general: {} lines, {} lost", g.lines.len(), g.lost.len()));
+    }
+    if let Some(e) = m.empty_text {
+        out.push(format!("empty: {e}"));
+    }
+    for s in &m.sections {
+        out.push(format!("section {} ({}): {} rows", s.label, s.count, s.rows.len()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::filing::tests::{project, service, tree};
+    use super::*;
+    use crate::sessions::test_support::TempDir;
+    use crate::vault::midnight;
+
+    #[test]
+    fn the_launch_button_shows_the_green_check_after_a_launch() {
+        assert_eq!(launch_symbol(false), ("pencil.and.outline", Paint::Secondary(0.45)));
+        assert_eq!(launch_symbol(true), ("checkmark.circle.fill", Paint::System(DotColor::Green, 1.0)));
+        assert_eq!(stop_mark_paint(true), Paint::Rgb(INK, 1.0));
+        assert_eq!(stop_mark_paint(false), Paint::Primary(0.8));
+    }
+
+    fn agent(id: &str, cwd: &str, state: &str, sid: Option<&str>) -> AgentSession {
+        AgentSession {
+            id: id.into(),
+            cwd: cwd.into(),
+            raw_state: state.into(),
+            is_alive: true,
+            session_id: sid.map(String::from),
+            attached_tab: Some("1".into()),
+            ..Default::default()
+        }
+    }
+
+    fn day(y: i64, m: i64, d: i64) -> f64 {
+        midnight(y, m, d, Zone::Local).unwrap()
+    }
+
+    #[test]
+    fn ranks_split_at_today_seven_and_thirty_calendar_days() {
+        let today = day(2026, 12, 26) + 15.0 * 3600.0;
+        assert_eq!(section_rank(day(2026, 12, 26), today), 0);
+        assert_eq!(section_rank(day(2026, 12, 26) - 1.0, today), 1);
+        assert_eq!(section_rank(day(2026, 12, 19), today), 1);
+        assert_eq!(section_rank(day(2026, 12, 19) - 1.0, today), 2);
+        assert_eq!(section_rank(day(2026, 11, 26), today), 2);
+        assert_eq!(section_rank(day(2026, 11, 26) - 1.0, today), 3);
+        assert_eq!(section_rank(DISTANT_PAST, today), 3);
+    }
+
+    #[test]
+    fn ages_count_whole_days_back_from_today() {
+        let today = 1_000_000_000.0;
+        assert_eq!(relative_age(today + 50.0, today), "today");
+        assert_eq!(relative_age(today - 86_399.0, today), "today");
+        assert_eq!(relative_age(today - 86_400.0, today), "1d");
+        assert_eq!(relative_age(today - 6.9 * 86_400.0, today), "6d");
+        assert_eq!(relative_age(today - 7.0 * 86_400.0, today), "1w");
+        assert_eq!(relative_age(today - 29.0 * 86_400.0, today), "4w");
+        assert_eq!(relative_age(today - 30.0 * 86_400.0, today), "1mo");
+        assert_eq!(relative_age(today - 95.0 * 86_400.0, today), "3mo");
+    }
+
+    #[test]
+    fn tree_ages_and_help() {
+        assert_eq!(tree_age(0), "1m");
+        assert_eq!(tree_age(59), "1m");
+        assert_eq!(tree_age(600), "10m");
+        assert_eq!(tree_age(3599), "59m");
+        assert_eq!(tree_age(3600), "1h");
+        assert_eq!(tree_age(86_399), "23h");
+        assert_eq!(tree_age(86_400 * 3), "3d");
+        let mut t = tree("", None, 1);
+        t.processes = 1;
+        assert_eq!(lost_tip(&t), "Left running by a session that has ended: npm run dev\n1 process in ?");
+        t.processes = 4;
+        t.cwd = "/w/x".into();
+        assert_eq!(lost_tip(&t), "Left running by a session that has ended: npm run dev\n4 processes in /w/x");
+    }
+
+    #[test]
+    fn header_light_help_names_the_state() {
+        assert_eq!(header_light_tip(&Light::Running), "A session is running: click to open it");
+        assert!(header_light_tip(&Light::Holding).starts_with("A session is held by a long shell command"));
+        assert_eq!(header_light_tip(&Light::Attention), "A session waits on you: click to open it");
+    }
+
+    #[test]
+    fn the_due_chip_tints_late_and_near_tasks() {
+        let today = day(2026, 12, 26) + 9.0 * 3600.0;
+        let due = |date: f64| NextDue { date, title: "Send the draft".into() };
+        let late = due_chip(&due(day(2026, 12, 23)), today);
+        assert_eq!(late.text, "3d late");
+        assert_eq!(late.text_paint, Paint::System(DotColor::Red, 0.95));
+        assert_eq!(late.fill, Paint::System(DotColor::Red, 0.12));
+        let near = due_chip(&due(day(2026, 12, 28)), today);
+        assert_eq!(near.text_paint, Paint::System(DotColor::Orange, 0.95));
+        let far = due_chip(&due(day(2027, 1, 20)), today);
+        assert_eq!(far.text, "Jan 20");
+        assert_eq!(far.text_paint, Paint::Secondary(0.6));
+        assert_eq!(far.fill, Paint::Secondary(0.12));
+        assert_eq!(far.tip, "Send the draft \u{2014} due Wednesday, January 20, 2027");
+        assert_eq!(full_date(day(2026, 12, 26)), "Saturday, December 26, 2026");
+    }
+
+    #[test]
+    fn pane_lines_pad_for_the_plate_and_plain_lines_do_not() {
+        let look = PaneLook { fill: rgb(0xffffff), plate: None };
+        assert_eq!(
+            line_frame(16.0, Some(&look)),
+            LineFrame { inner_h: 6.0, inner_v: 2.0, leading: 16.0, trailing: 7.0, top: 2.0, bottom: 5.0, radius: 2.0 }
+        );
+        assert_eq!(
+            line_frame(16.0, None),
+            LineFrame { inner_h: 0.0, inner_v: 0.0, leading: 16.0, trailing: 4.0, top: 2.0, bottom: 2.0, radius: 4.0 }
+        );
+        assert_eq!(on_pastel(&Light::Running), Rgb { r: 0x15, g: 0x80, b: 0x3d });
+        assert_eq!(on_pastel(&Light::Other("x".into())), rgb(0x6b7280));
+    }
+
+    fn line(cwd: Option<&str>, has_window: bool, sid: Option<&str>) -> LiveSessionLine {
+        LiveSessionLine {
+            id: "row".into(),
+            session_id: sid.map(String::from),
+            name: "Fix the build".into(),
+            machine: "iMac".into(),
+            is_imac: true,
+            light: Light::Running,
+            has_window,
+            cwd: cwd.map(String::from),
+        }
+    }
+
+    #[test]
+    fn a_session_line_on_a_panel_uses_ink_and_a_plate_while_its_tab_shows() {
+        let waiting = BTreeSet::from(["s1".to_string()]);
+        let m = session_line(&line(Some("/w/alpha"), true, Some("s1")), 16.0, None, &waiting, false);
+        let pane = pane_color::color(&pane_color::folder_of("/w/alpha"));
+        assert_eq!(m.pane, Some(PaneLook { fill: pane_color::pastel(pane), plate: Some(pane) }));
+        assert_eq!(m.name_paint, Paint::Rgb(INK, 1.0));
+        assert_eq!(m.dot, Paint::Rgb(on_pastel(&Light::Running), 1.0));
+        assert!(m.waiting);
+        assert_eq!(m.tip, LINE_TIP_WAITING);
+        assert!(m.stop_enabled);
+
+        let stopping = session_line(&line(Some("/w/alpha"), true, Some("s1")), 16.0, None, &BTreeSet::new(), true);
+        assert_eq!(stopping.name_paint, Paint::Rgb(MUTED, 1.0));
+        assert!(!stopping.stop_enabled);
+        assert_eq!(stopping.tip, LINE_TIP_WINDOW);
+    }
+
+    #[test]
+    fn a_plain_session_line_fades_with_no_tab_and_while_stopping() {
+        let none = BTreeSet::new();
+        let m = session_line(&line(None, false, None), 16.0, None, &none, false);
+        assert_eq!(m.pane, None);
+        assert_eq!(m.name_paint, Paint::Primary(0.6));
+        assert_eq!(m.dot, Paint::System(DotColor::Green, 1.0));
+        assert_eq!(m.meta_paint, Paint::Secondary(0.7));
+        assert_eq!(m.tip, LINE_TIP_NO_TAB);
+        assert!(!m.stop_enabled, "no session id, nothing to stop");
+        assert_eq!(session_line(&line(None, true, None), 16.0, None, &none, false).name_paint, Paint::Primary(0.85));
+        assert_eq!(session_line(&line(None, true, None), 16.0, None, &none, true).name_paint, Paint::Primary(0.45));
+        // With no directory, the project's pane color is the line's.
+        let p = rgb(0x336699);
+        let m = session_line(&line(None, false, None), 16.0, Some(p), &none, false);
+        assert_eq!(m.pane, Some(PaneLook { fill: pane_color::pastel(p), plate: None }));
+        assert_eq!(m.name_paint, Paint::Rgb(MUTED, 1.0));
+    }
+
+    #[test]
+    fn a_lost_line_is_red_never_plated_and_dims_while_stopping() {
+        let t = tree("", None, 7);
+        let m = lost_line(&t, 16.0, None, false);
+        assert_eq!(m.dot, Paint::System(DotColor::Red, 1.0));
+        assert_eq!(m.meta, "MacBook · 2m");
+        assert_eq!(m.opacity, 1.0);
+        assert_eq!(m.stop_paint, Paint::Secondary(0.6));
+        let p = rgb(0x336699);
+        let m = lost_line(&t, 16.0, Some(p), true);
+        assert_eq!(m.pane, Some(PaneLook { fill: pane_color::pastel(p), plate: None }));
+        assert_eq!(m.dot, Paint::Rgb(on_pastel(&Light::Attention), 1.0));
+        assert_eq!(m.opacity, 0.35);
+        assert_eq!(m.frame.bottom, 5.0);
+    }
+
+    #[test]
+    fn the_tab_groups_families_counts_rows_and_lists_general() {
+        let d = TempDir::new("tabmodel");
+        let vault = d.path().join("vault");
+        let alpha = d.path().join("w/alpha");
+        let beta = d.path().join("w/beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        project(&vault, "Alpha", &[alpha.to_str().unwrap()]);
+        project(&vault, "Beta", &[beta.to_str().unwrap()]);
+        // Gamma is Alpha's child.
+        std::fs::create_dir_all(vault.join("Gamma")).unwrap();
+        std::fs::write(vault.join("Gamma/Tasks.md"), "---\nproject: Gamma\nstatus: active\nparent: Alpha\n---\n\n## Active\n").unwrap();
+        let mut s = service(&vault);
+        let (a, b) = (alpha.to_str().unwrap().to_string(), beta.to_str().unwrap().to_string());
+        let agents = vec![
+            agent("x", &a, "needs_input", Some("s1")),
+            agent("y", &b, "working", Some("s2")),
+            agent("z", "/nowhere", "idle", Some("s3")),
+        ];
+        s.prime_live(&agents, &[], Vec::new(), HashMap::new(), "/home/u");
+        let today = day(2026, 12, 26) + 12.0 * 3600.0;
+        let latest = HashMap::from([("Alpha".to_string(), today - 3600.0), ("Beta".to_string(), today - 3.0 * 86_400.0)]);
+        let (collapsed, waiting, stopping) = (BTreeSet::new(), BTreeSet::new(), HashSet::new());
+        let trees = vec![tree("", None, 9)];
+        let inp = TabInputs {
+            service: &s,
+            agents: &agents,
+            lost_trees: &trees,
+            search: "",
+            collapsed: &collapsed,
+            today,
+            now: today,
+            folder_latest: &latest,
+            waiting: &waiting,
+            stopping: &stopping,
+            home: "/home/u",
+        };
+        let m = build(&inp);
+        let g = m.general.as_ref().expect("the unfiled session and the tree with no cwd");
+        assert_eq!((g.lines.len(), g.lost.len()), (1, 1));
+        assert_eq!(g.lines[0].frame.leading, 16.0);
+        assert_eq!(m.empty_text, None);
+        let titles: Vec<_> = m.sections.iter().map(|s| (s.label.as_str(), s.count)).collect();
+        assert_eq!(titles, vec![("TODAY", 2), ("THIS WEEK", 1)]);
+        let today_rows = &m.sections[0].rows;
+        assert_eq!(today_rows.iter().map(|r| (r.name.as_str(), r.is_child)).collect::<Vec<_>>(),
+                   vec![("Alpha", false), ("Gamma", true)]);
+        assert_eq!(today_rows[0].light, Some(Light::Attention));
+        assert_eq!(today_rows[0].badge_folders, vec!["Alpha".to_string(), "Gamma".to_string()]);
+        assert_eq!(today_rows[0].age.as_deref(), Some("today"));
+        assert_eq!(today_rows[0].lines[0].frame.leading, 16.0);
+        assert_eq!(today_rows[1].leading, 18.0);
+        assert_eq!(today_rows[1].vertical, 5.0);
+        assert_eq!(today_rows[1].age, None, "no updated: and no session");
+        assert_eq!(today_rows[0].launch.cwd, a);
+        assert_eq!(today_rows[1].launch.cwd, "/home/u");
+        assert_eq!(today_rows[1].launch.tip, LAUNCH_TIP_HOME);
+        assert_eq!(m.sections[1].rows[0].age.as_deref(), Some("3d"));
+
+        // A collapsed section keeps its header and count, not its rows; a
+        // search hides General.
+        let collapsed = BTreeSet::from(["Today".to_string()]);
+        let m = build(&TabInputs { collapsed: &collapsed, search: "bet", ..inp });
+        assert!(m.general.is_none());
+        assert_eq!(m.sections.len(), 1);
+        assert_eq!(m.sections[0].title, "This Week");
+        let m = build(&TabInputs { collapsed: &collapsed, search: "", ..inp });
+        assert!(m.sections[0].collapsed && m.sections[0].rows.is_empty());
+        assert_eq!(m.sections[0].count, 2);
+        assert_eq!(m.sections[0].chevron, SYMBOL_COLLAPSED);
+        assert_eq!(m.sections[0].tip, EXPAND_TIP);
+        let m = build(&TabInputs { search: "zzz", ..inp });
+        assert_eq!(m.empty_text, Some(NO_MATCHES));
+    }
+
+    #[test]
+    fn an_empty_vault_says_no_projects_and_sections_toggle() {
+        let d = TempDir::new("tabempty");
+        let s = service(&d.path().join("vault"));
+        let (collapsed, waiting, stopping) = (BTreeSet::new(), BTreeSet::new(), HashSet::new());
+        let latest = HashMap::new();
+        let m = build(&TabInputs {
+            service: &s,
+            agents: &[],
+            lost_trees: &[],
+            search: "",
+            collapsed: &collapsed,
+            today: 0.0,
+            now: 0.0,
+            folder_latest: &latest,
+            waiting: &waiting,
+            stopping: &stopping,
+            home: "/h",
+        });
+        assert_eq!(m.empty_text, Some(NO_PROJECTS));
+        assert!(m.general.is_none());
+        assert_eq!(summary(&m), vec!["empty: No projects.".to_string()]);
+        let mut c = BTreeSet::new();
+        toggle_section(&mut c, "Today");
+        assert!(c.contains("Today"));
+        toggle_section(&mut c, "Today");
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn stopping_marks_go_with_their_lines() {
+        let mut stopping = HashSet::from(["x".to_string(), "gone".to_string(), "mac:1:1".to_string()]);
+        let agents = vec![agent("x", "/w", "working", None)];
+        prune_stopping(&mut stopping, &agents, &[tree("/w", None, 1)]);
+        assert_eq!(stopping, HashSet::from(["x".to_string(), "mac:1:1".to_string()]));
+    }
+}

@@ -1,0 +1,1357 @@
+//! The Projects tab's views (slice V4), built by hand from the plain values
+//! of [`crate::projects`]: VaultTabView's header bar, the General row, the
+//! recency sections and their headers, ProjectRowView, SessionLineView,
+//! LostTreeLineView, HeaderLight, DueChip and NewProjectSheet.
+//!
+//! Every decision is the model's ([`crate::projects::model::build`]); this
+//! file only turns a [`TabModel`] into views, keeps the view state Swift
+//! keeps in `@State` (the search, the collapsed sections, the stopping
+//! marks, the launch check marks, `today`, `folderLatestSession`), and
+//! hands clicks to [`crate::projects::actions`] through the platform's
+//! [`ProjectEffects`].
+//!
+//! SwiftUI redraws when a published value changes; the services here have
+//! no change callback, so a 2 second timer (the roster's own republish
+//! period) reads them and rebuilds the list only when the model changed.
+//! Where AppKit cannot draw what SwiftUI draws alike, the nearest AppKit is
+//! used and the difference named where it is made (listed as deferred in
+//! the slice's report): the hover effects, the section toggle animation,
+//! `hudTip` (AppKit's tool tip stands in) and the sheet's presentation.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
+
+use block2::RcBlock;
+use objc2::rc::{Retained, Weak};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{define_class, AllocAnyThread, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2_app_kit::{
+    NSAccessibility, NSBackingStoreType, NSBox, NSButton, NSClickGestureRecognizer, NSColor, NSControlTextEditingDelegate,
+    NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightRegular, NSFontWeightSemibold,
+    NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute,
+    NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSPopUpButton, NSStackView, NSStackViewDistribution,
+    NSStrikethroughStyleAttributeName, NSTextField, NSTextFieldDelegate, NSView, NSWindow, NSWindowStyleMask,
+    NSWorkspace,
+};
+use objc2_foundation::{
+    NSAttributedString, NSDictionary, NSEdgeInsets, NSNotification, NSNotificationCenter, NSNumber, NSObject,
+    NSObjectProtocol, NSOperationQueue, NSPoint, NSRect, NSSize, NSString,
+};
+
+use super::header::{add, app_font, chip, clear, code, label, line, scrolling, spacer, summary, wrapping};
+use super::markdown::{custom_box, divider, pin_size, stack};
+use crate::header::scale::{scale_for_width, AppFont, MIN_WIDTH, REFERENCE_WIDTH};
+use crate::lights::Light;
+use crate::markdown::layout::Tint;
+use crate::platform::defaults::UserDefaults;
+use crate::platform::main_thread;
+use crate::platform::timers::RunLoopTimer;
+use crate::platform::workspace::AppKitWorkspace;
+use crate::procs::gate::SessionHost;
+use crate::procs::host_procs::StrayTree;
+use crate::projects::actions::{self, ProjectEffects, Startup, Submit};
+use crate::projects::filing;
+use crate::projects::model::{
+    self, DueChipModel, GeneralModel, LaunchModel, LineFrame, LostLineModel, Paint, PaneLook, ProjectRowModel,
+    SectionModel, SessionLineModel, TabInputs, TabModel, AGE_PAINT, BAR_SYMBOL_PAINT, CHEVRON_PAINT, CONTROL_PAINT,
+    COUNT_FILL, COUNT_PAINT, SECTION_TITLE_PAINT,
+};
+use crate::projects::*;
+use crate::sessions::agent::AgentSession;
+use crate::sessions::refresh::SessionHistory;
+use crate::terminal::agents::AgentsService;
+use crate::terminal::Workspace;
+use crate::vault::service::VaultProjectService;
+use crate::vault::tree::LiveSessionLine;
+
+/// How often the tab reads the roster, the history and the vault: the
+/// roster's own republish period (`AgentsService`'s 2 s poll).
+const POLL_SECONDS: f64 = 2.0;
+
+/// `labelColor` and `secondaryLabelColor` are drawn at these alphas; SwiftUI's
+/// `.primary.opacity(a)` multiplies them, while AppKit's
+/// `colorWithAlphaComponent` replaces them, so the opacity is multiplied in.
+const LABEL_ALPHA: f64 = 0.85;
+const SECONDARY_ALPHA: f64 = 0.5;
+
+// MARK: - Colors and fonts
+
+fn paint(p: Paint) -> Retained<NSColor> {
+    match p {
+        Paint::Primary(a) if a >= 1.0 => NSColor::labelColor(),
+        Paint::Primary(a) => NSColor::labelColor().colorWithAlphaComponent(LABEL_ALPHA * a),
+        Paint::Secondary(a) if a >= 1.0 => NSColor::secondaryLabelColor(),
+        Paint::Secondary(a) => NSColor::secondaryLabelColor().colorWithAlphaComponent(SECONDARY_ALPHA * a),
+        Paint::System(c, a) if a >= 1.0 => super::dot_color(c),
+        Paint::System(c, a) => super::dot_color(c).colorWithAlphaComponent(a),
+        Paint::Rgb(rgb, a) => NSColor::colorWithSRGBRed_green_blue_alpha(
+            rgb.r as f64 / 255.0,
+            rgb.g as f64 / 255.0,
+            rgb.b as f64 / 255.0,
+            a,
+        ),
+    }
+}
+
+fn rgb_color(rgb: crate::vault::pane_color::Rgb) -> Retained<NSColor> {
+    paint(Paint::Rgb(rgb, 1.0))
+}
+
+fn semibold() -> NSFontWeight {
+    unsafe { NSFontWeightSemibold }
+}
+
+fn regular() -> NSFontWeight {
+    unsafe { NSFontWeightRegular }
+}
+
+/// `.font(.system(size:weight:))`.
+fn system(size: f64, weight: NSFontWeight) -> Retained<NSFont> {
+    NSFont::systemFontOfSize_weight(size, weight)
+}
+
+/// The header's font scale, as `header.rs` reads it.
+fn scale() -> f64 {
+    scale_for_width(MIN_WIDTH.max(REFERENCE_WIDTH))
+}
+
+/// An SF Symbol at a point size and weight (`Image(systemName:)` under
+/// `.font(.system(size:weight:))`).
+fn symbol(name: &str, size: f64, weight: NSFontWeight) -> Retained<NSImage> {
+    let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
+    else {
+        return NSImage::new();
+    };
+    let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, weight);
+    image.imageWithSymbolConfiguration(&config).unwrap_or(image)
+}
+
+fn symbol_view(mtm: MainThreadMarker, name: &str, size: f64, weight: NSFontWeight, color: &NSColor) -> Retained<NSImageView> {
+    let iv = NSImageView::imageViewWithImage(&symbol(name, size, weight), mtm);
+    iv.setContentTintColor(Some(color));
+    iv
+}
+
+#[allow(clippy::too_many_arguments)]
+fn symbol_button(
+    mtm: MainThreadMarker,
+    name: &str,
+    size: f64,
+    weight: NSFontWeight,
+    color: &NSColor,
+    target: &AnyObject,
+    action: objc2::runtime::Sel,
+    tag: isize,
+) -> Retained<NSButton> {
+    let b = unsafe { NSButton::buttonWithImage_target_action(&symbol(name, size, weight), Some(target), Some(action), mtm) };
+    b.setBordered(false);
+    b.setContentTintColor(Some(color));
+    b.setTag(tag);
+    b
+}
+
+fn tip(view: &NSView, text: &str) {
+    view.setToolTip(Some(&NSString::from_str(text)));
+}
+
+/// A text in a color and font, struck through when `strike`.
+fn styled(text: &str, color: &NSColor, font: &NSFont, strike: bool) -> Retained<NSAttributedString> {
+    if !strike {
+        return super::piece(text, color, font);
+    }
+    let one = NSNumber::new_isize(1);
+    let keys = unsafe { [NSForegroundColorAttributeName, NSFontAttributeName, NSStrikethroughStyleAttributeName] };
+    let values: [&AnyObject; 3] = [color.as_ref(), font.as_ref(), one.as_ref()];
+    let attrs = NSDictionary::from_slices(&keys, &values);
+    unsafe { NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &NSString::from_str(text), Some(&attrs)) }
+}
+
+/// A horizontal stack whose spacers take the slack.
+fn row_stack(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
+    let s = stack(mtm, false, spacing);
+    s.setDistribution(NSStackViewDistribution::Fill);
+    s
+}
+
+/// `Spacer(minLength:)`.
+fn spacer_min(mtm: MainThreadMarker, min: f64) -> Retained<NSView> {
+    let s = spacer(mtm);
+    s.widthAnchor().constraintGreaterThanOrEqualToConstant(min).setActive(true);
+    s
+}
+
+/// `Circle().fill(color).frame(width: dot, height: dot)` centered in a
+/// `width` by `height` frame.
+fn dot(mtm: MainThreadMarker, color: &NSColor, size: f64, width: f64, height: f64) -> Retained<NSView> {
+    let holder = NSView::new(mtm);
+    pin_size(&holder, NSSize::new(width, height));
+    let b = custom_box(mtm, Tint::Clear, None, 0.0, size / 2.0);
+    b.setFillColor(color);
+    b.setTranslatesAutoresizingMaskIntoConstraints(false);
+    pin_size(&b, NSSize::new(size, size));
+    holder.addSubview(&b);
+    b.centerXAnchor().constraintEqualToAnchor(&holder.centerXAnchor()).setActive(true);
+    b.centerYAnchor().constraintEqualToAnchor(&holder.centerYAnchor()).setActive(true);
+    holder
+}
+
+fn click(mtm: MainThreadMarker, target: &ProjectsTarget, view: &NSView) {
+    let g = unsafe {
+        NSClickGestureRecognizer::initWithTarget_action(NSClickGestureRecognizer::alloc(mtm), Some(target.any()), Some(sel!(clicked:)))
+    };
+    view.addGestureRecognizer(&g);
+}
+
+fn as_view<T: AsRef<NSView>>(v: &T) -> Retained<NSView> {
+    v.as_ref().retain()
+}
+
+// MARK: - The state the views keep
+
+/// What the tab reads and acts through.
+pub struct ProjectsDeps {
+    pub projects: Arc<Mutex<VaultProjectService>>,
+    pub agents: Option<Arc<AgentsService>>,
+    pub history: Option<Arc<SessionHistory>>,
+    pub fx: Arc<dyn ProjectEffects + Send + Sync>,
+}
+
+/// A click on a view that is not a control.
+#[derive(Clone, Debug)]
+enum Click {
+    Section(String),
+    Light(usize),
+    Stop(usize),
+    Open(usize),
+}
+
+/// A drawn row: its sessions' folders (None for General), its launch and
+/// its manuscript.
+struct RowEntry {
+    folders: Option<Vec<String>>,
+    launch: Option<LaunchModel>,
+    manuscript: Option<String>,
+}
+
+/// What the last rebuild's tags and clicks index.
+#[derive(Default)]
+struct Tables {
+    rows: Vec<RowEntry>,
+    /// Each session line and the row it is under.
+    lines: Vec<(SessionLineModel, usize)>,
+    lost: Vec<LostLineModel>,
+    clicks: Vec<(Retained<NSView>, Click)>,
+}
+
+/// The new project sheet's window and controls.
+struct Sheet {
+    window: Retained<NSWindow>,
+    name: Retained<NSTextField>,
+    parent: Retained<NSPopUpButton>,
+    error: Retained<NSTextField>,
+    create: Retained<NSButton>,
+    existing: HashSet<String>,
+    vault: Option<PathBuf>,
+    choices: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct Observers(Vec<(Retained<NSNotificationCenter>, Retained<ProtocolObject<dyn NSObjectProtocol>>)>);
+
+impl Drop for Observers {
+    fn drop(&mut self) {
+        for (center, o) in self.0.drain(..) {
+            unsafe { center.removeObserver(o.as_ref()) };
+        }
+    }
+}
+
+pub struct Ivars {
+    deps: Option<Arc<ProjectsDeps>>,
+    search: RefCell<String>,
+    collapsed: RefCell<BTreeSet<String>>,
+    stopping: RefCell<HashSet<String>>,
+    /// Project names whose launch button shows the check mark.
+    launched: RefCell<HashSet<String>>,
+    /// `VaultTabView.today`: set on appearing and on a day change, sleep or
+    /// clock change, never read from the clock per row.
+    today: Cell<f64>,
+    folder_latest: RefCell<HashMap<String, f64>>,
+    filing_signature: Cell<Option<u64>>,
+    filing_in_flight: Cell<bool>,
+    last: RefCell<Option<TabModel>>,
+    tables: RefCell<Tables>,
+    /// Each drawn row's live sessions, read at the last tick (the light's
+    /// and the lines' clicks choose among them).
+    row_sessions: RefCell<Vec<Vec<AgentSession>>>,
+    search_field: RefCell<Option<Retained<NSTextField>>>,
+    clear_button: RefCell<Option<Retained<NSButton>>>,
+    list: RefCell<Option<Retained<NSStackView>>>,
+    sheet: RefCell<Option<Sheet>>,
+    timer: RefCell<Option<RunLoopTimer>>,
+    observers: RefCell<Observers>,
+}
+
+define_class!(
+    // The Projects tab's controls, clicks and text fields.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudProjectsTarget"]
+    #[ivars = Ivars]
+    pub struct ProjectsTarget;
+
+    unsafe impl NSObjectProtocol for ProjectsTarget {}
+
+    unsafe impl NSControlTextEditingDelegate for ProjectsTarget {
+        /// The search field filters as typed (Swift binds it, with no
+        /// debounce); the sheet's name field enables Create.
+        #[unsafe(method(controlTextDidChange:))]
+        fn control_text_did_change(&self, n: &NSNotification) {
+            let Some(object) = n.object() else { return };
+            let is = |f: Option<&Retained<NSTextField>>| {
+                f.is_some_and(|f| std::ptr::eq(&*object as *const AnyObject, &**f as *const NSTextField as *const AnyObject))
+            };
+            if is(self.ivars().search_field.borrow().as_ref()) {
+                let text = self.ivars().search_field.borrow().as_ref().map(|f| f.stringValue().to_string()).unwrap_or_default();
+                *self.ivars().search.borrow_mut() = text;
+                self.show_clear();
+                self.refresh(false);
+            } else if is(self.ivars().sheet.borrow().as_ref().map(|s| &s.name)) {
+                self.sheet_controls();
+            }
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for ProjectsTarget {}
+
+    impl ProjectsTarget {
+        #[unsafe(method(clicked:))]
+        fn clicked(&self, sender: &NSClickGestureRecognizer) {
+            let Some(view) = sender.view() else { return };
+            let found = self
+                .ivars()
+                .tables
+                .borrow()
+                .clicks
+                .iter()
+                .find(|(v, _)| std::ptr::eq(&**v, &*view))
+                .map(|(_, c)| c.clone());
+            match found {
+                Some(Click::Section(title)) => {
+                    model::toggle_section(&mut self.ivars().collapsed.borrow_mut(), &title);
+                    self.refresh(true);
+                }
+                Some(Click::Light(row)) => self.focus(row),
+                Some(Click::Stop(line)) => self.stop_line(line),
+                Some(Click::Open(line)) => self.open_line(line),
+                None => {}
+            }
+        }
+
+        #[unsafe(method(clearSearch:))]
+        fn clear_search(&self, _sender: Option<&AnyObject>) {
+            if let Some(f) = self.ivars().search_field.borrow().as_ref() {
+                f.setStringValue(&NSString::from_str(""));
+            }
+            self.ivars().search.borrow_mut().clear();
+            self.show_clear();
+            self.refresh(false);
+        }
+
+        #[unsafe(method(newProject:))]
+        fn new_project(&self, sender: Option<&NSButton>) {
+            self.open_sheet(sender.and_then(|s| s.window()));
+        }
+
+        /// `projectService.refresh()`.
+        #[unsafe(method(refreshProjects:))]
+        fn refresh_projects(&self, _sender: Option<&AnyObject>) {
+            if let Some(deps) = self.ivars().deps.clone() {
+                rescan_then_redraw(deps.projects.clone());
+            }
+        }
+
+        #[unsafe(method(launchClicked:))]
+        fn launch_clicked(&self, sender: &NSButton) {
+            self.launch(sender.tag() as usize, false);
+        }
+
+        /// The launch button's right-click menu: tag `row * 2`, plus one for
+        /// the MacBook.
+        #[unsafe(method(launchOn:))]
+        fn launch_on(&self, sender: &NSMenuItem) {
+            let tag = sender.tag() as usize;
+            self.launch(tag / 2, tag % 2 == 1);
+        }
+
+        #[unsafe(method(manuscriptorClicked:))]
+        fn manuscriptor_clicked(&self, sender: &NSButton) {
+            let dir = self.ivars().tables.borrow().rows.get(sender.tag() as usize).and_then(|r| r.manuscript.clone());
+            if let (Some(dir), Some(deps)) = (dir, self.ivars().deps.clone()) {
+                deps.fx.open_in_manuscriptor(&dir);
+            }
+        }
+
+        #[unsafe(method(lostStop:))]
+        fn lost_stop(&self, sender: &NSButton) {
+            self.stop_lost(sender.tag() as usize);
+        }
+
+        #[unsafe(method(sheetCancel:))]
+        fn sheet_cancel(&self, _sender: Option<&AnyObject>) {
+            self.close_sheet();
+        }
+
+        #[unsafe(method(sheetCreate:))]
+        fn sheet_create(&self, _sender: Option<&AnyObject>) {
+            self.create_project();
+        }
+    }
+);
+
+impl ProjectsTarget {
+    fn new(mtm: MainThreadMarker, deps: Option<ProjectsDeps>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars {
+            deps: deps.map(Arc::new),
+            search: RefCell::new(String::new()),
+            collapsed: RefCell::new(BTreeSet::new()),
+            stopping: RefCell::new(HashSet::new()),
+            launched: RefCell::new(HashSet::new()),
+            today: Cell::new(crate::vault::now()),
+            folder_latest: RefCell::new(HashMap::new()),
+            filing_signature: Cell::new(None),
+            filing_in_flight: Cell::new(false),
+            last: RefCell::new(None),
+            tables: RefCell::new(Tables::default()),
+            row_sessions: RefCell::new(Vec::new()),
+            search_field: RefCell::new(None),
+            clear_button: RefCell::new(None),
+            list: RefCell::new(None),
+            sheet: RefCell::new(None),
+            timer: RefCell::new(None),
+            observers: RefCell::new(Observers::default()),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn any(&self) -> &AnyObject {
+        self.as_ref()
+    }
+
+    fn show_clear(&self) {
+        let empty = self.ivars().search.borrow().is_empty();
+        if let Some(b) = self.ivars().clear_button.borrow().as_ref() {
+            b.setHidden(empty);
+        }
+    }
+
+    // MARK: Reading the services
+
+    /// Reads the services and redraws the list when what it shows changed
+    /// (always when `force`). The vault service is only ever tried: a
+    /// filing holds it across git lookups, and the tick is skipped then.
+    fn refresh(&self, force: bool) {
+        let Some(deps) = self.ivars().deps.clone() else { return };
+        let (agents, lost_trees, waiting) = match &deps.agents {
+            Some(a) => {
+                let st = a.state();
+                (st.agents, st.lost_trees, a.open_wait().waiting())
+            }
+            None => Default::default(),
+        };
+        let history = deps.history.as_ref().map(|h| h.state()).unwrap_or_default();
+        let Ok(service) = deps.projects.try_lock() else { return };
+        let home = crate::procs::home_dir();
+
+        // `.task(id: filingSignature)`: file again when an input changed.
+        let signature = filing::signature(
+            history.sessions.len(),
+            &agents,
+            &lost_trees,
+            history.tallies.generation,
+            crate::sessions::filing::claims_signature(&home),
+            service.filing_generation(),
+        );
+        if self.ivars().filing_signature.get() != Some(signature) && !self.ivars().filing_in_flight.get() {
+            self.ivars().filing_signature.set(Some(signature));
+            self.ivars().filing_in_flight.set(true);
+            let projects = deps.projects.clone();
+            let (agents, lost_cwds) = (agents.clone(), lost_trees.iter().map(|t| t.cwd.clone()).collect::<Vec<_>>());
+            let (sessions, counts, home) = (history.sessions.clone(), history.tallies.counts.clone(), home.clone());
+            std::thread::spawn(move || {
+                let latest = {
+                    let mut p = projects.lock().unwrap_or_else(|e| e.into_inner());
+                    p.prime_live(&agents, &lost_cwds, filing::history_to_file(&sessions), counts, &home);
+                    filing::folder_latest_session(&p, &sessions)
+                };
+                main_thread::post(Box::new(move || {
+                    with_projects(|t| {
+                        *t.ivars().folder_latest.borrow_mut() = latest;
+                        t.ivars().filing_in_flight.set(false);
+                        t.refresh(true);
+                    });
+                }));
+            });
+        }
+
+        model::prune_stopping(&mut self.ivars().stopping.borrow_mut(), &agents, &lost_trees);
+        let built = {
+            let search = self.ivars().search.borrow();
+            let collapsed = self.ivars().collapsed.borrow();
+            let folder_latest = self.ivars().folder_latest.borrow();
+            let stopping = self.ivars().stopping.borrow();
+            model::build(&TabInputs {
+                service: &service,
+                agents: &agents,
+                lost_trees: &lost_trees,
+                search: &search,
+                collapsed: &collapsed,
+                today: self.ivars().today.get(),
+                now: crate::vault::now(),
+                folder_latest: &folder_latest,
+                waiting: &waiting,
+                stopping: &stopping,
+                home: &home,
+            })
+        };
+        let changed = self.ivars().last.borrow().as_ref() != Some(&built);
+        if changed || force {
+            self.rebuild(&built);
+            *self.ivars().last.borrow_mut() = Some(built);
+        }
+        // The rows' sessions at this tick, for the clicks.
+        let sessions: Vec<Vec<AgentSession>> = self
+            .ivars()
+            .tables
+            .borrow()
+            .rows
+            .iter()
+            .map(|r| {
+                let found = match &r.folders {
+                    Some(f) => service.live_sessions_for_folders(f, &agents),
+                    None => service.general_sessions(&agents),
+                };
+                found.into_iter().cloned().collect()
+            })
+            .collect();
+        *self.ivars().row_sessions.borrow_mut() = sessions;
+    }
+
+    /// `onAppear`: start the service on the current vault when it has
+    /// none, else rescan it; warm the roster; load the history when empty.
+    fn appeared(&self) {
+        let Some(deps) = self.ivars().deps.clone() else { return };
+        self.ivars().today.set(crate::vault::now());
+        let current = crate::vault::access::current_vault_path(&UserDefaults::standard(), |p| Path::new(p).is_dir());
+        let projects = deps.projects.clone();
+        std::thread::spawn(move || {
+            let vault = projects.lock().unwrap_or_else(|e| e.into_inner()).vault_path().map(Path::to_path_buf);
+            match actions::startup(vault.as_deref(), current.as_deref().map(Path::new)) {
+                Startup::Start(path) => {
+                    // As the shell's `start_vault_services`: scanned unlocked,
+                    // then swapped in.
+                    let mut fresh = VaultProjectService::shared_locator();
+                    fresh.start(Some(path.clone()));
+                    *projects.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+                    let vault = path.to_string_lossy().into_owned();
+                    main_thread::post(Box::new(move || super::shell::watch_vault(&vault)));
+                }
+                Startup::Refresh => {
+                    actions::rescan(&projects);
+                }
+            }
+            changed();
+        });
+        if let Some(a) = &deps.agents {
+            a.start();
+        }
+        if let Some(h) = deps.history.clone() {
+            if actions::history_needs_refresh(h.state().sessions.len()) {
+                std::thread::spawn(move || h.refresh());
+            }
+        }
+        self.refresh(true);
+    }
+
+    fn start_watching(&self, mtm: MainThreadMarker) {
+        if self.ivars().timer.borrow().is_some() {
+            return;
+        }
+        let weak = Weak::from_retained(&self.retain());
+        let tick = weak.clone();
+        *self.ivars().timer.borrow_mut() = Some(RunLoopTimer::repeating(mtm, POLL_SECONDS, Some(0.5), move || {
+            if let Some(t) = tick.load() {
+                t.refresh(false);
+            }
+        }));
+        // `today = Date()` on a day change, a clock change and a wake.
+        let block = RcBlock::new(move |_n: NonNull<NSNotification>| {
+            if let Some(t) = weak.load() {
+                t.ivars().today.set(crate::vault::now());
+                t.refresh(true);
+            }
+        });
+        let main = NSOperationQueue::mainQueue();
+        let day_changed = NSString::from_str("NSCalendarDayChangedNotification");
+        let pairs: [(Retained<NSNotificationCenter>, &NSString); 3] = unsafe {
+            [
+                (NSNotificationCenter::defaultCenter(), &day_changed),
+                (NSNotificationCenter::defaultCenter(), objc2_foundation::NSSystemClockDidChangeNotification),
+                (NSWorkspace::sharedWorkspace().notificationCenter(), objc2_app_kit::NSWorkspaceDidWakeNotification),
+            ]
+        };
+        let mut observers = self.ivars().observers.borrow_mut();
+        for (center, name) in pairs {
+            let o = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, Some(&main), &block) };
+            observers.0.push((center, o));
+        }
+    }
+
+    // MARK: Clicks
+
+    /// A header light: the row's session that most needs Ben.
+    fn focus(&self, row: usize) {
+        let Some(deps) = self.ivars().deps.clone() else { return };
+        let sessions = self.ivars().row_sessions.borrow().get(row).cloned().unwrap_or_default();
+        let general = self.ivars().tables.borrow().rows.get(row).is_some_and(|r| r.folders.is_none());
+        let refs: Vec<&AgentSession> = sessions.iter().collect();
+        let now = crate::vault::now();
+        if general {
+            actions::focus_general(&*deps.fx, &refs, now);
+        } else {
+            actions::focus_row(&*deps.fx, &refs, now);
+        }
+    }
+
+    fn open_line(&self, line: usize) {
+        let Some(deps) = self.ivars().deps.clone() else { return };
+        let Some((id, row)) = self.ivars().tables.borrow().lines.get(line).map(|(l, r)| (l.id.clone(), *r)) else { return };
+        let sessions = self.ivars().row_sessions.borrow().get(row).cloned().unwrap_or_default();
+        let refs: Vec<&AgentSession> = sessions.iter().collect();
+        actions::open_line(&*deps.fx, &id, &refs);
+    }
+
+    /// The session line's ×: struck through at once, the stop off the main
+    /// thread, and on failure the mark cleared and the alert shown.
+    fn stop_line(&self, line: usize) {
+        let Some(deps) = self.ivars().deps.clone() else { return };
+        let Some(l) = self.ivars().tables.borrow().lines.get(line).map(|(l, _)| l.clone()) else { return };
+        let (Some(sid), true) = (l.session_id.clone(), l.stop_enabled) else { return };
+        self.ivars().stopping.borrow_mut().insert(l.id.clone());
+        self.refresh(true);
+        let fx = deps.fx.clone();
+        std::thread::spawn(move || {
+            if let Some(alert) = actions::stop_session(&*fx, &sid, l.is_imac, &l.name) {
+                unmark_then_alert(l.id, alert);
+            }
+        });
+    }
+
+    fn stop_lost(&self, index: usize) {
+        let Some(deps) = self.ivars().deps.clone() else { return };
+        let Some(l) = self.ivars().tables.borrow().lost.get(index).cloned() else { return };
+        if l.stopping {
+            return;
+        }
+        self.ivars().stopping.borrow_mut().insert(l.id.clone());
+        self.refresh(true);
+        let fx = deps.fx.clone();
+        std::thread::spawn(move || {
+            if let Some(alert) = actions::stop_tree(&*fx, &l.tree) {
+                unmark_then_alert(l.id, alert);
+            }
+        });
+    }
+
+    /// `launch(cwd:onThisMac:)`: the launch, then the check mark for
+    /// `LAUNCHED_SECONDS`.
+    fn launch(&self, row: usize, on_this_mac: bool) {
+        let Some(deps) = self.ivars().deps.clone() else { return };
+        let Some(l) = self.ivars().tables.borrow().rows.get(row).and_then(|r| r.launch.clone()) else { return };
+        deps.fx.launch(&l.project_name, &l.cwd, &l.vault_folder, on_this_mac);
+        self.ivars().launched.borrow_mut().insert(l.project_name.clone());
+        self.refresh(true);
+        main_thread::post_after(
+            LAUNCHED_SECONDS,
+            Box::new(move || {
+                with_projects(|t| {
+                    t.ivars().launched.borrow_mut().remove(&l.project_name);
+                    t.refresh(true);
+                });
+            }),
+        );
+    }
+
+    // MARK: The list
+
+    fn rebuild(&self, m: &TabModel) {
+        let Some(list) = self.ivars().list.borrow().clone() else { return };
+        let mtm = self.mtm();
+        clear(&list);
+        *self.ivars().tables.borrow_mut() = Tables::default();
+        for v in self.views(mtm, m) {
+            add(&list, &v);
+        }
+    }
+
+    /// The list's views, top to bottom, with their clicks recorded.
+    fn views(&self, mtm: MainThreadMarker, m: &TabModel) -> Vec<Retained<NSView>> {
+        let mut out = vec![];
+        if let Some(g) = &m.general {
+            out.push(self.general_row(mtm, g));
+        }
+        if let Some(text) = m.empty_text {
+            out.push(empty_text(mtm, text));
+        }
+        for s in &m.sections {
+            out.push(self.section_header(mtm, s));
+            for r in &s.rows {
+                out.push(self.project_row(mtm, r));
+            }
+        }
+        out
+    }
+
+    fn record(&self, view: &NSView, c: Click) {
+        click(self.mtm(), self, view);
+        self.ivars().tables.borrow_mut().clicks.push((view.retain(), c));
+    }
+
+    /// `sectionHeader`: chevron, uppercase title, count chip, one button.
+    fn section_header(&self, mtm: MainThreadMarker, s: &SectionModel) -> Retained<NSView> {
+        let k = scale();
+        let row = row_stack(mtm, SECTION_SPACING);
+        row.setEdgeInsets(NSEdgeInsets { top: SECTION_PAD_TOP, left: SECTION_PAD_H, bottom: SECTION_PAD_BOTTOM, right: SECTION_PAD_H });
+        add(&row, &symbol_view(mtm, s.chevron, CHEVRON_SIZE * k, semibold(), &paint(CHEVRON_PAINT)));
+        let title_font = super::markdown::family_font(AppFont::Caption.family(), AppFont::Caption.size(k), semibold());
+        add(&row, &label(mtm, &s.label, &title_font, &paint(SECTION_TITLE_PAINT)));
+        add(&row, &chip(mtm, &s.count.to_string(), &code(COUNT_SIZE * k, crate::header::scale::Weight::Regular), &paint(COUNT_PAINT), &paint(COUNT_FILL)));
+        add(&row, &spacer(mtm));
+        tip(&row, s.tip);
+        self.record(&row, Click::Section(s.title.to_string()));
+        as_view(&row)
+    }
+
+    /// `HeaderLight`: a 7 point dot padded 3, a click opening the session
+    /// that most needs Ben.
+    fn header_light(&self, mtm: MainThreadMarker, light: &Light, light_tip: Option<&str>, row: usize) -> Retained<NSView> {
+        let side = HEADER_DOT + 2.0 * HEADER_DOT_PAD;
+        let v = dot(mtm, &super::dot_color(light.color()), HEADER_DOT, side, side);
+        if let Some(t) = light_tip {
+            tip(&v, t);
+        }
+        self.record(&v, Click::Light(row));
+        v
+    }
+
+    /// `GeneralRowView`.
+    fn general_row(&self, mtm: MainThreadMarker, g: &GeneralModel) -> Retained<NSView> {
+        let k = scale();
+        let row = self.push_row(RowEntry { folders: None, launch: None, manuscript: None });
+        let col = stack(mtm, true, 0.0);
+        col.setAlignment(NSLayoutAttribute::Width);
+        let head = row_stack(mtm, ROW_SPACING);
+        head.setEdgeInsets(NSEdgeInsets { top: GENERAL_VERTICAL, left: GENERAL_LEADING, bottom: GENERAL_VERTICAL, right: 0.0 });
+        add(&head, &name_text(mtm, GENERAL_TITLE, ROW_NAME_SIZE * k, semibold()));
+        if let Some(light) = &g.light {
+            add(&head, &self.header_light(mtm, light, g.light_tip, row));
+        }
+        add(&head, &spacer(mtm));
+        add(&col, &head);
+        for l in &g.lines {
+            add(&col, &self.session_line(mtm, l, row));
+        }
+        for l in &g.lost {
+            add(&col, &self.lost_line(mtm, l));
+        }
+        as_view(&col)
+    }
+
+    fn push_row(&self, entry: RowEntry) -> usize {
+        let mut t = self.ivars().tables.borrow_mut();
+        t.rows.push(entry);
+        t.rows.len() - 1
+    }
+
+    /// `ProjectRowView`: the header, then its lines and lost trees.
+    fn project_row(&self, mtm: MainThreadMarker, r: &ProjectRowModel) -> Retained<NSView> {
+        let k = scale();
+        let row = self.push_row(RowEntry {
+            folders: Some(r.badge_folders.clone()),
+            launch: Some(r.launch.clone()),
+            manuscript: r.manuscript_dir.clone(),
+        });
+        let col = stack(mtm, true, 0.0);
+        col.setAlignment(NSLayoutAttribute::Width);
+        let head = row_stack(mtm, ROW_SPACING);
+        head.setEdgeInsets(NSEdgeInsets { top: r.vertical, left: r.leading, bottom: r.vertical, right: 0.0 });
+        add(&head, &name_text(mtm, &r.name, ROW_NAME_SIZE * k, if r.semibold { semibold() } else { regular() }));
+        if let Some(light) = &r.light {
+            add(&head, &self.header_light(mtm, light, r.light_tip, row));
+        }
+        if let Some(due) = &r.due {
+            add(&head, &due_chip(mtm, due, k));
+        }
+        add(&head, &spacer(mtm));
+        if r.manuscript_dir.is_some() {
+            let b = symbol_button(
+                mtm,
+                SYMBOL_MANUSCRIPTOR,
+                CONTROL_SYMBOL_SIZE * k,
+                regular(),
+                &paint(CONTROL_PAINT),
+                self.any(),
+                sel!(manuscriptorClicked:),
+                row as isize,
+            );
+            tip(&b, MANUSCRIPTOR_TIP);
+            add(&head, &b);
+        }
+        if let Some(age) = &r.age {
+            add(&head, &label(mtm, age, &code(AGE_SIZE * k, crate::header::scale::Weight::Regular), &paint(AGE_PAINT)));
+        }
+        add(&head, &self.launch_button(mtm, &r.launch, row, k));
+        add(&col, &head);
+        for l in &r.lines {
+            add(&col, &self.session_line(mtm, l, row));
+        }
+        for l in &r.lost {
+            add(&col, &self.lost_line(mtm, l));
+        }
+        as_view(&col)
+    }
+
+    /// `magicLaunchButton`: a click starts on the iMac; the right-click
+    /// menu chooses the machine.
+    fn launch_button(&self, mtm: MainThreadMarker, l: &LaunchModel, row: usize, k: f64) -> Retained<NSButton> {
+        let (name, color) = model::launch_symbol(self.ivars().launched.borrow().contains(&l.project_name));
+        let b = symbol_button(mtm, name, CONTROL_SYMBOL_SIZE * k, semibold(), &paint(color), self.any(), sel!(launchClicked:), row as isize);
+        tip(&b, l.tip);
+        let menu = NSMenu::new(mtm);
+        for (i, title) in [LAUNCH_ON_IMAC, LAUNCH_ON_MACBOOK].iter().enumerate() {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    Some(sel!(launchOn:)),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe { item.setTarget(Some(self.any())) };
+            item.setTag((row * 2 + i) as isize);
+            menu.addItem(&item);
+        }
+        unsafe { b.setMenu(Some(&menu)) };
+        b
+    }
+
+    /// `SessionLineView`: the stop dot, then the name, the clock while it
+    /// waits to open, and the machine, as one click.
+    fn session_line(&self, mtm: MainThreadMarker, l: &SessionLineModel, row: usize) -> Retained<NSView> {
+        let k = scale();
+        let index = {
+            let mut t = self.ivars().tables.borrow_mut();
+            t.lines.push((l.clone(), row));
+            t.lines.len() - 1
+        };
+        let on_panel = l.pane.is_some();
+        let line_row = row_stack(mtm, LINE_SPACING);
+        // The stop control shows the dot; Swift swaps in the × under the
+        // pointer (a hover, deferred), so the dot is what shows at rest.
+        let stop = dot(mtm, &paint(l.dot), LINE_DOT, STOP_FRAME_W, STOP_FRAME_H);
+        tip(&stop, STOP_SESSION);
+        if l.stop_enabled {
+            self.record(&stop, Click::Stop(index));
+        }
+        add(&line_row, &stop);
+        let open = row_stack(mtm, LINE_SPACING);
+        let font = system(LINE_NAME_SIZE * k, regular());
+        let name = line(mtm, &l.name, &font, &paint(l.name_paint));
+        name.setAttributedStringValue(&styled(&l.name, &paint(l.name_paint), &font, l.stopping));
+        add(&open, &name);
+        add(&open, &spacer_min(mtm, LINE_SPACER_MIN));
+        if l.waiting {
+            let clock = symbol_view(mtm, SYMBOL_CLOCK, LINE_META_SIZE * k, regular(), &paint(model::clock_paint(on_panel)));
+            clock.setAccessibilityLabel(Some(&NSString::from_str(OPENS_WHEN_TURN_ENDS)));
+            add(&open, &clock);
+        }
+        add(&open, &label(mtm, &l.machine, &code(LINE_META_SIZE * k, crate::header::scale::Weight::Regular), &paint(l.meta_paint)));
+        tip(&open, l.tip);
+        self.record(&open, Click::Open(index));
+        add(&line_row, &open);
+        pane_line(mtm, &line_row, &l.frame, l.pane.as_ref())
+    }
+
+    /// `LostTreeLineView`.
+    fn lost_line(&self, mtm: MainThreadMarker, l: &LostLineModel) -> Retained<NSView> {
+        let k = scale();
+        let index = {
+            let mut t = self.ivars().tables.borrow_mut();
+            t.lost.push(l.clone());
+            t.lost.len() - 1
+        };
+        let r = row_stack(mtm, LINE_SPACING);
+        add(&r, &dot(mtm, &paint(l.dot), LINE_DOT, LOST_DOT_FRAME, LINE_DOT));
+        add(&r, &line(mtm, &l.command, &code(LOST_COMMAND_SIZE * k, crate::header::scale::Weight::Regular), &paint(l.command_paint)));
+        add(&r, &spacer_min(mtm, LINE_SPACER_MIN));
+        add(&r, &label(mtm, &l.meta, &code(LINE_META_SIZE * k, crate::header::scale::Weight::Regular), &paint(l.meta_paint)));
+        let b = symbol_button(mtm, SYMBOL_STOP, LINE_STOP_SIZE * k, semibold(), &paint(l.stop_paint), self.any(), sel!(lostStop:), index as isize);
+        b.widthAnchor().constraintEqualToConstant(STOP_FRAME_W).setActive(true);
+        b.setEnabled(!l.stopping);
+        tip(&b, STOP_TREE_TIP);
+        add(&r, &b);
+        let v = pane_line(mtm, &r, &l.frame, l.pane.as_ref());
+        v.setAlphaValue(l.opacity);
+        tip(&v, &l.tip);
+        v
+    }
+
+    // MARK: The new project sheet
+
+    fn open_sheet(&self, parent: Option<Retained<NSWindow>>) {
+        let Some(deps) = self.ivars().deps.clone() else { return };
+        let Some(parent) = parent else { return };
+        if self.ivars().sheet.borrow().is_some() {
+            return;
+        }
+        // The sheet reads the projects as they stand; a busy service (a
+        // filing in flight) is waited for, as Swift's main actor would.
+        let (existing, candidates, vault) = {
+            let p = deps.projects.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                p.projects().iter().map(|q| q.name.to_lowercase()).collect::<HashSet<_>>(),
+                crate::vault::tree::project_tree::parent_candidates(p.projects()),
+                p.vault_path().map(Path::to_path_buf),
+            )
+        };
+        let vault = vault.or_else(|| {
+            crate::vault::access::current_vault_path(&UserDefaults::standard(), |p| Path::new(p).is_dir()).map(PathBuf::from)
+        });
+        let mtm = self.mtm();
+        let sheet = new_project_sheet(mtm, self, actions::parent_choices(&candidates), existing, vault);
+        parent.beginSheet_completionHandler(&sheet.window, None);
+        sheet.window.makeFirstResponder(Some(&sheet.name));
+        *self.ivars().sheet.borrow_mut() = Some(sheet);
+        self.sheet_controls();
+    }
+
+    fn sheet_controls(&self) {
+        if let Some(s) = self.ivars().sheet.borrow().as_ref() {
+            s.create.setEnabled(actions::create_enabled(&s.name.stringValue().to_string()));
+        }
+    }
+
+    fn close_sheet(&self) {
+        let Some(s) = self.ivars().sheet.borrow_mut().take() else { return };
+        if let Some(parent) = s.window.sheetParent() {
+            parent.endSheet(&s.window);
+        }
+        s.window.orderOut(None);
+    }
+
+    /// `NewProjectSheet.create`, then `onCreate`: the new folder's row
+    /// inserted at once, then a full rescan in the background.
+    fn create_project(&self) {
+        let Some(deps) = self.ivars().deps.clone() else { return };
+        let outcome = {
+            let sheet = self.ivars().sheet.borrow();
+            let Some(s) = sheet.as_ref() else { return };
+            let name = s.name.stringValue().to_string();
+            let index = s.parent.indexOfSelectedItem().max(0) as usize;
+            let parent = s.choices.get(index).map(|c| c.1.clone()).unwrap_or_default();
+            s.error.setHidden(true);
+            let create = |vault: &Path, name: &str, parent: Option<&str>| {
+                crate::vault::manager::create_project(vault, name, parent, crate::vault::now())
+            };
+            actions::submit(s.vault.as_deref(), &s.existing, &name, &parent, &create)
+        };
+        match outcome {
+            Submit::Nothing => {}
+            Submit::Error(text) => {
+                if let Some(s) = self.ivars().sheet.borrow().as_ref() {
+                    s.error.setStringValue(&NSString::from_str(&text));
+                    s.error.setHidden(false);
+                }
+            }
+            Submit::Created(folder) => {
+                deps.projects.lock().unwrap_or_else(|e| e.into_inner()).insert_project(&folder);
+                self.close_sheet();
+                self.refresh(true);
+                rescan_then_redraw(deps.projects.clone());
+            }
+        }
+    }
+}
+
+/// The stop failed: the mark cleared and the list redrawn, then the alert
+/// (a warning in Swift; `run_alert` shows AppKit's default style), run on
+/// the main thread while this one waits.
+fn unmark_then_alert(id: String, alert: actions::Alert) {
+    main_thread::post(Box::new(move || {
+        with_projects(|t| {
+            t.ivars().stopping.borrow_mut().remove(&id);
+            t.refresh(true);
+        });
+    }));
+    AppKitWorkspace.alert(alert.message, &alert.informative);
+}
+
+fn rescan_then_redraw(projects: Arc<Mutex<VaultProjectService>>) {
+    std::thread::spawn(move || {
+        actions::rescan(&projects);
+        changed();
+    });
+}
+
+/// A row's name: DancingText, which follows its default and Reduce Motion.
+fn name_text(mtm: MainThreadMarker, text: &str, size: f64, weight: NSFontWeight) -> Retained<NSView> {
+    let v = super::dancing_text::dancing_text(mtm, text, size, weight, Box::new(UserDefaults::standard()));
+    v.setContentHuggingPriority_forOrientation(750.0, NSLayoutConstraintOrientation::Horizontal);
+    as_view(&v)
+}
+
+/// `DueChip`: Fira Code 10 on its tint at 0.12, the task and date as help.
+fn due_chip(mtm: MainThreadMarker, d: &DueChipModel, k: f64) -> Retained<NSBox> {
+    let c = chip(mtm, &d.text, &code(DUE_SIZE * k, crate::header::scale::Weight::Regular), &paint(d.text_paint), &paint(d.fill));
+    tip(&c, &d.tip);
+    c
+}
+
+/// "No projects." or "No matches", centered 40 below the top.
+fn empty_text(mtm: MainThreadMarker, text: &str) -> Retained<NSView> {
+    let s = stack(mtm, true, 0.0);
+    s.setAlignment(NSLayoutAttribute::CenterX);
+    s.setEdgeInsets(NSEdgeInsets { top: EMPTY_TOP, left: 0.0, bottom: 0.0, right: 0.0 });
+    add(&s, &label(mtm, text, &app_font(AppFont::Small, scale()), &NSColor::secondaryLabelColor()));
+    as_view(&s)
+}
+
+/// `paneLine`: the line on its session's panel (the pastel, the ink
+/// outline and, while a tab shows it, the plate offset below and right),
+/// else the plain line, at the frame's insets.
+fn pane_line(mtm: MainThreadMarker, content: &NSView, f: &LineFrame, pane: Option<&PaneLook>) -> Retained<NSView> {
+    let wrapper = NSView::new(mtm);
+    content.setTranslatesAutoresizingMaskIntoConstraints(false);
+    let pin = |v: &NSView, leading: f64, top: f64, trailing: f64, bottom: f64| {
+        v.leadingAnchor().constraintEqualToAnchor_constant(&wrapper.leadingAnchor(), leading).setActive(true);
+        v.topAnchor().constraintEqualToAnchor_constant(&wrapper.topAnchor(), top).setActive(true);
+        v.trailingAnchor().constraintEqualToAnchor_constant(&wrapper.trailingAnchor(), -trailing).setActive(true);
+        v.bottomAnchor().constraintEqualToAnchor_constant(&wrapper.bottomAnchor(), -bottom).setActive(true);
+    };
+    if let Some(p) = pane {
+        let panel = custom_box(mtm, Tint::Clear, None, 0.0, f.radius);
+        panel.setFillColor(&rgb_color(p.fill));
+        panel.setBorderColor(&rgb_color(model::INK));
+        panel.setBorderWidth(model::PANE_OUTLINE);
+        panel.setTranslatesAutoresizingMaskIntoConstraints(false);
+        if let Some(plate_rgb) = p.plate {
+            let plate = custom_box(mtm, Tint::Clear, None, 0.0, f.radius);
+            plate.setFillColor(&rgb_color(plate_rgb));
+            plate.setTranslatesAutoresizingMaskIntoConstraints(false);
+            wrapper.addSubview(&plate);
+            pin(&plate, f.leading + model::PLATE_OFFSET, f.top + model::PLATE_OFFSET, f.trailing - model::PLATE_OFFSET, f.bottom - model::PLATE_OFFSET);
+        }
+        wrapper.addSubview(&panel);
+        pin(&panel, f.leading, f.top, f.trailing, f.bottom);
+    }
+    wrapper.addSubview(content);
+    pin(content, f.leading + f.inner_h, f.top + f.inner_v, f.trailing + f.inner_h, f.bottom + f.inner_v);
+    wrapper
+}
+
+// MARK: - The header bar
+
+/// The bar: the search field and its clear button, new project, refresh,
+/// on `textBackgroundColor` at 0.3; then the divider at 0.3.
+fn header_bar(mtm: MainThreadMarker, target: &ProjectsTarget) -> Retained<NSBox> {
+    let k = scale();
+    let row = row_stack(mtm, BAR_SPACING);
+    add(&row, &symbol_view(mtm, SYMBOL_SEARCH, BAR_SYMBOL_SIZE * k, regular(), &paint(BAR_SYMBOL_PAINT)));
+    let field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+    field.setPlaceholderString(Some(&NSString::from_str(SEARCH_PLACEHOLDER)));
+    field.setFont(Some(&app_font(AppFont::Small, k)));
+    field.setBezeled(false);
+    field.setBordered(false);
+    field.setDrawsBackground(false);
+    field.setFocusRingType(objc2_app_kit::NSFocusRingType::None);
+    field.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+    unsafe { field.setDelegate(Some(ProtocolObject::from_ref(target))) };
+    add(&row, &field);
+    let secondary = paint(BAR_SYMBOL_PAINT);
+    let clear_b = symbol_button(mtm, SYMBOL_CLEAR, BAR_SYMBOL_SIZE * k, regular(), &secondary, target.any(), sel!(clearSearch:), 0);
+    tip(&clear_b, CLEAR_SEARCH_TIP);
+    clear_b.setHidden(true);
+    add(&row, &clear_b);
+    let new_b = symbol_button(mtm, SYMBOL_NEW_PROJECT, NEW_PROJECT_SYMBOL_SIZE * k, semibold(), &secondary, target.any(), sel!(newProject:), 0);
+    tip(&new_b, NEW_PROJECT_TIP);
+    add(&row, &new_b);
+    let refresh_b = symbol_button(mtm, SYMBOL_REFRESH, BAR_SYMBOL_SIZE * k, semibold(), &secondary, target.any(), sel!(refreshProjects:), 0);
+    tip(&refresh_b, REFRESH_TIP);
+    add(&row, &refresh_b);
+    *target.ivars().search_field.borrow_mut() = Some(field);
+    *target.ivars().clear_button.borrow_mut() = Some(clear_b);
+    let bar = custom_box(mtm, Tint::Clear, None, 0.0, 0.0);
+    bar.setFillColor(&NSColor::textBackgroundColor().colorWithAlphaComponent(BAR_BACKGROUND_OPACITY));
+    bar.setContentViewMargins(NSSize::new(BAR_PAD_H, BAR_PAD_V));
+    let v: &NSView = &row;
+    bar.setContentView(Some(v));
+    bar
+}
+
+/// The tab's root: the bar, the divider, the scrolling list.
+fn root(mtm: MainThreadMarker, target: &ProjectsTarget) -> Retained<NSView> {
+    let root = stack(mtm, true, 0.0);
+    root.setAlignment(NSLayoutAttribute::Width);
+    add(&root, &header_bar(mtm, target));
+    add(&root, &divider(mtm, DIVIDER_OPACITY, 1.0));
+    let list = stack(mtm, true, 0.0);
+    list.setAlignment(NSLayoutAttribute::Width);
+    list.setEdgeInsets(NSEdgeInsets { top: 0.0, left: LIST_PAD_H, bottom: 0.0, right: LIST_PAD_H });
+    *target.ivars().list.borrow_mut() = Some(list.clone());
+    add(&root, &scrolling(mtm, &list));
+    as_view(&root)
+}
+
+// MARK: - The new project sheet
+
+/// `NewProjectSheet`: the headline, the name field (Return creates), the
+/// parent picker, the note, the error, Cancel (Escape) and Create
+/// (Return, off while the name is empty); padded 20, 360 wide.
+fn new_project_sheet(
+    mtm: MainThreadMarker,
+    target: &ProjectsTarget,
+    choices: Vec<(String, String)>,
+    existing: HashSet<String>,
+    vault: Option<PathBuf>,
+) -> Sheet {
+    let inner_width = SHEET_WIDTH - 2.0 * SHEET_PADDING;
+    let col = stack(mtm, true, SHEET_SPACING);
+    col.setEdgeInsets(NSEdgeInsets { top: SHEET_PADDING, left: SHEET_PADDING, bottom: SHEET_PADDING, right: SHEET_PADDING });
+    // `.headline`: the system font, bold, at the body size.
+    add(&col, &label(mtm, SHEET_TITLE, &NSFont::boldSystemFontOfSize(NSFont::systemFontSize()), &NSColor::labelColor()));
+    let fields = stack(mtm, true, SHEET_INNER_SPACING);
+    let name = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+    name.setPlaceholderString(Some(&NSString::from_str(SHEET_NAME_PLACEHOLDER)));
+    name.widthAnchor().constraintEqualToConstant(inner_width).setActive(true);
+    unsafe {
+        name.setDelegate(Some(ProtocolObject::from_ref(target)));
+        name.setTarget(Some(target.any()));
+        name.setAction(Some(sel!(sheetCreate:)));
+    }
+    add(&fields, &name);
+    let picker_row = stack(mtm, false, 8.0);
+    add(&picker_row, &label(mtm, SHEET_PARENT_LABEL, &NSFont::systemFontOfSize(NSFont::systemFontSize()), &NSColor::labelColor()));
+    let parent = NSPopUpButton::new(mtm);
+    parent.setPullsDown(false);
+    for (title, _) in &choices {
+        parent.addItemWithTitle(&NSString::from_str(title));
+    }
+    parent.selectItemAtIndex(0);
+    add(&picker_row, &parent);
+    add(&fields, &picker_row);
+    let caption = NSFont::systemFontOfSize(NSFont::smallSystemFontSize());
+    add(&fields, &wrapping(mtm, SHEET_NOTE, &caption, &NSColor::secondaryLabelColor(), inner_width));
+    add(&col, &fields);
+    let error = wrapping(mtm, "", &caption, &NSColor::systemRedColor(), inner_width);
+    error.setHidden(true);
+    add(&col, &error);
+    let buttons = row_stack(mtm, 8.0);
+    buttons.widthAnchor().constraintEqualToConstant(inner_width).setActive(true);
+    add(&buttons, &spacer(mtm));
+    let cancel = unsafe {
+        NSButton::buttonWithTitle_target_action(&NSString::from_str(SHEET_CANCEL), Some(target.any()), Some(sel!(sheetCancel:)), mtm)
+    };
+    cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+    add(&buttons, &cancel);
+    let create = unsafe {
+        NSButton::buttonWithTitle_target_action(&NSString::from_str(SHEET_CREATE), Some(target.any()), Some(sel!(sheetCreate:)), mtm)
+    };
+    create.setKeyEquivalent(&NSString::from_str("\r"));
+    add(&buttons, &create);
+    add(&col, &buttons);
+    let size = col.fittingSize();
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(SHEET_WIDTH, size.height.max(1.0))),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setContentView(Some(&col));
+    Sheet { window, name, parent, error, create, existing, vault, choices }
+}
+
+// MARK: - The tab's entry points
+
+thread_local! {
+    static PROJECTS: RefCell<Option<Retained<ProjectsTarget>>> = const { RefCell::new(None) };
+}
+
+fn with_projects<R>(f: impl FnOnce(&ProjectsTarget) -> R) -> Option<R> {
+    let t = PROJECTS.with(|p| p.borrow().clone())?;
+    Some(f(&t))
+}
+
+/// The Projects tab, wired to the services: built once with the panel and
+/// polled every 2 seconds.
+pub fn projects_view(mtm: MainThreadMarker, deps: ProjectsDeps) -> Retained<NSView> {
+    let target = ProjectsTarget::new(mtm, Some(deps));
+    let view = root(mtm, &target);
+    PROJECTS.with(|p| *p.borrow_mut() = Some(target.clone()));
+    target.start_watching(mtm);
+    // The header shows the tab, which runs `appeared`.
+    view
+}
+
+/// Something the tab shows changed (any thread): it reads again.
+pub fn changed() {
+    main_thread::post(Box::new(|| {
+        with_projects(|t| t.refresh(false));
+    }));
+}
+
+/// The tab was selected (`onAppear`).
+pub fn appeared() {
+    with_projects(|t| t.appeared());
+}
+
+// MARK: - Selftest
+
+/// A sample tab, made up: a General line, a project with a due task, a
+/// session on its panel and a lost tree, and a child.
+fn sample_model(now: f64) -> TabModel {
+    let k = |light, has_window, cwd: Option<&str>, id: &str| LiveSessionLine {
+        id: id.into(),
+        session_id: Some(format!("{id}-sid")),
+        name: format!("Sample {id}"),
+        machine: "iMac".into(),
+        is_imac: true,
+        light,
+        has_window,
+        cwd: cwd.map(String::from),
+    };
+    let none = BTreeSet::new();
+    let tree = StrayTree {
+        host: SessionHost::IMac,
+        pid: 4242,
+        start: 1,
+        command: "npm run dev".into(),
+        cwd: "/sample/Projects/alpha".into(),
+        seconds: 720,
+        processes: 3,
+        state: "lost".into(),
+        session_id: None,
+        kind: "job".into(),
+    };
+    let launch = |name: &str| LaunchModel {
+        project_name: name.into(),
+        cwd: format!("/sample/Projects/{}", name.to_lowercase()),
+        has_cwd: true,
+        vault_folder: format!("/sample/vault/{name}"),
+        tip: LAUNCH_TIP_CWD,
+    };
+    let pane = Some(crate::vault::pane_color::color("alpha"));
+    let alpha = ProjectRowModel {
+        name: "Alpha".into(),
+        is_child: false,
+        semibold: true,
+        light: Some(Light::Attention),
+        light_tip: Some(model::header_light_tip(&Light::Attention)),
+        due: Some(model::due_chip(&crate::vault::active_tasks::NextDue { title: "Send the draft".into(), date: now + 86_400.0 }, now)),
+        manuscript_dir: Some("/sample/Projects/alpha/paper".into()),
+        age: Some(model::relative_age(now - 3.0 * 86_400.0, now)),
+        launch: launch("Alpha"),
+        badge_folders: vec!["Alpha".into(), "Alpha Child".into()],
+        leading: PARENT_LEADING,
+        vertical: PARENT_VERTICAL,
+        lines: vec![model::session_line(&k(Light::Attention, true, Some("/sample/Projects/alpha"), "a1"), PARENT_LEADING + LINE_INDENT, pane, &none, false)],
+        lost: vec![model::lost_line(&tree, PARENT_LEADING + LINE_INDENT, pane, false)],
+    };
+    let child = ProjectRowModel {
+        name: "Alpha Child".into(),
+        is_child: true,
+        semibold: false,
+        light: None,
+        light_tip: None,
+        due: None,
+        manuscript_dir: None,
+        age: Some("2w".into()),
+        launch: launch("Alpha Child"),
+        badge_folders: vec!["Alpha Child".into()],
+        leading: CHILD_INSET,
+        vertical: CHILD_VERTICAL,
+        lines: vec![],
+        lost: vec![],
+    };
+    let general = GeneralModel {
+        light: Some(Light::Running),
+        light_tip: Some(model::header_light_tip(&Light::Running)),
+        lines: vec![model::session_line(&k(Light::Running, false, None, "g1"), GENERAL_LINE_INSET, None, &none, true)],
+        lost: vec![],
+    };
+    TabModel {
+        general: Some(general),
+        empty_text: None,
+        sections: vec![SectionModel {
+            title: SECTION_TITLES[0],
+            label: SECTION_TITLES[0].to_uppercase(),
+            count: 2,
+            collapsed: false,
+            chevron: SYMBOL_EXPANDED,
+            tip: COLLAPSE_TIP,
+            rows: vec![alpha, child],
+        }],
+    }
+}
+
+/// Each V4 view built off screen from sample values (no service runs, no
+/// window is shown), one line each.
+pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
+    let target = ProjectsTarget::new(mtm, None);
+    let now = crate::vault::now();
+    let m = sample_model(now);
+    let mut out = vec![];
+    let bar = header_bar(mtm, &target);
+    out.push(format!("projects bar: placeholder=\"{SEARCH_PLACEHOLDER}\" views={} text=\"{}\"", bar.subviews().count(), summary(&bar)));
+    let general = target.general_row(mtm, m.general.as_ref().expect("sample general"));
+    out.push(format!("projects general row: text=\"{}\"", summary(&general)));
+    let section = target.section_header(mtm, &m.sections[0]);
+    out.push(format!("projects section header: text=\"{}\"", summary(&section)));
+    let alpha = &m.sections[0].rows[0];
+    let row = target.project_row(mtm, alpha);
+    out.push(format!(
+        "projects row: name={} light={} due=\"{}\" age={} lines={} lost={} text=\"{}\"",
+        alpha.name,
+        alpha.light.as_ref().map(Light::name).unwrap_or("none"),
+        alpha.due.as_ref().map(|d| d.text.as_str()).unwrap_or(""),
+        alpha.age.as_deref().unwrap_or(""),
+        alpha.lines.len(),
+        alpha.lost.len(),
+        summary(&row)
+    ));
+    let line = target.session_line(mtm, &alpha.lines[0], 0);
+    out.push(format!("projects session line: pane={} plate={} text=\"{}\"", alpha.lines[0].pane.is_some(), alpha.lines[0].pane.and_then(|p| p.plate).is_some(), summary(&line)));
+    let lost = target.lost_line(mtm, &alpha.lost[0]);
+    out.push(format!("projects lost line: text=\"{}\"", summary(&lost)));
+    let struck = &m.general.as_ref().expect("sample general").lines[0];
+    out.push(format!("projects stopping line: struck={} name=\"{}\"", struck.stopping, struck.name));
+    out.push(format!("projects empty: text=\"{}\"", summary(&empty_text(mtm, NO_PROJECTS))));
+    let sheet = new_project_sheet(mtm, &target, actions::parent_choices(&["Alpha".into(), "Beta".into()]), HashSet::new(), None);
+    out.push(format!(
+        "projects new project sheet: width={} parents={} visible={} text=\"{}\"",
+        sheet.window.frame().size.width,
+        sheet.parent.numberOfItems(),
+        sheet.window.isVisible(),
+        sheet.window.contentView().map(|v| summary(&v)).unwrap_or_default()
+    ));
+    for s in model::summary(&m) {
+        out.push(format!("projects model {s}"));
+    }
+    out
+}

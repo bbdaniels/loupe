@@ -596,6 +596,10 @@ struct Shell {
     usage: Option<Arc<PlatformUsage>>,
     /// `appState.sessionHistoryService`, made by `connect_session_history`.
     history: Option<Arc<SessionHistory>>,
+    /// VaultProjectService's `watch` and `startFallback` over the vault the
+    /// service was started on (`watch_vault`).
+    vault_watch: Option<crate::platform::vault_watch::VaultStream>,
+    vault_fallback: Option<crate::platform::vault_watch::MainQueueTimer>,
     hiding: Hiding,
 }
 
@@ -757,6 +761,33 @@ fn user_info(n: &NSNotification) -> Option<UserInfo> {
     Some(info)
 }
 
+// MARK: - The vault watch
+
+/// VaultProjectService's `watch(vault)` and `startFallback()`: an FSEvents
+/// stream and the 60 second timer, each rescanning off the main thread and
+/// then redrawing the Projects tab. A vault started again replaces both
+/// (Swift's `stopWatching` first). Main thread only.
+pub(super) fn watch_vault(vault: &str) {
+    use crate::platform::vault_watch::{MainQueueTimer, VaultStream};
+    let Some(projects) = with_shell(|s| s.projects.clone()) else { return };
+    let rescan = move || {
+        let projects = projects.clone();
+        Box::new(move || {
+            let projects = projects.clone();
+            std::thread::spawn(move || {
+                crate::projects::actions::rescan(&projects);
+                super::projects::changed();
+            });
+        }) as Box<dyn Fn()>
+    };
+    let stream = VaultStream::start(vault, rescan());
+    let timer = MainQueueTimer::vault_fallback(rescan());
+    with_shell(|s| {
+        s.vault_watch = stream;
+        s.vault_fallback = Some(timer);
+    });
+}
+
 // MARK: - The panel
 
 /// `HUDPanelController.toggle`.
@@ -766,11 +797,24 @@ fn toggle_panel(mtm: MainThreadMarker) {
     let Some(Some(panel)) = with_shell(|s| {
         let lights = s.lights.clone()?;
         let services = header_services(s);
+        let projects_deps = super::projects::ProjectsDeps {
+            projects: s.projects.clone(),
+            agents: s.agents.clone(),
+            history: s.history.clone(),
+            fx: Arc::new(crate::platform::projects::PlatformProjects {
+                agents: s.agents.clone(),
+                gate_live: s.gate_live.clone(),
+            }),
+        };
         Some(spec::panel_to_show(&mut s.panel, || {
             // HUDContentView: the header, then the active tab's body, the
-            // lights list standing in for the Projects tab until slice V4.
+            // Projects tab first (VaultTabView). The probe's lights list is
+            // still built, and owns the panel, but is no longer shown.
             super::build_with(mtm, &lights, |body| match services {
-                Some(services) => super::header::panel_content(mtm, services, Some(body)),
+                Some(services) => {
+                    let tab = super::projects::projects_view(mtm, projects_deps);
+                    super::header::panel_content(mtm, services, &tab)
+                }
                 None => body.retain(),
             })
         }))
@@ -836,17 +880,27 @@ fn show_chevron(mtm: MainThreadMarker, item: &NSStatusItem, h: &Hiding) {
 /// vault's projects off the main thread (the filing runs git lookups), and
 /// present the menu back on it.
 fn show_context_menu(_mtm: MainThreadMarker) {
-    let Some((Some(agents), projects)) = with_shell(|s| (s.agents.clone(), s.projects.clone())) else { return };
+    let Some((Some(agents), projects, history)) = with_shell(|s| (s.agents.clone(), s.projects.clone(), s.history.clone()))
+    else {
+        return;
+    };
     agents.start();
     let roster = agents.state().agents;
     std::thread::spawn(move || {
         let home = crate::procs::home_dir();
-        // `transcriptCwdCounts` is the session history's, which this shell
-        // does not start (see `start_app_state`): no tallies, so a session
-        // is filed by its directory alone.
+        // `transcriptCwdCounts`: the session history's tallies, which
+        // `connect_session_history` keeps; before it exists, read straight
+        // from the transcript index, opened read only.
+        let counts = match &history {
+            Some(h) => h.state().tallies.counts,
+            None => crate::sessions::history::TranscriptIndex::open_read_only(
+                &crate::sessions::history::TranscriptIndex::default_path(&home),
+            )
+            .cwd_counts(),
+        };
         let sessions = {
             let mut p = projects.lock().unwrap_or_else(|e| e.into_inner());
-            menu::open_session_entries(&mut p, &roster, HashMap::new(), &home, crate::procs::now())
+            menu::open_session_entries(&mut p, &roster, counts, &home, crate::procs::now())
         };
         main_thread::post(Box::new(move || {
             if let Some(mtm) = MainThreadMarker::new() {
@@ -1179,8 +1233,12 @@ impl launch::SetupSteps for AppSetup {
         });
         std::thread::spawn(move || {
             let mut fresh = VaultProjectService::shared_locator();
-            fresh.start(path.map(std::path::PathBuf::from));
+            fresh.start(path.clone().map(std::path::PathBuf::from));
             *projects.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+            super::projects::changed();
+            if let Some(path) = path {
+                main_thread::post(Box::new(move || watch_vault(&path)));
+            }
         });
     }
 
@@ -1299,6 +1357,8 @@ fn new_shell(mtm: MainThreadMarker, lights: Option<Retained<super::Target>>) -> 
         gate_live: None,
         usage: None,
         history: None,
+        vault_watch: None,
+        vault_fallback: None,
         // Hiding itself waits for slice S7 (never available); the stored
         // choice is read now, as `isRemembered` reads it.
         hiding: Hiding {

@@ -377,6 +377,22 @@ impl TranscriptIndex {
         TranscriptIndex { db: Mutex::new(db) }
     }
 
+    /// The index opened for reading only, by a reader that runs beside the
+    /// writer that owns the file (the HUD's session menu beside the live
+    /// Swift helper): no directory is made, no file is created, and the
+    /// schema is never prepared, so a version mismatch is never answered by
+    /// dropping the writer's tables. A missing file, or one whose
+    /// `user_version` is not this schema's, opens as no database, so every
+    /// call answers nothing.
+    pub fn open_read_only(path: &str) -> Self {
+        use rusqlite::OpenFlags;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+        let db = Connection::open_with_flags(path, flags).ok().filter(|db| {
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).ok() == Some(Self::SCHEMA_VERSION)
+        });
+        TranscriptIndex { db: Mutex::new(db) }
+    }
+
     fn exec(db: &Connection, sql: &str) {
         if let Err(e) = db.execute_batch(sql) {
             eprintln!("transcript index: {e}");
@@ -946,6 +962,36 @@ mod tests {
         }
         let index = TranscriptIndex::open(&path);
         assert!(index.load_heads().is_empty());
+    }
+
+    #[test]
+    fn the_read_only_index_reads_the_writers_tallies_and_never_prepares_a_schema() {
+        let d = TempDir::new("readonly");
+        // A missing file is not created, nor its folder.
+        let missing = format!("{}/none/index.sqlite", d.str());
+        assert!(TranscriptIndex::open_read_only(&missing).cwd_counts().is_empty());
+        assert!(!Path::new(&format!("{}/none", d.str())).exists());
+
+        let path = format!("{}/index.sqlite", d.str());
+        let t = format!("{}/s1.jsonl", d.str());
+        std::fs::write(&t, user("zebra crossing", "/w/one")).unwrap();
+        {
+            let writer = TranscriptIndex::open(&path);
+            writer.update(&[("s1".to_string(), t.clone())]);
+            let reader = TranscriptIndex::open_read_only(&path);
+            assert_eq!(reader.cwd_counts()["s1"]["/w/one"], 1, "read beside the live writer");
+        }
+        // Another schema's file is left as it is: no tables dropped, the
+        // version kept, and nothing answered.
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("PRAGMA user_version = 3").unwrap();
+        }
+        assert!(TranscriptIndex::open_read_only(&path).cwd_counts().is_empty());
+        let c = Connection::open(&path).unwrap();
+        assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).unwrap(), 3);
+        let files: i64 = c.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
+        assert_eq!(files, 1);
     }
 
     #[test]

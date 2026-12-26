@@ -426,8 +426,8 @@ struct OpenWaitState {
 /// `IMacOpenWait`: the iMac opens under way, one per session, and which of
 /// them wait for a turn to end. Swift is an `ObservableObject` on the main
 /// actor that publishes `waiting`; here a lock guards it and the caller
-/// reads [`IMacOpenWait::waiting`] (drawing the clock on the line is the
-/// panel's, slice V4).
+/// reads [`IMacOpenWait::waiting`] (the Projects tab reads it each tick and
+/// draws the clock on the waiting session's line, `ui/projects.rs`).
 #[derive(Default)]
 pub struct IMacOpenWait {
     state: Mutex<OpenWaitState>,

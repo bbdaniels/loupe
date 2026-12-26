@@ -982,6 +982,18 @@ impl AgentsService {
         end(&*self.deps.programs, session_id, on_imac, &self.deps.home)
     }
 
+    /// `HostProcs.reap` for a lost tree's stop control on the Projects tab
+    /// (slice V4). Blocks. A stopped tree is dropped from the procs cache at
+    /// once and the roster read again, so its line goes on the next publish;
+    /// Swift leaves the line to the next poll, at most two seconds later.
+    pub fn reap(&self, tree: &StrayTree) -> Option<String> {
+        let failure = self.deps.host_procs.reap(tree);
+        if failure.is_none() {
+            self.reload();
+        }
+        failure
+    }
+
     /// THE way the HUD puts Ben in a live session (Ben, 2026-11-03 and
     /// 2026-11-07): a tab already open comes forward (found by a scan made
     /// at the click), else a new tab; an iMac session's tab is Loupe's

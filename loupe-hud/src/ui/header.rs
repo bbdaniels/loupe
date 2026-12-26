@@ -5,8 +5,8 @@
 //! SessionDetailRow), UsagePopover and InfoPopover.
 //!
 //! The panel is header, divider at 0.5, then the active tab's body. The
-//! Projects body is still V1's lights list until slice V4 ports
-//! VaultTabView; Today and Ask say they come with slice V5.
+//! Projects body is VaultTabView (slice V4, [`super::projects`]); Today and
+//! Ask say they come with slice V5.
 //!
 //! Where SwiftUI draws what AppKit cannot draw alike, the nearest AppKit is
 //! used and the difference named where it is made (and listed as deferred
@@ -63,16 +63,16 @@ fn weight(w: Weight) -> NSFontWeight {
     }
 }
 
-fn app_font(f: AppFont, scale: f64) -> Retained<NSFont> {
+pub(super) fn app_font(f: AppFont, scale: f64) -> Retained<NSFont> {
     family_font(f.family(), f.size(scale), weight(f.weight()))
 }
 
 /// `.custom("Fira Sans", size:)` or Fira Code, at a weight.
-fn sans(size: f64, w: Weight) -> Retained<NSFont> {
+pub(super) fn sans(size: f64, w: Weight) -> Retained<NSFont> {
     family_font(AppFont::Body.family(), size, weight(w))
 }
 
-fn code(size: f64, w: Weight) -> Retained<NSFont> {
+pub(super) fn code(size: f64, w: Weight) -> Retained<NSFont> {
     family_font(AppFont::Code.family(), size, weight(w))
 }
 
@@ -97,7 +97,7 @@ fn named_color(name: &str) -> Retained<NSColor> {
     }
 }
 
-fn label(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor) -> Retained<NSTextField> {
+pub(super) fn label(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor) -> Retained<NSTextField> {
     let f = NSTextField::labelWithString(&NSString::from_str(text), mtm);
     f.setFont(Some(font));
     f.setTextColor(Some(color));
@@ -106,7 +106,7 @@ fn label(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor) -> R
 }
 
 /// A one-line label truncated at the tail.
-fn line(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor) -> Retained<NSTextField> {
+pub(super) fn line(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor) -> Retained<NSTextField> {
     let f = label(mtm, text, font, color);
     f.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
     f.setMaximumNumberOfLines(1);
@@ -118,7 +118,7 @@ fn line(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor) -> Re
 }
 
 /// A wrapping label at most `width` wide.
-fn wrapping(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor, width: f64) -> Retained<NSTextField> {
+pub(super) fn wrapping(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor, width: f64) -> Retained<NSTextField> {
     let f = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
     f.setFont(Some(font));
     f.setTextColor(Some(color));
@@ -128,7 +128,7 @@ fn wrapping(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor, w
 }
 
 /// A chip: `text` padded 4 by 1 on `fill`, corners of 3.
-fn chip(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor, fill: &NSColor) -> Retained<NSBox> {
+pub(super) fn chip(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor, fill: &NSColor) -> Retained<NSBox> {
     let b = custom_box(mtm, Tint::Clear, None, 0.0, 3.0);
     b.setFillColor(fill);
     b.setContentViewMargins(NSSize::new(4.0, 1.0));
@@ -139,7 +139,7 @@ fn chip(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor, fill:
     b
 }
 
-fn symbol_button(
+pub(super) fn symbol_button(
     mtm: MainThreadMarker,
     symbol: &str,
     size: f64,
@@ -154,7 +154,7 @@ fn symbol_button(
     b
 }
 
-fn text_button(
+pub(super) fn text_button(
     mtm: MainThreadMarker,
     text: &str,
     font: &NSFont,
@@ -177,19 +177,19 @@ fn spinner(mtm: MainThreadMarker) -> Retained<NSProgressIndicator> {
     p
 }
 
-fn clear(stack: &NSStackView) {
+pub(super) fn clear(stack: &NSStackView) {
     for v in stack.arrangedSubviews().to_vec() {
         stack.removeArrangedSubview(&v);
         v.removeFromSuperview();
     }
 }
 
-fn add(stack: &NSStackView, view: &NSView) {
+pub(super) fn add(stack: &NSStackView, view: &NSView) {
     stack.addArrangedSubview(view);
 }
 
 /// A flexible empty view (SwiftUI's `Spacer()`).
-fn spacer(mtm: MainThreadMarker) -> Retained<NSView> {
+pub(super) fn spacer(mtm: MainThreadMarker) -> Retained<NSView> {
     let v = NSView::new(mtm);
     v.setContentHuggingPriority_forOrientation(1.0, objc2_app_kit::NSLayoutConstraintOrientation::Horizontal);
     v.setContentHuggingPriority_forOrientation(1.0, objc2_app_kit::NSLayoutConstraintOrientation::Vertical);
@@ -498,8 +498,13 @@ impl HeaderTarget {
         clear(&body);
         let view: Retained<NSView> = match self.ivars().active.get() {
             FixedTab::Vault => match self.ivars().projects_body.borrow().clone() {
-                Some(v) => v,
-                None => placeholder(mtm, "The Projects tab comes with slice V4."),
+                // VaultTabView's `onAppear`, each time the tab is shown.
+                Some(v) => {
+                    super::projects::appeared();
+                    v
+                }
+                // Only the selftest builds the header without the tab.
+                None => NSView::new(mtm),
             },
             FixedTab::History => {
                 let v = self.sessions_view();
@@ -878,7 +883,7 @@ fn placeholder(mtm: MainThreadMarker, text: &str) -> Retained<NSView> {
     Retained::into_super(centered(mtm, &l))
 }
 
-fn centered(mtm: MainThreadMarker, view: &NSView) -> Retained<NSStackView> {
+pub(super) fn centered(mtm: MainThreadMarker, view: &NSView) -> Retained<NSStackView> {
     let s = stack(mtm, true, 0.0);
     s.setAlignment(NSLayoutAttribute::CenterX);
     add(&s, &spacer(mtm));
@@ -1082,7 +1087,7 @@ fn detail_row(
 }
 
 /// `content` in a vertical scroll view, pinned to its top and width.
-fn scrolling(mtm: MainThreadMarker, content: &NSView) -> Retained<NSScrollView> {
+pub(super) fn scrolling(mtm: MainThreadMarker, content: &NSView) -> Retained<NSScrollView> {
     let scroll = NSScrollView::new(mtm);
     scroll.setHasVerticalScroller(true);
     scroll.setDrawsBackground(false);
@@ -1333,10 +1338,10 @@ fn info_popover_content(mtm: MainThreadMarker, target: &HeaderTarget, inp: &Info
 // MARK: - The panel's content
 
 /// The panel's content view: the header, its divider and the active tab's
-/// body. `projects` is the Projects body (V1's lights list until V4).
-pub fn panel_content(mtm: MainThreadMarker, services: HeaderServices, projects: Option<&NSView>) -> Retained<NSView> {
+/// body. `projects` is the Projects body, [`super::projects::projects_view`].
+pub fn panel_content(mtm: MainThreadMarker, services: HeaderServices, projects: &NSView) -> Retained<NSView> {
     let target = HeaderTarget::new(mtm, Some(services));
-    let root = build_root(mtm, &target, projects, &current_tabs());
+    let root = build_root(mtm, &target, Some(projects), &current_tabs());
     HEADER.with(|h| *h.borrow_mut() = Some(target));
     root
 }
@@ -1383,7 +1388,7 @@ fn texts(view: &NSView, out: &mut Vec<String>) {
     }
 }
 
-fn summary(view: &NSView) -> String {
+pub(super) fn summary(view: &NSView) -> String {
     let mut out = vec![];
     texts(view, &mut out);
     out.join(" | ")

@@ -47,6 +47,10 @@ mod header;
 // numbers as plain tested functions; `ui/markdown.rs` builds their views.
 #[allow(dead_code)]
 mod markdown;
+// Slice V4: the Projects tab's model, filing inputs and clicks as plain
+// tested functions; `ui/projects.rs` builds its views.
+#[allow(dead_code)]
+mod projects;
 // The real macOS side of the service traits the slices above left to the
 // system (`platform/mod.rs` maps each file to the Swift it replaces);
 // nothing in the binary uses it but `--selftest-platform`.
