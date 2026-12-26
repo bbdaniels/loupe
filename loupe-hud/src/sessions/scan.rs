@@ -5,13 +5,12 @@
 //! helpers/LoupeHUD/Services/SessionScan.swift.
 
 use super::transcript::{find_bytes, parse_object, TranscriptHead, TranscriptRecord, Verdict};
-use super::{char_count, list_visible, path_extension, prefix, trim_spaces, trim_ws};
+use super::{char_count, list_visible, path_extension, prefix, swift_has_prefix, trim_spaces, trim_ws};
 use crate::procs::gate::SessionHost;
 use crate::procs::last_path_component;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
-use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// One History row (`SessionInfo`).
@@ -511,17 +510,6 @@ impl SessionScan {
         };
         ctx
     }
-}
-
-/// Swift's `hasPrefix`: canonical equivalence, whole characters. Both sides
-/// are compared in NFC, and the match must end on a character boundary.
-fn swift_has_prefix(s: &str, p: &str) -> bool {
-    let s: String = s.nfc().collect();
-    let p: String = p.nfc().collect();
-    if !s.starts_with(&p) {
-        return false;
-    }
-    p.is_empty() || s.len() == p.len() || s.grapheme_indices(true).any(|(i, _)| i == p.len())
 }
 
 fn drop_first_char(s: &str) -> &str {

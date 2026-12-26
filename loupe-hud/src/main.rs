@@ -17,6 +17,10 @@ mod vault;
 // session opening (slice S4), ported and tested ahead of the panel.
 #[allow(dead_code)]
 mod terminal;
+// The session box, the dictation light and the edit requests (slice S5),
+// ported and tested ahead of the panel.
+#[allow(dead_code)]
+mod askbox;
 #[cfg(target_os = "macos")]
 mod ui;
 

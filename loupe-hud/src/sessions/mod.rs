@@ -122,6 +122,32 @@ pub(crate) fn path_extension(name: &str) -> &str {
     }
 }
 
+/// Swift's `hasPrefix`: canonical equivalence, whole characters. Both sides
+/// are compared in NFC, and the match must end on a character boundary.
+pub(crate) fn swift_has_prefix(s: &str, p: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    let s: String = s.nfc().collect();
+    let p: String = p.nfc().collect();
+    if !s.starts_with(&p) {
+        return false;
+    }
+    p.is_empty() || s.len() == p.len() || s.grapheme_indices(true).any(|(i, _)| i == p.len())
+}
+
+/// `s.hasSuffix(p)`, the mirror of [`swift_has_prefix`]: canonically
+/// equivalent, and only on a whole character, so "e" is not a suffix of
+/// "e" followed by a combining accent.
+pub(crate) fn swift_has_suffix(s: &str, p: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    let s: String = s.nfc().collect();
+    let p: String = p.nfc().collect();
+    if !s.ends_with(&p) {
+        return false;
+    }
+    let at = s.len() - p.len();
+    p.is_empty() || at == 0 || s.grapheme_indices(true).any(|(i, _)| i == at)
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::path::PathBuf;
