@@ -1134,14 +1134,17 @@ impl FontConfiguration {
 #[cfg(test)]
 mod chart_font {
     use super::*;
+    use std::sync::MutexGuard;
 
     const DPI: usize = 144;
 
-    /// Load the default font the way the gui does, with its fallbacks.
-    fn default_font() -> (FontConfiguration, Rc<LoadedFont>) {
+    /// Load the default font the way the gui does, with its fallbacks. The
+    /// guard comes first: a caller's variables are dropped last to first.
+    fn default_font() -> (MutexGuard<'static, ()>, FontConfiguration, Rc<LoadedFont>) {
+        let turn = crate::shaper::harfbuzz::one_test_at_a_time();
         let fonts = FontConfiguration::new(Some(ConfigHandle::default_config()), DPI).unwrap();
         let font = fonts.default_font().unwrap();
-        (fonts, font)
+        (turn, fonts, font)
     }
 
     fn families(font: &LoadedFont) -> Vec<String> {
@@ -1154,7 +1157,7 @@ mod chart_font {
     #[cfg(not(feature = "font-programs"))]
     #[test]
     fn not_loaded_without_the_feature() {
-        let (_fonts, font) = default_font();
+        let (_turn, _fonts, font) = default_font();
         let families = families(&font);
         eprintln!("{families:?}");
         assert!(families.iter().any(|f| f == "Symbols Nerd Font Mono"));
@@ -1202,7 +1205,7 @@ mod chart_font {
 
         #[test]
         fn a_run_is_scaled_to_its_own_range() {
-            let (_fonts, font) = default_font();
+            let (_turn, _fonts, font) = default_font();
             let small = levels(&font, &[3, 5, 2, 8]);
             let large = levels(&font, &[3, 5, 2, 800]);
             eprintln!("[3, 5, 2, 8] -> {small:?}; [3, 5, 2, 800] -> {large:?}");
@@ -1212,13 +1215,13 @@ mod chart_font {
 
         #[test]
         fn the_whole_range_of_values_is_covered() {
-            let (_fonts, font) = default_font();
+            let (_turn, _fonts, font) = default_font();
             assert_eq!(levels(&font, &[0, 32767]), [0, 63]);
         }
 
         #[test]
         fn a_run_without_a_range_is_drawn_at_the_middle() {
-            let (_fonts, font) = default_font();
+            let (_turn, _fonts, font) = default_font();
             assert_eq!(levels(&font, &[7, 7, 7]), [32, 32, 32]);
             assert_eq!(levels(&font, &[0]), [32]);
             assert_eq!(levels(&font, &[32767]), [32]);
@@ -1226,7 +1229,7 @@ mod chart_font {
 
         #[test]
         fn text_around_a_chart_keeps_its_font() {
-            let (_fonts, font) = default_font();
+            let (_turn, _fonts, font) = default_font();
             let glyphs = shape(&font, &format!("a{}b", encode(&[1, 2, 3])));
             let bars: Vec<_> = glyphs.iter().map(|g| (g.font_idx, g.glyph_pos)).collect();
             let idx = bars[1].0;
@@ -1237,7 +1240,7 @@ mod chart_font {
 
         #[test]
         fn bars_stay_inside_the_cell() {
-            let (_fonts, font) = default_font();
+            let (_turn, _fonts, font) = default_font();
             let metrics = font.metrics();
             let ascent = metrics.cell_height.get() + metrics.descender.get();
             let glyphs = shape(&font, &encode(&[0, 63]));

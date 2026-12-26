@@ -833,6 +833,14 @@ impl<'a> ClusterResolver<'a> {
     }
 }
 
+/// HarfBuzz is compiled with HB_NO_MT, so tests, which run on several threads,
+/// take turns. The app shapes on its main thread only.
+#[cfg(test)]
+pub(crate) fn one_test_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -841,6 +849,7 @@ mod test {
 
     #[test]
     fn ligatures() {
+        let _turn = one_test_at_a_time();
         let _ = env_logger::Builder::new()
             .is_test(true)
             .filter_level(log::LevelFilter::Trace)
