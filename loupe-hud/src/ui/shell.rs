@@ -1,0 +1,1220 @@
+//! The app shell's AppKit (slice V1): every window, menu and status item of
+//! LoupeHUDApp.swift, HUDPanelController.swift, AskBoxWatch.swift's panel
+//! and Tooltip.swift, built from the plain values of [`crate::shell`].
+//!
+//! [`run`] is the helper as the Swift app runs it: the gem and its context
+//! menu, the chevron, the hotkeys, the ask box under the gem and the
+//! dictation light, the `loupe` links, the parent watch and the teardown,
+//! in `system::launch`'s order. [`selftest_lines`] builds each window,
+//! panel, view and menu without ordering any on screen and says what was
+//! built, one line each.
+//!
+//! Where SwiftUI draws what AppKit cannot draw alike, the nearest AppKit is
+//! used and the difference named where it is made (and listed as deferred
+//! in the slice's report): the ask box's `.regularMaterial` is the popover
+//! material, its link button a borderless button in the link color, the
+//! tooltip chip's Fira Sans caption the small system font with no fade.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{define_class, msg_send, sel, ClassType, MainThreadMarker, MainThreadOnly, Message};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDelegate, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSColor, NSControlSize,
+    NSEvent, NSEventMask, NSEventType, NSFont, NSFontWeightSemibold, NSImage, NSLayoutAttribute,
+    NSMenu, NSMenuItem, NSPanel, NSScreen, NSScrollView, NSStackView, NSStackViewDistribution,
+    NSStatusBar, NSStatusItem, NSTextField, NSTitlePosition, NSUserInterfaceLayoutOrientation,
+    NSVariableStatusItemLength, NSSquareStatusItemLength, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowButton,
+    NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
+};
+use objc2_foundation::{
+    NSArray, NSDistributedNotificationCenter, NSEdgeInsets, NSMutableAttributedString, NSNotification,
+    NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
+};
+
+use super::{hud_background, piece};
+use crate::askbox::ask_box::{self, Phase};
+use crate::askbox::dictation::{self, DictationWatch, Update};
+use crate::askbox::session::AskSession;
+use crate::askbox::watch::{AskBoxWatch, BoxDisplay, FrontReaders, HttpHeliumList};
+use crate::askbox::{SystemClock, UserInfo};
+use crate::platform::accessibility::{AxWindowTitles, SystemPermissions};
+use crate::platform::key_monitors;
+use crate::platform::logger::{Level, Logger};
+use crate::platform::main_thread;
+use crate::platform::timers::RunLoopTimer;
+use crate::platform::workspace::{AppKitWorkspace, WorkspaceFrontApp};
+use crate::procs::classifier::{ClassifiedWorker, ClaudeProcessReport};
+use crate::procs::gate::{GateRunner, SystemGate};
+use crate::procs::host_procs::HostProcs;
+use crate::procs::monitor::{self, ProcessControl, SystemControl};
+use crate::procs::parent_watch;
+use crate::sessions::host::GateLive;
+use crate::shell::menu::{self, Action, Entry, Hiding, Inputs, Item};
+use crate::shell::panel::{self as spec, header, WindowSpec};
+use crate::shell::{ask_box_view, status_items, tooltip, urls, SUBSYSTEM};
+use crate::system::hotkeys::Shortcut;
+use crate::system::launch::{self, LaunchSteps, TearDown};
+use crate::system::panel::{toggle_action, PanelAction, Rect};
+use crate::terminal::agents::{AgentsDeps, AgentsService};
+use crate::terminal::wezterm::{SystemWezTerm, BUNDLE_IDENTIFIER};
+use crate::terminal::SystemPrograms;
+
+// MARK: - Geometry
+
+fn rect(r: NSRect) -> Rect {
+    Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height)
+}
+
+fn ns_rect(r: Rect) -> NSRect {
+    NSRect::new(NSPoint::new(r.x, r.y), NSSize::new(r.width, r.height))
+}
+
+// MARK: - Windows
+
+/// A panel made and set as `spec` says. Never ordered front here.
+pub fn make_window(mtm: MainThreadMarker, s: &WindowSpec) -> Retained<NSPanel> {
+    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+        NSPanel::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(s.content_size.0, s.content_size.1)),
+        NSWindowStyleMask(s.style_mask as usize),
+        NSBackingStoreType::Buffered,
+        s.defer,
+    );
+    unsafe { panel.setReleasedWhenClosed(s.released_when_closed) };
+    panel.setLevel(s.level);
+    panel.setFloatingPanel(s.floating_panel);
+    panel.setHidesOnDeactivate(s.hides_on_deactivate);
+    panel.setAllowsToolTipsWhenApplicationIsInactive(s.tool_tips_when_inactive);
+    panel.setCollectionBehavior(NSWindowCollectionBehavior(s.collection_behavior as usize));
+    panel.setOpaque(s.opaque);
+    panel.setHasShadow(s.has_shadow);
+    panel.setTitlebarAppearsTransparent(s.titlebar_transparent);
+    if s.title_hidden {
+        panel.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    }
+    if s.window_buttons_hidden {
+        for kind in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+            if let Some(b) = panel.standardWindowButton(kind) {
+                b.setHidden(true);
+            }
+        }
+    }
+    panel.setMovableByWindowBackground(s.movable_by_background);
+    if let Some((w, h)) = s.min_size {
+        panel.setMinSize(NSSize::new(w, h));
+    }
+    panel
+}
+
+/// `HUDPanelController.createPanel`: the spec, the hud background and the
+/// right third of the main screen (else the first) on every launch.
+pub fn hud_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
+    let panel = make_window(mtm, &spec::hud_panel());
+    panel.setBackgroundColor(Some(&hud_background()));
+    let main = NSScreen::mainScreen(mtm).map(|s| rect(s.visibleFrame()));
+    let first = NSScreen::screens(mtm).iter().next().map(|s| rect(s.visibleFrame()));
+    if let Some(f) = spec::launch_frame(main, first) {
+        panel.setFrame_display(ns_rect(f), false);
+    }
+    panel
+}
+
+fn style_names(m: u64) -> String {
+    super::style_names(NSWindowStyleMask(m as usize))
+}
+
+fn behavior_names(b: u64) -> String {
+    super::behavior_names(NSWindowCollectionBehavior(b as usize))
+}
+
+/// The selftest's line for a window.
+fn window_line(name: &str, panel: &NSPanel, content: &str) -> String {
+    format!(
+        "window {name}: level={} styleMask={:#x} ({}) collectionBehavior={:#x} ({}) visible={} content={content}",
+        panel.level(),
+        panel.styleMask().0,
+        style_names(panel.styleMask().0 as u64),
+        panel.collectionBehavior().0,
+        behavior_names(panel.collectionBehavior().0 as u64),
+        panel.isVisible(),
+    )
+}
+
+fn class_name(o: &AnyObject) -> String {
+    o.class().name().to_string_lossy().into_owned()
+}
+
+// MARK: - The title-bar strip
+
+/// StripHostingTests' fixture, built and probed without ordering it front:
+/// a 380 by 420 panel, titled, closable, resizable, full size content, its
+/// titlebar transparent and title hidden; a 25-point control at the
+/// header's right end; then the frame set to 380 by 452 and the frame view
+/// hit-tested in the info button's middle. Swift orders the window front
+/// first; the selftest never does, so what AppKit lays out off screen is
+/// what is probed.
+pub fn strip_check(mtm: MainThreadMarker) -> String {
+    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+        NSPanel::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(380.0, 420.0)),
+        NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Resizable
+            | NSWindowStyleMask::FullSizeContentView,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    unsafe { panel.setReleasedWhenClosed(false) };
+    panel.setTitlebarAppearsTransparent(true);
+    panel.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    panel.setFrame_display(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(380.0, 452.0)), false);
+    let Some(content) = panel.contentView() else { return "window strip: no content view".into() };
+    let size = content.bounds().size;
+    let control = NSButton::new(mtm);
+    control.setFrame(ns_rect(spec::header_control_frame(size.width, size.height)));
+    content.addSubview(&control);
+    let frame = panel.frame();
+    let layout = panel.contentLayoutRect();
+    let (x, y) = spec::strip_probe_point(frame.size.width, frame.size.height);
+    let hit = unsafe { content.superview() }.and_then(|frame_view| frame_view.hitTest(NSPoint::new(x, y)));
+    let hit_is_content = hit.as_deref().is_some_and(|h| std::ptr::eq(h, &*content));
+    let holds = spec::strip_holds(frame.size.height, layout.size.height, hit_is_content, hit.is_some());
+    let line = window_line(
+        "strip",
+        &panel,
+        &format!(
+            "frame={}x{} titleBar={} hit={} holds={holds}",
+            frame.size.width,
+            frame.size.height,
+            frame.size.height - layout.size.height,
+            hit.as_deref().map_or_else(|| "none".to_string(), |h| class_name(h.as_ref())),
+        ),
+    );
+    panel.close();
+    line
+}
+
+// MARK: - The ask box
+
+define_class!(
+    // AskBoxView's ClickThroughHostingView: the first click acts even when
+    // the app is not active, and a click anywhere but on a button closes
+    // the box (SwiftUI's `.onTapGesture`, under which buttons keep theirs).
+    #[unsafe(super(NSVisualEffectView, NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudAskBoxView"]
+    pub struct AskBoxContent;
+
+    impl AskBoxContent {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+            let click = NSApplication::sharedApplication(self.mtm())
+                .currentEvent()
+                .is_some_and(|e| matches!(e.r#type(), NSEventType::LeftMouseDown | NSEventType::LeftMouseUp));
+            match hit {
+                // Not a button: the box takes the click.
+                Some(h) if click && !h.isKindOfClass(NSButton::class()) => {
+                    let me: &NSView = self;
+                    Some(me.retain())
+                }
+                other => other,
+            }
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            close_box();
+        }
+    }
+);
+
+impl AskBoxContent {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn tone_color(t: ask_box_view::Tone) -> Retained<NSColor> {
+    match t {
+        ask_box_view::Tone::Blue => NSColor::systemBlueColor(),
+        ask_box_view::Tone::Primary => NSColor::labelColor(),
+        ask_box_view::Tone::Secondary => NSColor::secondaryLabelColor(),
+    }
+}
+
+fn label(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor, width: Option<f64>) -> Retained<NSTextField> {
+    let s = NSString::from_str(text);
+    let field = match width {
+        Some(_) => NSTextField::wrappingLabelWithString(&s, mtm),
+        None => NSTextField::labelWithString(&s, mtm),
+    };
+    field.setFont(Some(font));
+    field.setTextColor(Some(color));
+    field.setSelectable(false);
+    if let Some(w) = width {
+        field.setPreferredMaxLayoutWidth(w);
+    }
+    field
+}
+
+fn vstack(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
+    let stack = NSStackView::new(mtm);
+    stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    stack.setAlignment(NSLayoutAttribute::Leading);
+    stack.setSpacing(spacing);
+    stack
+}
+
+/// The box's view for `phase`. `scroll` is the scroll view's height when
+/// the text scrolls ([`ask_box_view::height`]).
+fn box_view(mtm: MainThreadMarker, target: &ShellTarget, phase: &Phase, scroll: Option<f64>) -> Retained<AskBoxContent> {
+    let t = ask_box_view::text(phase);
+    let inner = ask_box_view::WIDTH - 2.0 * ask_box_view::PADDING;
+    let view = AskBoxContent::new(mtm);
+    // `.regularMaterial` has no AppKit twin; the popover material is the
+    // nearest (a visible difference, deferred).
+    view.setMaterial(NSVisualEffectMaterial::Popover);
+    view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    view.setState(NSVisualEffectState::Active);
+    view.setWantsLayer(true);
+    let layer: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, layer] };
+    if let Some(layer) = layer {
+        let _: () = unsafe { msg_send![&*layer, setCornerRadius: ask_box_view::CORNER_RADIUS] };
+        let _: () = unsafe { msg_send![&*layer, setMasksToBounds: true] };
+    }
+
+    let column = vstack(mtm, ask_box_view::SPACING);
+    column.setEdgeInsets(NSEdgeInsets {
+        top: ask_box_view::PADDING,
+        left: ask_box_view::PADDING,
+        bottom: ask_box_view::PADDING,
+        right: ask_box_view::PADDING,
+    });
+    column.setTranslatesAutoresizingMaskIntoConstraints(false);
+
+    // The label row: the phase on the left, "Open session" on the right.
+    let row = NSStackView::new(mtm);
+    row.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+    row.setDistribution(NSStackViewDistribution::EqualSpacing);
+    let semibold = NSFont::systemFontOfSize_weight(ask_box_view::LABEL_FONT_SIZE, unsafe { NSFontWeightSemibold });
+    row.addArrangedSubview(&label(mtm, t.label, &semibold, &tone_color(t.label_tone), None));
+    if t.shows_open_session {
+        let open = unsafe {
+            NSButton::buttonWithTitle_target_action(&NSString::from_str(""), Some(target), Some(sel!(askOpen:)), mtm)
+        };
+        open.setBordered(false);
+        // SwiftUI's `.link` button style: here a borderless button in the
+        // link color (a visible difference, deferred).
+        open.setAttributedTitle(&piece(
+            "Open session",
+            &NSColor::linkColor(),
+            &NSFont::systemFontOfSize(ask_box_view::LABEL_FONT_SIZE),
+        ));
+        row.addArrangedSubview(&open);
+    }
+    row.widthAnchor().constraintEqualToConstant(inner).setActive(true);
+    column.addArrangedSubview(&row);
+
+    let font = NSFont::systemFontOfSize(ask_box_view::TEXT_FONT_SIZE);
+    let texts = vstack(mtm, ask_box_view::SPACING);
+    texts.addArrangedSubview(&label(mtm, &t.question, &font, &tone_color(t.question_tone), Some(inner)));
+    if let Some(answer) = &t.answer {
+        texts.addArrangedSubview(&label(mtm, answer, &font, &NSColor::labelColor(), Some(inner)));
+    }
+    match scroll {
+        None => column.addArrangedSubview(&texts),
+        Some(h) => {
+            let scroller = NSScrollView::new(mtm);
+            scroller.setHasVerticalScroller(true);
+            scroller.setDrawsBackground(false);
+            let fit = texts.fittingSize();
+            texts.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(inner, fit.height)));
+            scroller.setDocumentView(Some(&texts));
+            scroller.widthAnchor().constraintEqualToConstant(inner).setActive(true);
+            scroller.heightAnchor().constraintEqualToConstant(h).setActive(true);
+            // The stack view is flipped, so its top is at the origin: the
+            // text starts at its top, as SwiftUI's ScrollView does.
+            texts.scrollPoint(NSPoint::new(0.0, 0.0));
+            column.addArrangedSubview(&scroller);
+        }
+    }
+
+    if t.can_decide {
+        let buttons = NSStackView::new(mtm);
+        buttons.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+        for (title, action) in [("Allow", sel!(askAllow:)), ("Deny", sel!(askDeny:))] {
+            let b = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(target), Some(action), mtm) };
+            b.setControlSize(NSControlSize::Small);
+            buttons.addArrangedSubview(&b);
+        }
+        column.addArrangedSubview(&buttons);
+    }
+
+    view.addSubview(&column);
+    column.leadingAnchor().constraintEqualToAnchor(&view.leadingAnchor()).setActive(true);
+    column.trailingAnchor().constraintEqualToAnchor(&view.trailingAnchor()).setActive(true);
+    column.topAnchor().constraintEqualToAnchor(&view.topAnchor()).setActive(true);
+    column.bottomAnchor().constraintEqualToAnchor(&view.bottomAnchor()).setActive(true);
+    view.widthAnchor().constraintEqualToConstant(ask_box_view::WIDTH).setActive(true);
+    view
+}
+
+/// The view for `phase` at its height (`sizeThatFits`, capped, the text
+/// scrolling past it), and that height and the scroll height.
+fn sized_box_view(
+    mtm: MainThreadMarker,
+    target: &ShellTarget,
+    phase: &Phase,
+) -> (Retained<AskBoxContent>, ask_box_view::BoxHeight) {
+    let view = box_view(mtm, target, phase, None);
+    let fitting = view.fittingSize().height;
+    let h = ask_box_view::height(fitting, ask_box_view::text(phase).can_decide);
+    match h.scroll {
+        None => (view, h),
+        Some(_) => (box_view(mtm, target, phase, h.scroll), h),
+    }
+}
+
+/// `AskBoxWatch.show`: the content made afresh, sized, placed under the
+/// gem's window and ordered front without taking key; hidden for
+/// `Phase::Hidden` or when there is no gem to sit under.
+fn show_box(phase: &Phase) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some((target, anchor, panel)) = with_shell(|s| {
+        let anchor = s.gem.as_ref().and_then(|g| g.button(mtm)).and_then(|b| b.window());
+        let panel = s.ask_panel.get_or_insert_with(|| make_window(mtm, &ask_box_view::panel())).clone();
+        (s.target.clone(), anchor, panel)
+    }) else {
+        return;
+    };
+    if !ask_box_view::shows(phase, anchor.is_some()) {
+        panel.orderOut(None);
+        return;
+    }
+    let anchor = anchor.expect("checked by shows");
+    let (view, h) = sized_box_view(mtm, &target, phase);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    let v: &NSView = &view;
+    panel.setContentView(Some(v));
+    let screen = anchor.screen().map(|s| rect(s.visibleFrame()));
+    let main = NSScreen::mainScreen(mtm).map(|s| rect(s.visibleFrame()));
+    let frame = ask_box_view::frame(rect(anchor.frame()), screen, main, h.height);
+    panel.setFrame_display(ns_rect(frame), true);
+    panel.orderFrontRegardless();
+}
+
+/// The watch's display: AskBoxWatch shows from any thread (a reply comes
+/// back on the gate's), so each phase is drawn on the main thread.
+struct PostedDisplay;
+
+impl BoxDisplay for PostedDisplay {
+    fn show(&mut self, phase: &Phase) {
+        let phase = phase.clone();
+        main_thread::post(Box::new(move || show_box(&phase)));
+    }
+}
+
+fn close_box() {
+    if let Some(Some(watch)) = with_shell(|s| s.ask.clone()) {
+        watch.close();
+    }
+}
+
+// MARK: - The tooltip chip
+
+/// `HUDTooltip`'s chip: the caption on the window background at 0.96,
+/// padded 7 by 4, corners of 4. SwiftUI's Fira Sans caption is the small
+/// system font here and the 0.12 s ease-in-out fade is not drawn (both
+/// visible differences, deferred).
+pub fn tooltip_chip(mtm: MainThreadMarker, text: &str) -> Retained<NSBox> {
+    let chip = NSBox::new(mtm);
+    chip.setBoxType(NSBoxType::Custom);
+    chip.setTitlePosition(NSTitlePosition::NoTitle);
+    chip.setBorderWidth(0.0);
+    chip.setCornerRadius(tooltip::CORNER_RADIUS);
+    chip.setFillColor(&NSColor::windowBackgroundColor().colorWithAlphaComponent(tooltip::BACKGROUND_OPACITY));
+    chip.setContentViewMargins(NSSize::new(tooltip::PADDING.0, tooltip::PADDING.1));
+    let font = NSFont::systemFontOfSize(NSFont::smallSystemFontSize());
+    let l = label(mtm, text, &font, &NSColor::labelColor(), None);
+    let v: &NSView = &l;
+    chip.setContentView(Some(v));
+    chip.sizeToFit();
+    chip
+}
+
+// MARK: - The context menu
+
+/// `twoLine(top, bottom, dim:)`.
+fn two_line(t: &menu::TwoLine) -> Retained<NSMutableAttributedString> {
+    let s = NSMutableAttributedString::new();
+    let top_color = if t.dim { NSColor::secondaryLabelColor() } else { NSColor::labelColor() };
+    s.appendAttributedString(&piece(&t.top, &top_color, &NSFont::menuFontOfSize(0.0)));
+    if !t.bottom.is_empty() {
+        s.appendAttributedString(&piece(
+            &format!("\n{}", t.bottom),
+            &NSColor::secondaryLabelColor(),
+            &NSFont::menuFontOfSize(NSFont::smallSystemFontSize()),
+        ));
+    }
+    s
+}
+
+fn menu_item(mtm: MainThreadMarker, item: &Item, tag: isize, target: &ShellTarget) -> Retained<NSMenuItem> {
+    let action = item.action.map(|_| sel!(menuItem:));
+    let m = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(&item.title),
+            action,
+            &NSString::from_str(item.key),
+        )
+    };
+    if let Some(t) = &item.two_line {
+        m.setAttributedTitle(Some(&two_line(t)));
+    }
+    if item.action.is_some() {
+        unsafe { m.setTarget(Some(target)) };
+        m.setTag(tag);
+    }
+    m.setEnabled(item.enabled);
+    m.setState(if item.on { objc2_app_kit::NSControlStateValueOn } else { objc2_app_kit::NSControlStateValueOff });
+    if let Some(tip) = &item.tooltip {
+        m.setToolTip(Some(&NSString::from_str(tip)));
+    }
+    m
+}
+
+/// The menu for `entries`; each item's tag is its index in the actions
+/// returned with it. Items are enabled as `entries` says (no autoenabling:
+/// Swift's headers and the footer are disabled by hand, its actions all
+/// have a target).
+fn build_menu(mtm: MainThreadMarker, entries: &[Entry], target: &ShellTarget) -> (Retained<NSMenu>, Vec<Action>) {
+    let m = NSMenu::new(mtm);
+    m.setAutoenablesItems(false);
+    let mut actions = Vec::new();
+    for e in entries {
+        match e {
+            Entry::Separator => m.addItem(&NSMenuItem::separatorItem(mtm)),
+            Entry::Item(item) => {
+                let tag = actions.len() as isize;
+                if let Some(a) = item.action {
+                    actions.push(a);
+                }
+                m.addItem(&menu_item(mtm, item, tag, target));
+            }
+        }
+    }
+    (m, actions)
+}
+
+fn menu_line(name: &str, m: &NSMenu) -> String {
+    let mut titles = Vec::new();
+    let mut separators = 0;
+    for item in m.itemArray().iter() {
+        if item.isSeparatorItem() {
+            separators += 1;
+        } else {
+            let state = if item.isEnabled() { "" } else { " (disabled)" };
+            titles.push(format!("{}{state}", item.title()));
+        }
+    }
+    format!("menu {name}: items={} separators={separators} titles=[{}]", m.numberOfItems(), titles.join("; "))
+}
+
+// MARK: - The shell's state
+
+#[derive(Clone, Copy, Debug)]
+enum Hotkey {
+    TogglePanel,
+    RevealMenuBarItems,
+}
+
+struct Shell {
+    target: Retained<ShellTarget>,
+    /// The probe's lights list, the panel's body until the panel's tabs are
+    /// ported; it owns the panel.
+    lights: Option<Retained<super::Target>>,
+    panel: Option<Retained<NSPanel>>,
+    gem: Option<Retained<NSStatusItem>>,
+    gem_icons: (Option<Retained<NSImage>>, Option<Retained<NSImage>>),
+    chevron: Option<Retained<NSStatusItem>>,
+    hotkeys: Option<Rc<RefCell<crate::system::hotkeys::HotkeyService<Hotkey>>>>,
+    agents: Option<Arc<AgentsService>>,
+    ask: Option<Arc<AskBoxWatch>>,
+    ask_panel: Option<Retained<NSPanel>>,
+    dictation: DictationWatch,
+    dictation_timer: Option<RunLoopTimer>,
+    observing: bool,
+    parent: Option<parent_watch::Watch>,
+    /// What the last menu's tags index.
+    menu_actions: Vec<Action>,
+    jobs: Vec<ClassifiedWorker>,
+    orphans: Vec<ClassifiedWorker>,
+    hiding: Hiding,
+}
+
+thread_local! {
+    static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the shell's state. Never call AppKit that runs a nested
+/// event loop (a menu, a modal alert) inside: take what it needs out first.
+fn with_shell<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
+    SHELL.with(|s| s.borrow_mut().as_mut().map(f))
+}
+
+fn logger(category: &str) -> Logger {
+    Logger::new(SUBSYSTEM, category)
+}
+
+fn beep() {
+    objc2_app_kit::NSBeep();
+}
+
+define_class!(
+    // The app delegate and the target of the gem, the chevron, the menu,
+    // the ask box's buttons and the distributed notifications.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudShellTarget"]
+    pub struct ShellTarget;
+
+    unsafe impl NSObjectProtocol for ShellTarget {}
+
+    unsafe impl NSApplicationDelegate for ShellTarget {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _n: &NSNotification) {
+            let env: HashMap<String, String> = std::env::vars().collect();
+            launch::did_finish_launching(&mut Launch { mtm: self.mtm() }, &SystemPermissions, &env);
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _n: &NSNotification) {
+            launch::tear_down(&mut Down);
+        }
+
+        /// Files and `loupe` links opened with the helper.
+        #[unsafe(method(application:openURLs:))]
+        fn open_urls(&self, _app: &NSApplication, list: &NSArray<NSURL>) {
+            let all: Vec<String> =
+                list.iter().filter_map(|u| u.absoluteString()).map(|s| s.to_string()).collect();
+            let (files, links) = urls::split(&all);
+            if !files.is_empty() {
+                // The editor panels (EditorPanelManager) are slice V5.
+                logger("Editor").log_public(
+                    Level::Error,
+                    &format!("{} file(s) opened, but the editor panels are not ported yet", files.len()),
+                );
+            }
+            if let Some(Some(agents)) = with_shell(|s| s.agents.clone()) {
+                for url in links {
+                    agents.open_session_link(&url);
+                }
+            }
+        }
+    }
+
+    impl ShellTarget {
+        #[unsafe(method(gemClicked:))]
+        fn gem_clicked(&self, _sender: Option<&AnyObject>) {
+            let event = NSApplication::sharedApplication(self.mtm()).currentEvent();
+            let kind = match event.map(|e| e.r#type()) {
+                Some(NSEventType::RightMouseUp) => status_items::ClickEvent::RightMouseUp,
+                Some(_) => status_items::ClickEvent::Other,
+                None => status_items::ClickEvent::None,
+            };
+            match status_items::gem_click(kind) {
+                status_items::GemClick::ContextMenu => show_context_menu(self.mtm()),
+                status_items::GemClick::TogglePanel => toggle_panel(self.mtm()),
+            }
+        }
+
+        #[unsafe(method(chevronClicked:))]
+        fn chevron_clicked(&self, _sender: Option<&AnyObject>) {
+            reveal_menu_bar_items();
+        }
+
+        #[unsafe(method(menuItem:))]
+        fn menu_item(&self, sender: &NSMenuItem) {
+            menu_action(self.mtm(), sender.tag());
+        }
+
+        #[unsafe(method(askAllow:))]
+        fn ask_allow(&self, _sender: Option<&AnyObject>) {
+            if let Some(Some(w)) = with_shell(|s| s.ask.clone()) {
+                w.decide(true);
+            }
+        }
+
+        #[unsafe(method(askDeny:))]
+        fn ask_deny(&self, _sender: Option<&AnyObject>) {
+            if let Some(Some(w)) = with_shell(|s| s.ask.clone()) {
+                w.decide(false);
+            }
+        }
+
+        #[unsafe(method(askOpen:))]
+        fn ask_open(&self, _sender: Option<&AnyObject>) {
+            if let Some(Some(w)) = with_shell(|s| s.ask.clone()) {
+                w.open();
+            }
+        }
+
+        #[unsafe(method(askNote:))]
+        fn ask_note(&self, n: &NSNotification) {
+            let info = user_info(n);
+            if let Some(Some(w)) = with_shell(|s| s.ask.clone()) {
+                w.received(info.as_ref());
+            }
+        }
+
+        #[unsafe(method(dictationNote:))]
+        fn dictation_note(&self, n: &NSNotification) {
+            let info = user_info(n);
+            let now = crate::procs::now();
+            if let Some(u) = with_shell(|s| s.dictation.received(info.as_ref(), now)) {
+                apply_dictation(self.mtm(), u);
+            }
+        }
+    }
+);
+
+impl ShellTarget {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// A notification's userInfo as the watches read it: its string values.
+fn user_info(n: &NSNotification) -> Option<UserInfo> {
+    let dict = n.userInfo()?;
+    let (keys, values) = dict.to_vecs();
+    let mut info = UserInfo::new();
+    for (k, v) in keys.iter().zip(values.iter()) {
+        if let (Some(k), Some(v)) = (k.downcast_ref::<NSString>(), v.downcast_ref::<NSString>()) {
+            info.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+        }
+    }
+    Some(info)
+}
+
+// MARK: - The panel
+
+/// `HUDPanelController.toggle`.
+fn toggle_panel(mtm: MainThreadMarker) {
+    let Some(Some(panel)) = with_shell(|s| s.panel.clone()) else { return };
+    let visible = panel.isVisible();
+    let on_space = panel.isOnActiveSpace();
+    let uncovered = panel.occlusionState().contains(NSWindowOcclusionState::Visible);
+    let action = toggle_action(visible, on_space, uncovered);
+    logger(spec::PANEL_LOG_CATEGORY)
+        .log_public(Level::Info, &spec::toggle_log_line(visible, on_space, uncovered, panel.isKeyWindow(), action));
+    match action {
+        PanelAction::Hide => panel.orderOut(None),
+        PanelAction::Show => {
+            panel.makeKeyAndOrderFront(None);
+            #[allow(deprecated)]
+            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+        }
+    }
+}
+
+// MARK: - Menu bar hiding
+
+/// `menuBarHiding.toggleReveal()`. The hiding itself (the restrictor of
+/// macOS 27's allow-list) was deferred with slice S7, so hiding is never
+/// available here and, as in Swift when it is not, a reveal does nothing.
+fn reveal_menu_bar_items() {
+    if let Some(false) = with_shell(|s| s.hiding.is_available) {
+        logger(status_items::MENU_BAR_LOG_CATEGORY)
+            .log_public(Level::Info, "menu bar items: hiding is not available, nothing to reveal");
+    }
+}
+
+/// `showChevron`.
+fn show_chevron(mtm: MainThreadMarker, item: &NSStatusItem, h: &Hiding) {
+    // isRemembered is the stored choice; while hiding is unavailable it
+    // is never consulted (the chevron is hidden either way).
+    let c = status_items::chevron(h.is_available, h.is_on, h.is_revealed);
+    item.setVisible(c.visible);
+    if let Some(button) = item.button(mtm) {
+        // `SymbolConfiguration(pointSize: 11, weight: .semibold)` is not
+        // applied: the symbol at its default size (a visible difference,
+        // deferred).
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(c.symbol),
+            Some(&NSString::from_str(c.accessibility)),
+        );
+        if let Some(image) = &image {
+            image.setTemplate(true);
+        }
+        button.setImage(image.as_deref());
+        button.setToolTip(Some(&NSString::from_str(&c.tooltip)));
+    }
+}
+
+// MARK: - The context menu, shown
+
+/// `showContextMenu` and `presentContextMenu`. Swift files the live roster
+/// first (`primeLive`); the Open Sessions section reads the Projects tab's
+/// lines, which are slice V2, so no session is passed and the section is
+/// left out, as Swift leaves it out when empty.
+fn show_context_menu(mtm: MainThreadMarker) {
+    let Some(Some(agents)) = with_shell(|s| s.agents.clone()) else { return };
+    agents.start();
+    // A fresh scan, on the main thread, as Swift's `processMonitor.scan()`.
+    let report = monitor::scan();
+    let Some((gem, menu)) = with_shell(|s| {
+        s.jobs = report.background_jobs().into_iter().cloned().collect();
+        s.orphans = report.orphans().into_iter().cloned().collect();
+        let entries = menu::build(&Inputs {
+            sessions: &[],
+            report: &report,
+            now: crate::procs::now(),
+            // The screen cover's windows are not ported (S7 deferred them):
+            // the screen is never covered here.
+            is_covered: false,
+            hiding: &s.hiding,
+        });
+        let (menu, actions) = build_menu(mtm, &entries, &s.target);
+        s.menu_actions = actions;
+        (s.gem.clone(), menu)
+    }) else {
+        return;
+    };
+    let Some(gem) = gem else { return };
+    gem.setMenu(Some(&menu));
+    if let Some(button) = gem.button(mtm) {
+        unsafe { button.performClick(None) };
+    }
+    gem.setMenu(None);
+}
+
+fn menu_action(mtm: MainThreadMarker, tag: isize) {
+    let Some(Some(action)) = with_shell(|s| s.menu_actions.get(tag as usize).copied()) else { return };
+    let agents = with_shell(|s| s.agents.clone()).flatten();
+    match action {
+        Action::NewClaudeSession => {
+            // `terminalService.launchClaudeInProjects()` is slice V3.
+            logger(status_items::MENU_BAR_LOG_CATEGORY)
+                .log_public(Level::Error, "New Claude Session: the launcher is not ported yet");
+            beep();
+        }
+        // No session is listed (see show_context_menu).
+        Action::OpenListedSession(_) => beep(),
+        Action::AttachBackgroundJob(i) => {
+            let Some(jobs) = with_shell(|s| s.jobs.clone()) else { return };
+            let refs: Vec<&ClassifiedWorker> = jobs.iter().collect();
+            let Some(short) = menu::background_job_click(&refs, i) else { return };
+            if !agents.is_some_and(|a| a.open_id(short)) {
+                beep();
+            }
+        }
+        Action::CloseOrphan(i) => {
+            let Some(Some(w)) = with_shell(|s| s.orphans.get(i).cloned()) else { return };
+            close_orphan(mtm, w);
+        }
+        // The cover's windows, event tap and LAContext are not ported.
+        Action::ToggleScreenCover => beep(),
+        // Disabled while hiding is unavailable, which it always is here.
+        Action::ToggleMenuBarHiding => {}
+    }
+}
+
+/// Never automatic: every close is the click plus this confirmation.
+fn close_orphan(mtm: MainThreadMarker, w: ClassifiedWorker) {
+    let Some(a) = menu::orphan_alert(&w) else { return };
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&NSString::from_str(&a.message));
+    alert.setInformativeText(&NSString::from_str(&a.informative));
+    for b in a.buttons {
+        alert.addButtonWithTitle(&NSString::from_str(b));
+    }
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    if alert.runModal() != NSAlertFirstButtonReturn {
+        return;
+    }
+    std::thread::spawn(move || {
+        for line in monitor::close(&SystemControl::new(), &w) {
+            eprintln!("loupe-hud: close: {line}");
+        }
+    });
+}
+
+// MARK: - Dictation
+
+fn apply_dictation(mtm: MainThreadMarker, u: Update) {
+    let Some((gem, icons)) = with_shell(|s| {
+        if let Some(t) = s.dictation_timer.take() {
+            t.cancel();
+        }
+        if let Some(after) = u.rearm_after {
+            s.dictation_timer = Some(RunLoopTimer::once(mtm, after, move || {
+                let now = crate::procs::now();
+                if let Some(u) = with_shell(|s| s.dictation.update(now)) {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        apply_dictation(mtm, u);
+                    }
+                }
+            }));
+        }
+        (s.gem.clone(), s.gem_icons.clone())
+    }) else {
+        return;
+    };
+    if let Some(listening) = u.changed {
+        if let Some(button) = gem.as_ref().and_then(|g| g.button(mtm)) {
+            let image = if listening { &icons.1 } else { &icons.0 };
+            set_gem_image(&button, image.as_deref());
+        }
+        logger(status_items::MENU_BAR_LOG_CATEGORY).log_public(Level::Info, &status_items::dictation_log_line(listening));
+    }
+}
+
+/// The gem's image; the assets are the Swift app's (Assets.xcassets),
+/// which this binary does not carry, so without them the gem is the "◆"
+/// the probe shows (a visible difference, deferred).
+fn set_gem_image(button: &NSButton, image: Option<&NSImage>) {
+    match image {
+        Some(image) => {
+            button.setImage(Some(image));
+            button.setTitle(&NSString::from_str(""));
+        }
+        None => button.setTitle(&NSString::from_str("◆")),
+    }
+}
+
+fn gem_icon(want: status_items::GemImage) -> Option<Retained<NSImage>> {
+    let image = NSImage::imageNamed(&NSString::from_str(want.name))?;
+    image.setTemplate(want.template);
+    Some(image)
+}
+
+// MARK: - The launch
+
+/// `applicationDidFinishLaunching`'s steps on AppKit.
+struct Launch {
+    mtm: MainThreadMarker,
+}
+
+impl LaunchSteps for Launch {
+    fn log_permissions(&mut self, line: &str) {
+        logger(crate::procs::permission_report::CATEGORY).log_public(Level::Notice, line);
+    }
+
+    fn watch_parent(&mut self, pid: i32) {
+        let watch = parent_watch::watch(pid, || {
+            main_thread::post(Box::new(|| {
+                launch::tear_down(&mut Down);
+                std::process::exit(0);
+            }));
+        });
+        with_shell(|s| s.parent = Some(watch));
+    }
+
+    fn make_panel(&mut self) {
+        with_shell(|s| {
+            if let Some(lights) = &s.lights {
+                let panel = super::build(self.mtm, lights);
+                s.panel = Some(panel);
+            }
+        });
+    }
+
+    /// `setupStatusItem`: the gem, then the dictation light and the ask box.
+    fn make_status_item(&mut self) {
+        let mtm = self.mtm;
+        let loupe = parent_watch::parent_pid(&std::env::vars().collect());
+        let gate: Arc<dyn GateRunner> = Arc::new(SystemGate::new());
+        let home = crate::procs::home_dir();
+        let agents = AgentsService::new(AgentsDeps {
+            home: home.clone(),
+            cli: Arc::new(SystemWezTerm::default()),
+            workspace: Arc::new(AppKitWorkspace),
+            programs: Arc::new(SystemPrograms),
+            gate_live: GateLive::new(gate.clone()),
+            host_procs: HostProcs::new(gate.clone(), home),
+            process_table: Arc::new(|| SystemControl::new().process_table()),
+            loupe_launch: Arc::new(loupe_launch),
+        });
+        let session = AskSession::new(gate, Arc::new(SystemClock));
+        let opener = agents.clone();
+        let ask = Arc::new(AskBoxWatch::new(
+            loupe,
+            session,
+            Box::new(PostedDisplay),
+            FrontReaders {
+                front: Box::new(WorkspaceFrontApp),
+                helium: Arc::new(HttpHeliumList::default()),
+                titles: Arc::new(AxWindowTitles),
+            },
+            Box::new(move |url: &str| opener.open_session_link(url)),
+        ));
+        with_shell(|s| {
+            let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
+            s.gem_icons = (gem_icon(status_items::gem_image(false)), gem_icon(status_items::gem_image(true)));
+            if let Some(button) = item.button(mtm) {
+                set_gem_image(&button, s.gem_icons.0.as_deref());
+                button.setToolTip(Some(&NSString::from_str(status_items::GEM_TOOLTIP)));
+                unsafe {
+                    button.setTarget(Some(&s.target));
+                    button.setAction(Some(sel!(gemClicked:)));
+                }
+                button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
+            }
+            s.gem = Some(item);
+            s.dictation = DictationWatch::new(loupe);
+            s.agents = Some(agents);
+            s.ask = Some(ask);
+            if !s.observing {
+                // Delivered while the helper is in the background, as
+                // Swift's `.deliverImmediately`.
+                let center = NSDistributedNotificationCenter::defaultCenter();
+                for (name, selector) in [(ask_box::NAME, sel!(askNote:)), (dictation::NAME, sel!(dictationNote:))] {
+                    unsafe {
+                        center.addObserver_selector_name_object_suspensionBehavior(
+                            &s.target,
+                            selector,
+                            Some(&NSString::from_str(name)),
+                            None,
+                            NSNotificationSuspensionBehavior::DeliverImmediately,
+                        );
+                    }
+                }
+                s.observing = true;
+            }
+        });
+    }
+
+    fn make_chevron(&mut self) {
+        let mtm = self.mtm;
+        with_shell(|s| {
+            let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+            item.setAutosaveName(Some(&NSString::from_str(status_items::CHEVRON_AUTOSAVE_NAME)));
+            if let Some(button) = item.button(mtm) {
+                unsafe {
+                    button.setTarget(Some(&s.target));
+                    button.setAction(Some(sel!(chevronClicked:)));
+                }
+            }
+            show_chevron(mtm, &item, &s.hiding);
+            s.chevron = Some(item);
+        });
+    }
+
+    /// `menuBarHiding.restore()`: hiding is unavailable here (its
+    /// restrictor was deferred with slice S7), so there is nothing to
+    /// restore and the chevron stays hidden.
+    fn restore_menu_bar_hiding(&mut self) {}
+
+    fn register_panel_hotkey(&mut self) {
+        with_shell(|s| {
+            let service = s.hotkeys.get_or_insert_with(|| {
+                key_monitors::service(|h: Hotkey| match h {
+                    Hotkey::TogglePanel => {
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            toggle_panel(mtm);
+                        }
+                    }
+                    Hotkey::RevealMenuBarItems => reveal_menu_bar_items(),
+                })
+            });
+            service.borrow_mut().register_panel(Hotkey::TogglePanel);
+        });
+    }
+
+    fn register_menu_bar_hotkey(&mut self) {
+        with_shell(|s| {
+            if let Some(service) = &s.hotkeys {
+                service.borrow_mut().register(Shortcut::MENU_BAR_ITEMS, Hotkey::RevealMenuBarItems);
+            }
+        });
+    }
+
+    /// `AppState.setup()`: its steps (`system::launch::SetupSteps`) belong
+    /// to the slices that own each service and are not run here.
+    fn start_app_state(&mut self) {}
+}
+
+/// Loupe's running app (`NSRunningApplication`): pid and launch date.
+fn loupe_launch() -> Option<(i32, f64)> {
+    let apps = objc2_app_kit::NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+        BUNDLE_IDENTIFIER,
+    ));
+    let app = apps.iter().next()?;
+    let launched = app.launchDate().map_or(0.0, |d| d.timeIntervalSince1970());
+    Some((app.processIdentifier(), launched))
+}
+
+/// `tearDown`.
+struct Down;
+
+impl TearDown for Down {
+    /// The screen is never covered here (the cover is not ported).
+    fn force_uncover(&mut self) {}
+
+    fn unregister_hotkeys(&mut self) {
+        with_shell(|s| {
+            if let Some(service) = &s.hotkeys {
+                service.borrow_mut().unregister();
+            }
+        });
+    }
+
+    /// No hiding is ever held here.
+    fn release_menu_bar_hiding(&mut self) {}
+}
+
+fn new_shell(mtm: MainThreadMarker, lights: Option<Retained<super::Target>>) -> Shell {
+    Shell {
+        target: ShellTarget::new(mtm),
+        lights,
+        panel: None,
+        gem: None,
+        gem_icons: (None, None),
+        chevron: None,
+        hotkeys: None,
+        agents: None,
+        ask: None,
+        ask_panel: None,
+        dictation: DictationWatch::new(None),
+        dictation_timer: None,
+        observing: false,
+        parent: None,
+        menu_actions: Vec::new(),
+        jobs: Vec::new(),
+        orphans: Vec::new(),
+        hiding: Hiding::default(),
+    }
+}
+
+/// The helper as the Swift app runs it, the panel's body being the probe's
+/// lights list.
+pub fn run(path: &Path) {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let lights = super::Target::new(mtm, path, false);
+    // The lights file is polled as the probe polls it.
+    let _timer = unsafe {
+        objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            1.0,
+            &lights,
+            sel!(poll:),
+            None,
+            true,
+        )
+    };
+    let shell = new_shell(mtm, Some(lights));
+    let delegate = shell.target.clone();
+    SHELL.with(|s| *s.borrow_mut() = Some(shell));
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    app.run();
+}
+
+// MARK: - The selftest
+
+fn sample_report() -> ClaudeProcessReport {
+    ClaudeProcessReport { workers: Vec::new(), recently_ended: Vec::new(), total_rss_kb: 0, process_count: 0, scanned_at: 0.0 }
+}
+
+/// Each window, panel, view and menu of the shell, built and described, none
+/// ordered on screen. The status items are described from their values and
+/// not made: a made status item shows in the menu bar.
+pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
+    let mut lines = Vec::new();
+    let target = ShellTarget::new(mtm);
+
+    lines.push(strip_check(mtm));
+
+    let ask = make_window(mtm, &ask_box_view::panel());
+    let long = "A long reply. ".repeat(200);
+    for (name, phase) in [
+        ("reply", Phase::Reply { question: "What changed?".into(), text: "Two files.".into() }),
+        (
+            "approval",
+            Phase::Approval { question: "Run the tests".into(), request: "Bash: cargo test".into(), id: Some("r1".into()) },
+        ),
+        ("long", Phase::Reply { question: "Explain".into(), text: long }),
+        ("listening", Phase::Listening("what is".into())),
+    ] {
+        let (view, h) = sized_box_view(mtm, &target, &phase);
+        let v: &NSView = &view;
+        ask.setContentView(Some(v));
+        let t = ask_box_view::text(&phase);
+        lines.push(window_line(
+            &format!("askBox.{name}"),
+            &ask,
+            &format!(
+                "{} label={:?} openSession={} buttons={} height={} scroll={}",
+                class_name(view.as_ref()),
+                t.label,
+                t.shows_open_session,
+                if t.can_decide { "Allow,Deny" } else { "none" },
+                h.height,
+                h.scroll.map_or_else(|| "none".to_string(), |s| s.to_string()),
+            ),
+        ));
+    }
+
+    let chip = tooltip_chip(mtm, "Usage");
+    let size = chip.frame().size;
+    // A header control of the 420 by 600 panel, in SwiftUI's top-left
+    // coordinates.
+    let control = Rect::new(420.0 - header::HORIZONTAL_PADDING - header::CONTROL_SIZE, header::VERTICAL_PADDING, 25.0, 25.0);
+    let at = tooltip::position(control, (420.0, 600.0), (size.width, size.height));
+    lines.push(format!(
+        "view tooltip: {} size={}x{} at={:?} (in a 420x600 panel, for the control at {:?})",
+        class_name(chip.as_ref()),
+        size.width,
+        size.height,
+        at,
+        (control.x, control.y),
+    ));
+
+    let report = sample_report();
+    let hiding = Hiding::default();
+    let entries = menu::build(&Inputs { sessions: &[], report: &report, now: 0.0, is_covered: false, hiding: &hiding });
+    let (m, actions) = build_menu(mtm, &entries, &target);
+    lines.push(format!("{} actions={}", menu_line("gem", &m), actions.len()));
+
+    let gem = status_items::gem_image(false);
+    lines.push(format!(
+        "statusItem gem: length=square toolTip={:?} image={} template={} assetFound={} sendsOn=leftMouseUp|rightMouseUp (not made)",
+        status_items::GEM_TOOLTIP,
+        gem.name,
+        gem.template,
+        gem_icon(gem).is_some(),
+    ));
+    let c = status_items::chevron(hiding.is_available, hiding.is_on, hiding.is_revealed);
+    lines.push(format!(
+        "statusItem chevron: length=variable autosaveName={} visible={} symbol={} toolTip={:?} (not made)",
+        status_items::CHEVRON_AUTOSAVE_NAME,
+        c.visible,
+        c.symbol,
+        c.tooltip,
+    ));
+    ask.close();
+    lines
+}

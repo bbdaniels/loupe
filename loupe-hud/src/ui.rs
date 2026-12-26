@@ -21,7 +21,7 @@ use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSColor, NSFloatingWindowLevel,
     NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSLayoutAttribute,
-    NSNormalWindowLevel, NSPanel, NSScreen, NSSquareStatusItemLength, NSStackView, NSStatusBar,
+    NSPanel, NSSquareStatusItemLength, NSStackView, NSStatusBar,
     NSStatusItem, NSUserInterfaceLayoutOrientation, NSView, NSWindowButton,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowTitleVisibility,
 };
@@ -31,6 +31,8 @@ use objc2_foundation::{
 };
 
 use crate::lights::{self, DotColor, TabLight};
+
+mod shell;
 
 pub struct Ivars {
     path: PathBuf,
@@ -231,31 +233,21 @@ fn hud_background() -> Retained<NSColor> {
 
 /// The panel with the Swift HUD's settings; never ordered front here.
 fn make_panel(mtm: MainThreadMarker, nonactivating: bool) -> Retained<NSPanel> {
-    let (style, rect) = if nonactivating {
-        // FloatingNoteWindowManager.
-        (
-            NSWindowStyleMask::Titled
-                | NSWindowStyleMask::Closable
-                | NSWindowStyleMask::Resizable
-                | NSWindowStyleMask::NonactivatingPanel
-                | NSWindowStyleMask::HUDWindow
-                | NSWindowStyleMask::FullSizeContentView,
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(500.0, 600.0)),
-        )
-    } else {
-        // HUDPanelController.
-        (
-            NSWindowStyleMask::Titled
-                | NSWindowStyleMask::Closable
-                | NSWindowStyleMask::Resizable
-                | NSWindowStyleMask::FullSizeContentView,
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(420.0, 600.0)),
-        )
-    };
+    if !nonactivating {
+        // HUDPanelController.createPanel, with its placement
+        // (PanelPlacement.rightThird and its minimum width): the app shell's.
+        return shell::hud_panel(mtm);
+    }
+    // FloatingNoteWindowManager.
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(mtm),
-        rect,
-        style,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(500.0, 600.0)),
+        NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Resizable
+            | NSWindowStyleMask::NonactivatingPanel
+            | NSWindowStyleMask::HUDWindow
+            | NSWindowStyleMask::FullSizeContentView,
         NSBackingStoreType::Buffered,
         false,
     );
@@ -272,45 +264,19 @@ fn make_panel(mtm: MainThreadMarker, nonactivating: bool) -> Retained<NSPanel> {
             b.setHidden(true);
         }
     }
-    if nonactivating {
-        panel.setLevel(NSFloatingWindowLevel);
-        panel.setFloatingPanel(true);
-        panel.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary,
-        );
-        panel.setOpaque(false);
-        panel.setBackgroundColor(Some(
-            &NSColor::windowBackgroundColor().colorWithAlphaComponent(0.95),
-        ));
-        panel.setMovableByWindowBackground(true);
-        panel.setMinSize(NSSize::new(300.0, 200.0));
-        panel.center();
-    } else {
-        panel.setLevel(NSNormalWindowLevel);
-        panel.setFloatingPanel(false);
-        panel.setAllowsToolTipsWhenApplicationIsInactive(true);
-        panel.setCollectionBehavior(
-            NSWindowCollectionBehavior::MoveToActiveSpace
-                | NSWindowCollectionBehavior::FullScreenAuxiliary,
-        );
-        panel.setOpaque(true);
-        panel.setBackgroundColor(Some(&hud_background()));
-        panel.setMovableByWindowBackground(false);
-        panel.setMinSize(NSSize::new(380.0, 420.0));
-        // PanelPlacement.rightThird, without its minimum width rule.
-        if let Some(screen) = NSScreen::mainScreen(mtm) {
-            let f = screen.visibleFrame();
-            let w = (f.size.width / 3.0).max(380.0);
-            panel.setFrame_display(
-                NSRect::new(
-                    NSPoint::new(f.origin.x + f.size.width - w, f.origin.y),
-                    NSSize::new(w, f.size.height),
-                ),
-                false,
-            );
-        }
-    }
+    panel.setLevel(NSFloatingWindowLevel);
+    panel.setFloatingPanel(true);
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(
+        &NSColor::windowBackgroundColor().colorWithAlphaComponent(0.95),
+    ));
+    panel.setMovableByWindowBackground(true);
+    panel.setMinSize(NSSize::new(300.0, 200.0));
+    panel.center();
     panel
 }
 
@@ -406,6 +372,9 @@ pub fn selftest(path: &Path) -> i32 {
             println!("  row {}", row.identity());
         }
     }
+    for line in shell::selftest_lines(mtm) {
+        println!("{line}");
+    }
     println!("selftest done in {} ms", started.elapsed().as_millis());
     0
 }
@@ -413,6 +382,10 @@ pub fn selftest(path: &Path) -> i32 {
 /// The probe as Ben sees it: the status item toggles the panel; the list
 /// follows the file; a click on a row prints it.
 pub fn run(path: &Path, nonactivating: bool) {
+    if !nonactivating {
+        // The main panel runs in the app shell, as LoupeHUD does.
+        return shell::run(path);
+    }
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);

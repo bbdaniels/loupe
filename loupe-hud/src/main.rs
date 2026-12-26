@@ -34,6 +34,10 @@ mod system;
 // module's state and will be built as its own binary, so it can crash alone.
 #[allow(dead_code)]
 mod launcher;
+// The app shell (slice V1): panel, ask box, tooltip, menu and status item
+// rules as plain tested functions; `ui/shell.rs` builds their windows.
+#[allow(dead_code)]
+mod shell;
 // The real macOS side of the service traits the slices above left to the
 // system (`platform/mod.rs` maps each file to the Swift it replaces);
 // nothing in the binary uses it but `--selftest-platform`.
