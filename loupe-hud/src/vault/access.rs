@@ -6,7 +6,11 @@
 //! UserDefaults is behind the `Defaults` trait; `MemoryDefaults` is the
 //! in-memory store the tests use. The real store (UserDefaults through
 //! objc2) belongs to the macOS panel, and so do the open panel and the
-//! security-scoped bookmarks, which only macOS can make or resolve.
+//! security-scoped bookmarks, which only macOS can make or resolve. So the
+//! parity row "Vault selection and bookmarks" (VaultManager's selectVault,
+//! switchToVault and removeVault: the open panel, resolving, starting and
+//! re-creating the bookmark, writing `obsidian.lastUsedVaultId`) is not
+//! ported here; only the decisions it rests on are.
 
 use std::collections::HashMap;
 
@@ -127,11 +131,16 @@ pub fn bookmark_key(id: &str) -> String {
 /// One saved vault. Encoded as Swift's JSONEncoder wrote it: `id` the UUID's
 /// uppercase string, `_bookmarkData` base64 (and left out when nil, as
 /// `encodeIfPresent` does for an optional). Equal when the ids are.
+/// The id is a UUID, as Swift's `let id: UUID` is: decoding rejects one that
+/// `UUID(uuidString:)` would not take, which makes the whole list
+/// undecodable, and keeps an accepted one in uppercase, so the bookmark key,
+/// the replace by id and equality compare UUID values, as Swift's do.
 /// JSONEncoder also wrote every "/" as "\/"; serde_json does not, which
 /// changes the bytes stored but not what either side decodes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultSettings {
-    pub id: String,
+    #[serde(deserialize_with = "uuid_string")]
+    id: String,
     pub path: String,
     pub name: String,
     #[serde(rename = "_bookmarkData", default, skip_serializing_if = "Option::is_none", with = "base64_opt")]
@@ -144,7 +153,19 @@ impl PartialEq for VaultSettings {
     }
 }
 
+/// Decodes a UUID string as Foundation's `UUID` does: the 8-4-4-4-12 hex
+/// form in either case, kept as `uuidString` gives it, in uppercase.
+fn uuid_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if is_uuid(&s) { Ok(s.to_ascii_uppercase()) } else { Err(serde::de::Error::custom("invalid UUID string")) }
+}
+
 impl VaultSettings {
+    /// The vault's id, the UUID's uppercase string.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     /// A new vault with a fresh random id.
     pub fn new(path: &str, name: &str) -> Self {
         VaultSettings { id: new_uuid(), path: path.to_string(), name: name.to_string(), bookmark_data: None }
@@ -478,6 +499,29 @@ mod tests {
         assert!(out.contains(r#""_bookmarkData":"AAEC/w==""#));
         defaults.set_data(SAVED_VAULTS_KEY, b"not json".to_vec());
         assert!(VaultSettings::load_from_defaults(&defaults).is_empty());
+    }
+
+    #[test]
+    fn a_saved_vault_id_is_a_uuid_value() {
+        let mut defaults = MemoryDefaults::default();
+        // One id that is no UUID makes the list undecodable, as JSONDecoder
+        // throws and loadFromDefaults gives no vaults.
+        let bad = r#"[{"id":"3F2504E0-4F89-11D3-9A0C-0305E82C3301","path":"/a","name":"a"},{"id":"vault-2","path":"/b","name":"b"}]"#;
+        defaults.set_data(SAVED_VAULTS_KEY, bad.as_bytes().to_vec());
+        assert!(VaultSettings::load_from_defaults(&defaults).is_empty());
+        // A lowercase id is the same UUID: read in uppercase, so its bookmark
+        // key and a save by the uppercase id find it.
+        let lower = r#"[{"id":"3f2504e0-4f89-11d3-9a0c-0305e82c3301","path":"/a","name":"a"}]"#;
+        defaults.set_data(SAVED_VAULTS_KEY, lower.as_bytes().to_vec());
+        defaults.set_data("obsidian.vaultBookmark_3F2504E0-4F89-11D3-9A0C-0305E82C3301", vec![7]);
+        let v = VaultSettings::load_from_defaults(&defaults);
+        assert_eq!(v[0].id(), "3F2504E0-4F89-11D3-9A0C-0305E82C3301");
+        assert_eq!(v[0].bookmark_data(&defaults), Some(vec![7]));
+        VaultSettings { name: "renamed".into(), ..v[0].clone() }.save_to_defaults(&mut defaults);
+        let after = VaultSettings::load_from_defaults(&defaults);
+        assert_eq!(after.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["renamed"]);
+        let out = String::from_utf8(defaults.data(SAVED_VAULTS_KEY).unwrap()).unwrap();
+        assert!(out.contains(r#""id":"3F2504E0-4F89-11D3-9A0C-0305E82C3301""#), "{out}");
     }
 
     #[test]

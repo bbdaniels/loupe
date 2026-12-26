@@ -120,18 +120,15 @@ pub fn scan_vault_sessions_ledgers(vault: Option<&Path>) -> HashMap<String, Sess
     out
 }
 
-/// The first `YYYY-MM-DDTHH:MM:SSZ` in a log line. Swift's `\d` matches any
-/// Unicode decimal digit and the formatter then rejects the non-ASCII ones;
-/// this matches ASCII digits only, which comes to the same dates.
+/// The first `\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z` in a log line, as a
+/// date, or None when that first match is no date. As in Swift, only the
+/// first match is tried: an invalid one (month 13, or non-ASCII digits,
+/// which `\d` accepts as any Unicode decimal digit and the formatter then
+/// rejects) gives None even when a later match would parse.
 pub fn extract_sync_timestamp(line: &str) -> Option<f64> {
-    const SHAPE: &[u8; 20] = b"dddd-dd-ddTdd:dd:ddZ";
-    let b = line.as_bytes();
-    (0..b.len().saturating_sub(SHAPE.len() - 1)).find_map(|i| {
-        let window = &b[i..i + SHAPE.len()];
-        let fits = window.iter().zip(SHAPE).all(|(c, s)| if *s == b'd' { c.is_ascii_digit() } else { c == s });
-        // The window is ASCII, so it falls on character boundaries.
-        if fits { parse_iso8601(&line[i..i + SHAPE.len()]) } else { None }
-    })
+    static SHAPE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let shape = SHAPE.get_or_init(|| regex::Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z").expect("the pattern is valid"));
+    parse_iso8601(shape.find(line)?.as_str())
 }
 
 /// `parseSyncLog`: the most recent run, reading the log from its end.
@@ -274,5 +271,14 @@ mod tests {
         assert_eq!(extract_sync_timestamp("2026-13-26T16:20:09Z"), None);
         assert_eq!(extract_sync_timestamp("é 2026-05-26T16:20:09Z"), parse_iso8601("2026-05-26T16:20:09Z"));
         assert_eq!(extract_sync_timestamp(""), None);
+    }
+
+    #[test]
+    fn only_the_first_timestamp_shape_in_a_line_is_tried() {
+        let later = "2026-05-26T16:20:13Z";
+        assert_eq!(extract_sync_timestamp(&format!("x 2026-13-26T16:20:09Z then {later}")), None);
+        // Arabic-Indic digits fit `\d`, so they are the first match, and no date.
+        assert_eq!(extract_sync_timestamp(&format!("x ٢٠٢٦-05-26T16:20:09Z then {later}")), None);
+        assert_eq!(extract_sync_timestamp(&format!("x 2026-05-26T16:20:0 then {later}")), parse_iso8601(later));
     }
 }

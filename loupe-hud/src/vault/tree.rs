@@ -93,11 +93,23 @@ pub struct SessionMenuEntry {
     pub no_tab: bool,
 }
 
-/// `localizedCaseInsensitiveCompare`, approximated by comparing the
-/// lowercased strings (Unicode lowercase, then code points); the locale's
-/// collation rules are not reproduced.
+/// `localizedCaseInsensitiveCompare`. Foundation compares with the current
+/// locale's ICU collator at secondary strength (`kCFCompareCaseInsensitive`
+/// drops the tertiary, case, level; accents still count, after the base
+/// letters), punctuation not ignored. This is the same collation through
+/// ICU4X for the root locale, which is the English (and most Latin-script
+/// locales') order: "Été" sorts before "Ezra", "." before "(". Names that
+/// differ only in case are Equal, as in Swift.
 pub(crate) fn case_insensitive_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    a.to_lowercase().cmp(&b.to_lowercase())
+    use icu_collator::options::{CollatorOptions, Strength};
+    use icu_collator::{Collator, CollatorBorrowed};
+    static COLLATOR: std::sync::OnceLock<CollatorBorrowed<'static>> = std::sync::OnceLock::new();
+    let collator = COLLATOR.get_or_init(|| {
+        let mut options = CollatorOptions::default();
+        options.strength = Some(Strength::Secondary);
+        Collator::try_new(Default::default(), options).expect("the compiled root collation data is present")
+    });
+    collator.compare(a, b)
 }
 
 pub mod session_menu {
@@ -117,7 +129,10 @@ pub mod session_menu {
             no_tab: l.light == Light::NoTab,
         };
         let mut folders: Vec<&String> = by_folder.keys().collect();
-        folders.sort_by(|a, b| case_insensitive_cmp(a, b));
+        // The keys come in hash order, in Swift as here, so folders the
+        // collator calls equal (differing only in case) would land in no
+        // fixed order; code point order settles them.
+        folders.sort_by(|a, b| case_insensitive_cmp(a, b).then_with(|| a.cmp(b)));
         let mut out: Vec<SessionMenuEntry> = general.iter().map(|l| entry(l, None)).collect();
         for f in folders {
             out.extend(by_folder[f].iter().map(|l| entry(l, Some(f))));
@@ -579,5 +594,43 @@ mod tests {
         assert_eq!(e.iter().map(|x| x.project.as_str()).collect::<Vec<_>>(), ["personal", "personal"]);
         assert_eq!(e.iter().map(|x| x.machine.as_str()).collect::<Vec<_>>(), ["MacBook", "iMac"]);
         assert_eq!(e.iter().map(|x| x.no_tab).collect::<Vec<_>>(), [false, true]);
+    }
+
+    // Beyond the Swift tests: where the collation differs from code points.
+
+    #[test]
+    fn the_case_insensitive_order_is_the_collators_not_the_code_points() {
+        use std::cmp::Ordering::*;
+        // An accented letter sorts with its base letter, ahead of a later one.
+        assert_eq!(case_insensitive_cmp("Été", "Ezra"), Less);
+        // The accent counts only after the base letters: "ete" before "été".
+        assert_eq!(case_insensitive_cmp("ete", "Été"), Less);
+        // Punctuation in the collation's order, ahead of digits and letters.
+        assert_eq!(case_insensitive_cmp(".notes", "(notes"), Less);
+        assert_eq!(case_insensitive_cmp("_drafts", "1drafts"), Less);
+        assert_eq!(case_insensitive_cmp("1drafts", "adrafts"), Less);
+        // Case alone is no difference.
+        assert_eq!(case_insensitive_cmp("Loupe", "loupe"), Equal);
+    }
+
+    #[test]
+    fn menu_folders_that_differ_only_in_case_come_in_a_fixed_order() {
+        let by: HashMap<String, Vec<LiveSessionLine>> = [
+            ("ezra".to_string(), vec![line("z", "Z", "iMac", Light::Running)]),
+            ("loupe".to_string(), vec![line("l", "L", "iMac", Light::Running)]),
+            ("Été".to_string(), vec![line("e", "E", "iMac", Light::Running)]),
+            ("Loupe".to_string(), vec![line("u", "U", "iMac", Light::Running)]),
+        ]
+        .into_iter()
+        .collect();
+        let e = session_menu::entries(&[], &by);
+        assert_eq!(e.iter().map(|x| x.project.as_str()).collect::<Vec<_>>(), ["Été", "ezra", "Loupe", "loupe"]);
+    }
+
+    #[test]
+    fn parent_candidates_equal_but_for_case_keep_the_scan_order() {
+        // Swift's `sorted` is stable, so the scan order settles a tie.
+        let out = parent_candidates(&[project("loupe", None), project("Été", None), project("Loupe", None)]);
+        assert_eq!(out, ["Été", "loupe", "Loupe"]);
     }
 }

@@ -22,6 +22,13 @@ rusqlite = { workspace = true, features = ["bundled"] }
 # The pane colors (`vault::pane_color`): `project_color` hashes the folder
 # name with SHA-256, as the Swift helper did with CryptoKit.
 sha2.workspace = true
+# `localizedCaseInsensitiveCompare` (`vault::tree::case_insensitive_cmp`):
+# Foundation hands it to ICU's collator at secondary strength, so the same
+# collator (ICU4X, with its compiled CLDR data) orders the names here.
+icu_collator = "2"
+# `extract_sync_timestamp`: the Swift helper's NSRegularExpression, whose
+# `\d` is any Unicode decimal digit, as regex's is.
+regex.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
