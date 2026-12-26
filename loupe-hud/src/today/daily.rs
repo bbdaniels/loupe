@@ -157,9 +157,10 @@ pub fn ensure(vault: &Path, date: f64, now: f64, service: &Mutex<VaultProjectSer
     Some((path, count))
 }
 
-/// The log line Swift writes for a note made.
+/// The log line Swift writes for a note made, with the `dateStr` the
+/// note's file is named by (the locale's formatter, not a fixed ISO date).
 pub fn created_log_line(date: f64, projects: usize) -> String {
-    format!("Created daily note: {} from {projects} projects", crate::vault::local_ymd(date))
+    format!("Created daily note: {} from {projects} projects", crate::vault::manager::daily_note_name(date))
 }
 
 // MARK: - Quick capture
@@ -332,6 +333,38 @@ mod tests {
         // Already there: nothing is written again.
         assert_eq!(ensure(dir.path(), now, now, &service), None);
         assert_eq!(created_log_line(now, 3), "Created daily note: 2026-12-26 from 3 projects");
+    }
+
+    /// A Mac set to the Buddhist calendar: `yyyy-MM-dd` gives the year
+    /// 543 ahead (a made-up stand-in for Foundation's formatter).
+    struct Buddhist;
+
+    impl crate::dates::LocaleDates for Buddhist {
+        fn pattern(&self, format: &str, t: f64) -> String {
+            assert_eq!(format, "yyyy-MM-dd");
+            let (y, rest) = crate::vault::local_ymd(t).split_once('-').map(|(y, r)| (y.parse::<i32>().unwrap(), r.to_string())).unwrap();
+            format!("{}-{rest}", y + 543)
+        }
+        fn full_date(&self, _t: f64) -> String {
+            unreachable!()
+        }
+        fn abbreviated_date_short_time(&self, _t: f64) -> String {
+            unreachable!()
+        }
+        fn relative_abbreviated(&self, _d: f64, _now: f64) -> String {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn the_created_log_line_names_the_note_by_the_date_its_file_is_named_by() {
+        // Swift logs `dateStr`, the locale formatter's string that names the
+        // file, so a Buddhist year shows in both alike.
+        crate::dates::install_on_this_thread(Box::new(Buddhist));
+        let t = at(2026, 12, 26, 10.0);
+        let path = crate::vault::manager::daily_note_path(Path::new("/v"), t);
+        assert_eq!(path, Path::new("/v/Daily Notes/2569-12-26.md"));
+        assert_eq!(created_log_line(t, 3), "Created daily note: 2569-12-26 from 3 projects");
     }
 
     #[test]

@@ -46,8 +46,13 @@ pub fn load_directory(dir: &Path, relative_path: &str) -> Option<Vec<NoteFile>> 
 /// calendar names the note by its year). Without an installed formatter
 /// ([`crate::dates`]) it is the Gregorian date.
 pub fn daily_note_path(vault: &Path, date: f64) -> PathBuf {
-    let name = crate::dates::pattern_or("yyyy-MM-dd", date, || local_ymd(date));
-    vault.join("Daily Notes").join(format!("{name}.md"))
+    vault.join("Daily Notes").join(format!("{}.md", daily_note_name(date)))
+}
+
+/// `dateStr`, the daily note's name without `.md`: the note's file name and
+/// Swift's "Created daily note" log line both take it.
+pub fn daily_note_name(date: f64) -> String {
+    crate::dates::pattern_or("yyyy-MM-dd", date, || local_ymd(date))
 }
 
 /// `ensureDailyNote`: create today's daily note when it is missing, from

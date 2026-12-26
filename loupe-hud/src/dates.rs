@@ -26,6 +26,13 @@ pub trait LocaleDates: Send + Sync {
     fn relative_abbreviated(&self, date: f64, now: f64) -> String;
 }
 
+/// The ICU skeleton of `Date.FormatStyle(date: .abbreviated, time:
+/// .shortened)`, field by field as swift-foundation writes them: the year
+/// in default digits (`y`), the month abbreviated (`MMM`), the day in
+/// default digits (`d`), the hour in the locale's own cycle with an
+/// abbreviated day period (`j`), the minute in two digits (`mm`).
+pub const ABBREVIATED_DATE_SHORT_TIME: &str = "yMMMdjmm";
+
 static INSTALLED: OnceLock<Box<dyn LocaleDates>> = OnceLock::new();
 
 /// Sets the formatters for the life of the process; a second call is
@@ -36,7 +43,23 @@ pub fn install(dates: Box<dyn LocaleDates>) {
 
 /// The installed formatters, or None for the plain English forms.
 pub fn installed() -> Option<&'static dyn LocaleDates> {
+    #[cfg(test)]
+    if let Some(d) = THIS_THREAD.with(|t| t.get()) {
+        return Some(d);
+    }
     INSTALLED.get().map(|b| b.as_ref())
+}
+
+#[cfg(test)]
+thread_local! {
+    static THIS_THREAD: std::cell::Cell<Option<&'static dyn LocaleDates>> = const { std::cell::Cell::new(None) };
+}
+
+/// For a test: `dates` stand in for Foundation's on this thread alone, so
+/// a site's locale form can be pinned without touching the other tests.
+#[cfg(test)]
+pub fn install_on_this_thread(dates: Box<dyn LocaleDates>) {
+    THIS_THREAD.with(|t| t.set(Some(Box::leak(dates))));
 }
 
 /// `format` through the installed formatter, else `english()`.
@@ -47,6 +70,21 @@ pub fn pattern_or(format: &str, t: f64, english: impl FnOnce() -> String) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_abbreviated_date_and_short_time_skeleton_has_each_field_once_in_swifts_widths() {
+        // FormatStyle's fields, not DateFormatter's `.medium` and `.short`
+        // styles: no style names, every field once, the hour the locale's.
+        let s = ABBREVIATED_DATE_SHORT_TIME;
+        let runs: Vec<String> = s.chars().fold(Vec::<String>::new(), |mut v, c| {
+            match v.last_mut() {
+                Some(r) if r.ends_with(c) => r.push(c),
+                _ => v.push(c.to_string()),
+            }
+            v
+        });
+        assert_eq!(runs, ["y", "MMM", "d", "j", "mm"]);
+    }
 
     #[test]
     fn without_an_installed_formatter_the_english_form_is_used() {

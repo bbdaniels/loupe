@@ -4,10 +4,13 @@
 //! unshared formatter is safe on any thread.
 //!
 //! `Date.formatted(date: .abbreviated, time: .shortened)` is Swift's
-//! FormatStyle, which has no Objective-C form; it is made here with
-//! `DateFormatter`'s `.medium` date and `.short` time, which en_US writes the
-//! same ("Dec 26, 2026 at 3:04 PM"). Other locales may differ in detail
-//! between the two.
+//! FormatStyle, which has no Objective-C form. FormatStyle (swift-foundation)
+//! turns its fields into an ICU skeleton and asks the locale's pattern
+//! generator for the best pattern; `DateFormatter`'s
+//! `setLocalizedDateFormatFromTemplate` asks the same generator, so the
+//! skeleton of those fields ([`crate::dates::ABBREVIATED_DATE_SHORT_TIME`])
+//! gives the locale's own pattern, not the `.medium` and `.short` styles,
+//! which only en_US writes alike.
 
 use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSRelativeDateTimeFormatter, NSRelativeDateTimeFormatterUnitsStyle, NSString};
 
@@ -38,7 +41,9 @@ impl LocaleDates for FoundationDates {
     }
 
     fn abbreviated_date_short_time(&self, t: f64) -> String {
-        styled(NSDateFormatterStyle::MediumStyle, NSDateFormatterStyle::ShortStyle, t)
+        let f = NSDateFormatter::new();
+        f.setLocalizedDateFormatFromTemplate(&NSString::from_str(crate::dates::ABBREVIATED_DATE_SHORT_TIME));
+        f.stringFromDate(&date(t)).to_string()
     }
 
     fn relative_abbreviated(&self, d: f64, now: f64) -> String {
