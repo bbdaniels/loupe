@@ -7,7 +7,7 @@ private let logger = Logger(subsystem: "com.bbdaniels.loupe.hud", category: "Vau
 
 /// Lists projects in the Obsidian vault and surfaces their canonical
 /// per-project metadata (the `Tasks.md` frontmatter: status, updated, cwds,
-/// manuscript, parent) for the Projects tab, plus the cwd → project join the
+/// parent) for the Projects tab, plus the cwd → project join the
 /// live-session badges use. The `## Active` task parser lives in
 /// `ActiveTasks.swift`.
 ///

@@ -4,8 +4,8 @@ import Foundation
 // MARK: - Terminal Service
 
 /// Opening things from the panel: a new Claude session (through
-/// `launchClaudeSession`, in a WezTerm tab), a file in VS Code, a manuscript
-/// in Manuscriptor. The terminal itself is `WezTerm`.
+/// `launchClaudeSession`, in a WezTerm tab) and a file in VS Code. The terminal itself is
+/// `WezTerm`.
 @MainActor
 class TerminalService: ObservableObject {
     /// A new Claude session in ~/Projects, the folder the iMac's sessions
@@ -71,31 +71,6 @@ class TerminalService: ObservableObject {
         let open = Process()
         open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         open.arguments = ["-a", vscodePath, url.path]
-        do {
-            try open.run()
-            return true
-        } catch {
-            NSWorkspace.shared.open(url)
-            return false
-        }
-    }
-
-    /// Open a directory in Manuscriptor via `open -a`. LoupeHUD hands over the
-    /// project's declared `manuscript:` directory (vault Tasks.md frontmatter).
-    /// Manuscriptor's root rule resolves upward only — a project root with the
-    /// paper in a subdirectory would never resolve, which is why the directory
-    /// is declared rather than guessed. Falls back to plain `NSWorkspace.open`
-    /// if Manuscriptor isn't installed at the expected path.
-    @discardableResult
-    func openInManuscriptor(_ url: URL) -> Bool {
-        let manuscriptorPath = "/Applications/Manuscriptor.app"
-        guard FileManager.default.fileExists(atPath: manuscriptorPath) else {
-            NSWorkspace.shared.open(url)
-            return false
-        }
-        let open = Process()
-        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        open.arguments = ["-a", manuscriptorPath, url.path]
         do {
             try open.run()
             return true

@@ -587,7 +587,6 @@ private struct ProjectRowView: View {
                 DueChip(due: due, today: today)
             }
             Spacer()
-            manuscriptorButton
             if effectiveDate > .distantPast {
                 Text(relativeAge(effectiveDate))
                     .font(.custom("Fira Code", size: 10 * scale))
@@ -610,8 +609,7 @@ private struct ProjectRowView: View {
     private var launchCwd: String { project.primaryCwd ?? NSHomeDirectory() }
     private var hasCwd: Bool { project.primaryCwd != nil }
 
-    /// The row's launcher controls. Row order: Manuscriptor (only when
-    /// `manuscript:` is declared) · age · magic launch. Always shown; a
+    /// The row's launcher controls. Row order: age · magic launch. Always shown; a
     /// project with no `cwds:` launches into `~` (see `launchCwd`).
     @ViewBuilder private var magicLaunchButton: some View {
         Button { launch(cwd: launchCwd) } label: {
@@ -627,21 +625,6 @@ private struct ProjectRowView: View {
         .contextMenu {
             Button("New session on the iMac") { launch(cwd: launchCwd) }
             Button("New session on the MacBook") { launch(cwd: launchCwd, onThisMac: true) }
-        }
-    }
-
-    @ViewBuilder private var manuscriptorButton: some View {
-        if let dir = project.manuscriptDir {
-            Button {
-                terminalService.openInManuscriptor(URL(fileURLWithPath: dir))
-            } label: {
-                // TODO: swap for the Manuscriptor quill mark
-                Image(systemName: "signature")
-                    .font(.system(size: 11 * scale))
-                    .foregroundColor(.secondary.opacity(0.45))
-            }
-            .buttonStyle(.plain)
-            .help("Open in Manuscriptor")
         }
     }
 

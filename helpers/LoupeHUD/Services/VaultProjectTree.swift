@@ -18,7 +18,6 @@ struct VaultProject: Identifiable, Hashable {
     let status: String                // raw frontmatter value (active, wrapping-up, …)
     let updated: Date?                // parsed from frontmatter `updated:`
     let cwds: [String]                // frontmatter `cwds:`; first absolute non-glob is the launch dir
-    let manuscript: String?           // frontmatter `manuscript:` — declared paper dir
     /// Frontmatter `parent:` exactly as declared (nil when absent or empty).
     /// Declared, not validated: only `ProjectTree.build` decides whether it
     /// makes this project a child. Nothing else may interpret it.
@@ -50,15 +49,6 @@ struct VaultProject: Identifiable, Hashable {
             .filter { $0.hasPrefix("/") && !$0.contains("*") }
             .map { SessionHost.iMac.macPath($0, home: home) }
         return plain.first(where: exists) ?? plain.first
-    }
-
-    /// Declared `manuscript:` directory when absolute — what the
-    /// Manuscriptor button hands over. Declared or absent; never guessed
-    /// (Manuscriptor's root rule resolves upward only, so a project root
-    /// would not reach a paper nested in a subdirectory).
-    var manuscriptDir: String? {
-        guard let manuscript, manuscript.hasPrefix("/") else { return nil }
-        return manuscript
     }
 
     var isActive: Bool { status == "active" || status == "wrapping-up" }
@@ -115,7 +105,6 @@ extension VaultProject {
             updated: ISO8601DateFormatter.dateOnly.date(from: updatedRaw)
                 ?? DateFormatter.iso8601Date.date(from: updatedRaw),
             cwds: fm.list("cwds"),
-            manuscript: fm.scalar("manuscript"),
             parent: fm.scalar("parent"),
             nextDue: ActiveTasks.nextDue(in: tasks),
             openTasks: ActiveTasks.openItems(in: tasks).map(\.rawTitle),
@@ -212,7 +201,7 @@ enum DailyNote {
 // MARK: - Frontmatter
 
 /// THE reader of a vault note's leading YAML frontmatter. Everything the app
-/// takes from `Tasks.md` frontmatter (`status`, `updated`, `manuscript`,
+/// takes from `Tasks.md` frontmatter (`status`, `updated`,
 /// `parent`, `cwds`, `repo`) goes through it, so the Projects tab and
 /// the cwd resolver cannot disagree about what a file says.
 ///

@@ -7,7 +7,7 @@ final class VaultProjectTreeTests: XCTestCase {
 
     func project(_ name: String, parent: String? = nil, status: String = "active") -> VaultProject {
         VaultProject(folder: URL(fileURLWithPath: "/vault/\(name)"), name: name, status: status,
-                     updated: nil, cwds: [], manuscript: nil, parent: parent)
+                     updated: nil, cwds: [], parent: parent)
     }
 
     /// "Root" or "Root > Child, Child", one string per top-level row.
@@ -139,7 +139,7 @@ final class VaultProjectTreeTests: XCTestCase {
     func testOrderingFloatsAnOverdueFamilyBelowAWaitingOne() {
         func due(_ name: String, _ d: Date, parent: String? = nil) -> VaultProject {
             VaultProject(folder: URL(fileURLWithPath: "/vault/\(name)"), name: name, status: "active",
-                         updated: nil, cwds: [], manuscript: nil, parent: parent,
+                         updated: nil, cwds: [], parent: parent,
                          nextDue: ActiveTasks.NextDue(date: d, title: "t"))
         }
         let now = day(10) + 3600
@@ -386,7 +386,7 @@ final class VaultWatchTests: XCTestCase {
     func testTheDailyNoteListsOpenTasksByProjectName() {
         func with(_ name: String, _ tasks: [String]) -> VaultProject {
             var p = VaultProject(folder: URL(fileURLWithPath: "/vault/\(name)"), name: name, status: "active",
-                                 updated: nil, cwds: [], manuscript: nil, parent: nil)
+                                 updated: nil, cwds: [], parent: nil)
             p.openTasks = tasks; return p
         }
         let date = Date(timeIntervalSince1970: 1_762_560_000) // Saturday, November 8, 2025 UTC
