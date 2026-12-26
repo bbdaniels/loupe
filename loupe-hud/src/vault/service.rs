@@ -327,6 +327,68 @@ impl VaultProjectService {
         cwd_counts: HashMap<String, HashMap<String, i64>>,
         home: &str,
     ) {
+        let (cwds, all) = Self::live_inputs(agents, lost_tree_cwds, history);
+        self.prime_resolution(&cwds);
+        self.prime_filing(all, cwd_counts, home);
+    }
+
+    /// `primeLive` on the service the panel shares. Swift's `primeLive`
+    /// awaits its git lookups off the main actor, so the main actor never
+    /// waits on them; here the lock is taken only to start and to merge each
+    /// step, and released across the lookups (as `actions::rescan` does for
+    /// a scan), so a main thread `lock()` waits only on in-memory work.
+    pub fn prime_live_shared(
+        service: &std::sync::Mutex<Self>,
+        agents: &[AgentSession],
+        lost_tree_cwds: &[String],
+        history: Vec<SessionToFile>,
+        cwd_counts: HashMap<String, HashMap<String, i64>>,
+        home: &str,
+    ) {
+        let (cwds, all) = Self::live_inputs(agents, lost_tree_cwds, history);
+        Self::prime_resolution_shared(service, &cwds);
+        Self::prime_filing_shared(service, all, cwd_counts, home);
+    }
+
+    /// `prime_resolution` on the shared service, unlocked across git.
+    pub fn prime_resolution_shared(service: &std::sync::Mutex<Self>, cwds: &[String]) {
+        let lock = || service.lock().unwrap_or_else(|e| e.into_inner());
+        let (job, repo_key) = {
+            let s = lock();
+            (s.begin_resolution(cwds), s.repo_key.clone())
+        };
+        if let Some(job) = job {
+            let resolved = Self::resolve_misses(&job, &repo_key);
+            lock().merge_resolution(job.primed_at, resolved);
+        }
+    }
+
+    /// `prime_filing` on the shared service, unlocked across git and the
+    /// claims directories.
+    pub fn prime_filing_shared(
+        service: &std::sync::Mutex<Self>,
+        sessions: Vec<SessionToFile>,
+        cwd_counts: HashMap<String, HashMap<String, i64>>,
+        home: &str,
+    ) {
+        let lock = || service.lock().unwrap_or_else(|e| e.into_inner());
+        let (job, repo_key) = {
+            let s = lock();
+            (s.begin_filing(sessions, cwd_counts, home), s.repo_key.clone())
+        };
+        if let Some(job) = job {
+            let result = Self::file_sessions(&job, &repo_key);
+            lock().merge_filing(job.primed_at, result);
+        }
+    }
+
+    /// What `primeLive` resolves and files: the repo cwds of the roster and
+    /// of the lost trees, then `history` and every live session with an id.
+    fn live_inputs(
+        agents: &[AgentSession],
+        lost_tree_cwds: &[String],
+        history: Vec<SessionToFile>,
+    ) -> (Vec<String>, Vec<SessionToFile>) {
         let cwds: Vec<String> = agents
             .iter()
             .map(|a| a.cwd.as_str())
@@ -334,7 +396,6 @@ impl VaultProjectService {
             .map(|c| repo_cwd(c).to_string())
             .filter(|c| !c.is_empty())
             .collect();
-        self.prime_resolution(&cwds);
         let live = agents.iter().filter_map(|a| {
             a.session_id.as_ref().map(|sid| SessionToFile {
                 session_id: sid.clone(),
@@ -342,8 +403,7 @@ impl VaultProjectService {
                 host: if a.is_imac() { SessionHost::IMac } else { SessionHost::Mac },
             })
         });
-        let all: Vec<SessionToFile> = history.into_iter().chain(live).collect();
-        self.prime_filing(all, cwd_counts, home);
+        (cwds, history.into_iter().chain(live).collect())
     }
 
     /// `folder(forSession:cwd:)`: the filed folder of a session filing has
@@ -573,6 +633,63 @@ mod tests {
         assert_eq!(general, ["d", "e"]);
         let ordered: Vec<&str> = s.live_sessions_for_folders(&["Loupe".into()], &a).iter().map(|x| x.id.as_str()).collect();
         assert_eq!(ordered, ["b", "a"]);
+    }
+
+    #[test]
+    fn the_shared_prime_leaves_the_service_unlocked_while_git_is_asked() {
+        use std::sync::mpsc;
+        use std::sync::Mutex;
+        let t = TempDir::new("svc-shared");
+        project(t.path(), "Loupe", &["/w/loupe"]);
+        // A `repo:` claim, so an unclaimed cwd asks git for its remote.
+        let remote = t.path().join("Remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::write(remote.join("Tasks.md"), "---\nproject: Remote\nstatus: active\nrepo: github.com/x/remote\n---\n").unwrap();
+        let (asked_tx, asked_rx) = mpsc::channel::<String>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (asked_tx, go_rx) = (Mutex::new(asked_tx), Mutex::new(go_rx));
+        // The git lookup reports that it was asked, then waits to be let go.
+        let slow: RepoKey = Arc::new(move |cwd: &str| {
+            asked_tx.lock().unwrap().send(cwd.to_string()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+            None
+        });
+        let mut s = VaultProjectService::new(slow);
+        s.start(Some(t.path().to_path_buf()));
+        let shared = Arc::new(Mutex::new(s));
+        let agents = vec![agent("a", "/w/loupe", "working", Some("sa")), agent("b", "/w/elsewhere", "idle", Some("sb"))];
+        let home = t.path().join("home").to_string_lossy().into_owned();
+        let worker = {
+            let (shared, agents, home) = (shared.clone(), agents.clone(), home.clone());
+            std::thread::spawn(move || {
+                VaultProjectService::prime_live_shared(&shared, &agents, &[], Vec::new(), HashMap::new(), &home)
+            })
+        };
+        // Every lookup the pass makes finds the service free to lock.
+        let mut asked = vec![];
+        loop {
+            match asked_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(cwd) => {
+                    assert!(shared.try_lock().is_ok(), "the service is locked while git is asked for {cwd}");
+                    asked.push(cwd);
+                    go_tx.send(()).unwrap();
+                }
+                Err(_) if worker.is_finished() => break,
+                Err(_) => {}
+            }
+        }
+        worker.join().unwrap();
+        assert_eq!(asked, ["/w/elsewhere"], "the claimed cwd needs no lookup, and the resolved one is not asked again");
+        let s = shared.lock().unwrap();
+        assert_eq!(s.folder_name("/w/loupe").as_deref(), Some("Loupe"));
+        assert_eq!(s.folder_for_session(Some("sa"), "").as_deref(), Some("Loupe"));
+        assert_eq!(s.folder_for_session(Some("sb"), "/w/elsewhere"), None);
+        // The same result as the locked prime.
+        let mut plain = VaultProjectService::new(no_repo());
+        plain.start(Some(t.path().to_path_buf()));
+        plain.prime_live(&agents, &[], Vec::new(), HashMap::new(), &home);
+        assert_eq!(plain.folder_name("/w/elsewhere"), s.folder_name("/w/elsewhere"));
+        assert_eq!(plain.folder_for_session(Some("sa"), ""), s.folder_for_session(Some("sa"), ""));
     }
 
     #[test]

@@ -239,6 +239,12 @@ pub fn open_session_entries(
     now: f64,
 ) -> Vec<SessionMenuEntry> {
     projects.prime_live(agents, &[], Vec::new(), cwd_counts, home);
+    session_entries(projects, agents, now)
+}
+
+/// The Open Sessions lines from a service already primed (the panel primes
+/// with `VaultProjectService::prime_live_shared`, unlocked across git).
+pub fn session_entries(projects: &VaultProjectService, agents: &[AgentSession], now: f64) -> Vec<SessionMenuEntry> {
     let general = LiveSessionLine::lines(&projects.general_sessions(agents), now);
     let by_folder: HashMap<String, Vec<LiveSessionLine>> = projects
         .live_sessions_by_folder(agents)

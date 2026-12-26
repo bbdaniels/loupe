@@ -898,10 +898,9 @@ fn show_context_menu(_mtm: MainThreadMarker) {
             )
             .cwd_counts(),
         };
-        let sessions = {
-            let mut p = projects.lock().unwrap_or_else(|e| e.into_inner());
-            menu::open_session_entries(&mut p, &roster, counts, &home, crate::procs::now())
-        };
+        // Primed with the lock released across git, then read.
+        VaultProjectService::prime_live_shared(&projects, &roster, &[], Vec::new(), counts, &home);
+        let sessions = menu::session_entries(&projects.lock().unwrap_or_else(|e| e.into_inner()), &roster, crate::procs::now());
         main_thread::post(Box::new(move || {
             if let Some(mtm) = MainThreadMarker::new() {
                 present_context_menu(mtm, sessions);
@@ -1266,12 +1265,13 @@ impl launch::SetupSteps for AppSetup {
                         .unwrap_or_default()
                 }),
                 filed: Box::new(move |sessions, counts| {
-                    let mut p = projects.lock().unwrap_or_else(|e| e.into_inner());
                     let to_file = sessions
                         .iter()
                         .map(|s| SessionToFile { session_id: s.id.clone(), cwd: s.project_path.clone(), host: s.host })
                         .collect();
-                    p.prime_filing(to_file, counts.clone(), &home);
+                    // Unlocked across git and the claims, then read.
+                    VaultProjectService::prime_filing_shared(&projects, to_file, counts.clone(), &home);
+                    let p = projects.lock().unwrap_or_else(|e| e.into_inner());
                     sessions
                         .iter()
                         .filter_map(|s| p.folder_for_session(Some(&s.id), &s.project_path).map(|f| (s.id.clone(), f)))
