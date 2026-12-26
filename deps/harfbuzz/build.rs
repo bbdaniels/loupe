@@ -65,6 +65,8 @@ fn harfbuzz() {
 /// Turn on HarfBuzz's WebAssembly shaper. harfbuzz.cc already includes
 /// hb-wasm-api.cc and hb-wasm-shape.cc; they compile to nothing unless
 /// HAVE_WASM is defined. They need the WebAssembly Micro Runtime (wamr).
+/// For macOS build the runtime with wamr-macos-map-jit.patch, or no program
+/// starts in a signed app.
 fn font_programs(cfg: &mut cc::Build) {
     // Printing any rerun-if line drops cargo's default (rerun when any file in
     // the package changes), so restore it for the package directory.
@@ -80,6 +82,11 @@ fn font_programs(cfg: &mut cc::Build) {
         include.join("wasm_export.h").exists() && lib.join("libiwasm.a").exists(),
         "WAMR_DIR={} lacks include/wasm_export.h or lib/libiwasm.a",
         wamr.display()
+    );
+    // The library is copied into this crate, so a rebuilt one must be seen.
+    println!(
+        "cargo:rerun-if-changed={}",
+        lib.join("libiwasm.a").display()
     );
     cfg.define("HAVE_WASM", Some("1"));
     cfg.include(&include);

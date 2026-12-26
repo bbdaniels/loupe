@@ -1,0 +1,41 @@
+WebAssembly Micro Runtime 2.4.6, for the font-programs feature on macOS arm64.
+Apply with `git apply` in the runtime's source before building it.
+
+os_mmap asks for MAP_JIT on every mapping, a program's linear memory included.
+The hardened runtime, which a signed app has, refuses MAP_JIT to a process that
+lacks the entitlement com.apple.security.cs.allow-jit, so no font program could
+start ("allocate linear memory failed"). The interpreter maps no code; ask for
+MAP_JIT only where code is to be run, and the app needs no such entitlement.
+
+diff --git a/core/shared/platform/common/posix/posix_memmap.c b/core/shared/platform/common/posix/posix_memmap.c
+index d5cad88..8b93aa2 100644
+--- a/core/shared/platform/common/posix/posix_memmap.c
++++ b/core/shared/platform/common/posix/posix_memmap.c
+@@ -41,12 +41,7 @@ void *
+ os_mmap(void *hint, size_t size, int prot, int flags, os_file_handle file)
+ {
+     int map_prot = PROT_NONE;
+-#if (defined(__APPLE__) || defined(__MACH__)) && defined(__arm64__) \
+-    && defined(TARGET_OS_OSX) && TARGET_OS_OSX != 0
+-    int map_flags = MAP_ANONYMOUS | MAP_PRIVATE | MAP_JIT;
+-#else
+     int map_flags = MAP_ANONYMOUS | MAP_PRIVATE;
+-#endif
+     uint64 request_size, page_size;
+     uint8 *addr = MAP_FAILED;
+     uint32 i;
+@@ -82,6 +77,14 @@ os_mmap(void *hint, size_t size, int prot, int flags, os_file_handle file)
+     if (prot & MMAP_PROT_EXEC)
+         map_prot |= PROT_EXEC;
+ 
++#if (defined(__APPLE__) || defined(__MACH__)) && defined(__arm64__) \
++    && defined(TARGET_OS_OSX) && TARGET_OS_OSX != 0
++    /* Only code needs MAP_JIT. The hardened runtime refuses it to a process
++     * without the entitlement com.apple.security.cs.allow-jit. */
++    if (prot & MMAP_PROT_EXEC)
++        map_flags |= MAP_JIT;
++#endif
++
+ #if defined(BUILD_TARGET_X86_64) || defined(BUILD_TARGET_AMD_64)
+ #ifndef __APPLE__
+     if (flags & MMAP_MAP_32BIT)
