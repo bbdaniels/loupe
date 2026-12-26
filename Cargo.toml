@@ -5,6 +5,7 @@ members = [
   "strip-ansi-escapes",
   "sync-color-schemes",
   "deps/cairo",
+  "loupe-hud",
   "wezterm",
   "wezterm-blob-leases",
   "wezterm-cell",
