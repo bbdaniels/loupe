@@ -126,17 +126,18 @@ impl ArcCookieSource for DevTools {
         let body = http_get(&self.host, self.port, "/json/version", VERSION_TIMEOUT).ok()?;
         let url = websocket_url(&body)?;
         let mut socket = WebSocket::connect(&url, SOCKET_TIMEOUT).ok()?;
-        socket.send_text(REQUEST.as_bytes()).ok()?;
-        loop {
-            match reply(&socket.receive().ok()?) {
-                Verdict::Skip => continue,
-                Verdict::Answer(key) => {
-                    // Swift's `defer { socket.cancel(with: .normalClosure) }`.
-                    let _ = socket.close();
+        let key = (|| {
+            socket.send_text(REQUEST.as_bytes()).ok()?;
+            loop {
+                if let Verdict::Answer(key) = reply(&socket.receive().ok()?) {
                     return key;
                 }
             }
-        }
+        })();
+        // Swift's `defer { socket.cancel(with: .normalClosure) }`, on every
+        // path once the socket is open, an error's included.
+        let _ = socket.close();
+        key
     }
 }
 
@@ -334,7 +335,12 @@ impl WebSocket {
         )?;
         let mut reader = BufReader::new(writer.try_clone()?);
         let (status, headers) = read_head(&mut reader)?;
-        if status != 101 || header(&headers, "sec-websocket-accept") != Some(accept_key(&key).as_str()) {
+        // RFC 6455, 4.1: the client fails the connection unless the reply
+        // upgrades to websocket and carries the right accept key, as
+        // URLSession does.
+        let upgrades = header(&headers, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+            && header(&headers, "connection").is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
+        if status != 101 || !upgrades || header(&headers, "sec-websocket-accept") != Some(accept_key(&key).as_str()) {
             return fail("websocket handshake refused");
         }
         Ok(Self { reader, writer })
@@ -364,7 +370,8 @@ impl WebSocket {
     }
 
     /// The next text or binary message, whole. Pings are answered, pongs
-    /// skipped; a close, or a message over [`MAX_MESSAGE`], is an error.
+    /// skipped; a close, a masked frame, or a message over [`MAX_MESSAGE`],
+    /// is an error.
     pub fn receive(&mut self) -> IoResult<Vec<u8>> {
         let mut message = vec![];
         loop {
@@ -386,20 +393,19 @@ impl WebSocket {
                 }
                 n => n as u64,
             };
-            if message.len() as u64 + len > MAX_MESSAGE as u64 {
-                return fail("message too long");
-            }
-            let mut mask = [0u8; 4];
+            // RFC 6455, 5.1: a client fails the connection on a masked
+            // frame from the server.
             if masked {
-                self.reader.read_exact(&mut mask)?;
+                return fail("masked server frame");
+            }
+            // Written as a subtraction so a declared length near u64::MAX
+            // cannot overflow the check (message.len() never exceeds
+            // MAX_MESSAGE, so the right side cannot underflow).
+            if len > (MAX_MESSAGE - message.len()) as u64 {
+                return fail("message too long");
             }
             let mut payload = vec![0u8; len as usize];
             self.reader.read_exact(&mut payload)?;
-            if masked {
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= mask[i % 4];
-                }
-            }
             match opcode {
                 0x8 => return fail("closed"),
                 0x9 => self.send_frame(0xA, &payload)?,
@@ -609,6 +615,73 @@ mod tests {
         assert_eq!(seen[0], (0x1, REQUEST.as_bytes().to_vec()));
         assert_eq!(seen[1], (0xA, b"made-up-ping".to_vec()));
         assert_eq!(seen[2], (0x8, 1000u16.to_be_bytes().to_vec()));
+    }
+
+    #[test]
+    fn a_fragment_declaring_a_length_near_u64_max_is_refused_and_the_socket_closed() {
+        // Past a first fragment, a length of u64::MAX overflowed the old sum
+        // check (a panic in a debug build, a huge allocation in release).
+        let mut huge = vec![0x00, 127];
+        huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        let (port, h) = fake_devtools(vec![server_frame(0x1, false, b"made-up-start"), huge]);
+        assert_eq!(DevTools { host: "127.0.0.1".into(), port }.session_key(), None);
+        let seen = h.join().unwrap();
+        assert_eq!(seen[1..], [(0x8, 1000u16.to_be_bytes().to_vec())]);
+    }
+
+    #[test]
+    fn a_message_over_64_mb_in_total_is_refused() {
+        let mut over = vec![0x80, 127];
+        over.extend_from_slice(&((MAX_MESSAGE as u64) - 12).to_be_bytes());
+        let (port, h) = fake_devtools(vec![server_frame(0x1, false, b"made-up-start"), over]);
+        assert_eq!(DevTools { host: "127.0.0.1".into(), port }.session_key(), None);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_masked_frame_from_the_server_fails_the_read_and_the_client_still_closes() {
+        let answer = jar(&c("sessionKey", "made-up-session", ".claude.ai", "1800000000"));
+        let mut masked = vec![0x81, 0x80 | 126];
+        masked.extend_from_slice(&(answer.len() as u16).to_be_bytes());
+        masked.extend_from_slice(&[0, 0, 0, 0]);
+        masked.extend_from_slice(&answer);
+        let (port, h) = fake_devtools(vec![masked]);
+        assert_eq!(DevTools { host: "127.0.0.1".into(), port }.session_key(), None);
+        let seen = h.join().unwrap();
+        assert_eq!(seen[1..], [(0x8, 1000u16.to_be_bytes().to_vec())]);
+    }
+
+    /// A server that answers one websocket handshake with status 101, the
+    /// right accept key and `headers`.
+    fn handshake_with(headers: &'static str) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let (mut line, mut key) = (String::new(), String::new());
+            while {
+                line.clear();
+                r.read_line(&mut line).unwrap();
+                line != "\r\n"
+            } {
+                if let Some(k) = line.strip_prefix("Sec-WebSocket-Key: ") {
+                    key = k.trim().into();
+                }
+            }
+            write!(s, "HTTP/1.1 101 Switching Protocols\r\n{headers}Sec-WebSocket-Accept: {}\r\n\r\n", accept_key(&key)).unwrap();
+        });
+        port
+    }
+
+    #[test]
+    fn a_handshake_must_upgrade_to_websocket() {
+        let open = |headers| WebSocket::connect(&format!("ws://127.0.0.1:{}/x", handshake_with(headers)), Duration::from_secs(5)).is_ok();
+        assert!(!open(""));
+        assert!(!open("Connection: Upgrade\r\n"));
+        assert!(!open("Upgrade: h2c\r\nConnection: Upgrade\r\n"));
+        assert!(!open("Upgrade: websocket\r\nConnection: keep-alive\r\n"));
+        assert!(open("upgrade: WebSocket\r\nconnection: keep-alive, Upgrade\r\n"));
     }
 
     #[test]

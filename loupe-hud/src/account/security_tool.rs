@@ -197,22 +197,30 @@ pub fn delete(runner: &dyn SecurityRunner, service: &str, account: &str, timeout
 
 // MARK: - Process
 
-/// The real tool, through std::process, one call at a time across every
-/// clone of it (Swift's single `outstanding` flag is process-wide; share one
-/// `SystemSecurity` to get the same).
+/// The real tool, through std::process, one call at a time. Every runner
+/// made by [`SystemSecurity::new`] shares one flag for the whole process, as
+/// Swift's single static `outstanding` does, so two runners cannot have
+/// /usr/bin/security running at once.
 #[derive(Clone)]
 pub struct SystemSecurity {
     path: String,
     outstanding: Arc<Mutex<bool>>,
 }
 
+/// The process-wide in-flight flag of the real tool.
+fn process_flag() -> Arc<Mutex<bool>> {
+    static FLAG: std::sync::OnceLock<Arc<Mutex<bool>>> = std::sync::OnceLock::new();
+    Arc::clone(FLAG.get_or_init(|| Arc::new(Mutex::new(false))))
+}
+
 impl SystemSecurity {
     pub fn new() -> Self {
-        Self::at(PATH)
+        Self { path: PATH.to_string(), outstanding: process_flag() }
     }
 
-    /// The same runner on another executable (the tests run a shell script
-    /// in its place).
+    /// The same runner on another executable, with a flag of its own and
+    /// its clones' (the tests run a shell script in its place, each with
+    /// its own flag so they can run in parallel).
     pub fn at(path: &str) -> Self {
         Self { path: path.to_string(), outstanding: Arc::new(Mutex::new(false)) }
     }
@@ -468,6 +476,28 @@ mod tests {
         // Once the first one exits, the flag clears.
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!(tool.run(&[], None, Duration::from_secs(5)), Outcome::Exited(0, vec![]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn every_runner_on_the_real_tool_shares_one_flag_for_the_process() {
+        // Two runners built apart, as Swift's static flag has it: while one
+        // has the tool running, the other is busy. The path is swapped for a
+        // slow script so nothing runs /usr/bin/security.
+        let dir = std::env::temp_dir().join(format!("loupe-hud-security-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let slow = script(&dir, "sleep 1; exit 0");
+        let on_slow = |mut r: SystemSecurity| {
+            r.path = slow.clone();
+            r
+        };
+        let (first, second) = (on_slow(SystemSecurity::new()), on_slow(SystemSecurity::default()));
+        assert_eq!(first.run(&[], None, Duration::from_millis(50)), Outcome::TimedOut);
+        assert_eq!(second.run(&[], None, T), Outcome::Busy);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(second.run(&[], None, Duration::from_secs(5)), Outcome::Exited(0, vec![]));
+        // A runner from `at` keeps a flag of its own.
+        assert!(!Arc::ptr_eq(&SystemSecurity::at(&slow).outstanding, &SystemSecurity::new().outstanding));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -366,14 +366,19 @@ impl Writer {
 }
 
 /// A Double as JSONEncoder writes it: Swift's `description`, less a
-/// trailing ".0". Exponent form from 1e16 up and below 1e-4, as "1e+16" and
-/// "1e-05".
+/// trailing ".0". Exponent form below 1e-4 ("1e-05") and above 2^53
+/// ("9.5e+15", "1e+16"), with 2^53 itself in full: the standard library's
+/// FloatingPointToString.swift forces it when the binary exponent of the
+/// 53-bit significand is over 1, or is 1 and the significand is not the
+/// boundary 2^52, and otherwise uses it only when the leading digit's power
+/// of ten is under -4.
 fn swift_double(x: f64) -> Option<String> {
     if !x.is_finite() {
         return None;
     }
+    const TWO_53: f64 = 9007199254740992.0;
     let a = x.abs();
-    if a != 0.0 && !(1e-4..1e16).contains(&a) {
+    if a != 0.0 && (a < 1e-4 || a > TWO_53) {
         let e = format!("{x:e}");
         let (mantissa, exp) = e.split_once('e')?;
         let (sign, digits) = match exp.strip_prefix('-') {
@@ -578,6 +583,13 @@ mod tests {
         assert_eq!(swift_double(12.5).as_deref(), Some("12.5"));
         assert_eq!(swift_double(0.0).as_deref(), Some("0"));
         assert_eq!(swift_double(1e16).as_deref(), Some("1e+16"));
+        // The switch is just past 2^53, not at 1e16.
+        assert_eq!(swift_double(9.5e15).as_deref(), Some("9.5e+15"));
+        assert_eq!(swift_double(-9.5e15).as_deref(), Some("-9.5e+15"));
+        assert_eq!(swift_double(9007199254740992.0).as_deref(), Some("9007199254740992"));
+        assert_eq!(swift_double(9007199254740994.0).as_deref(), Some("9.007199254740994e+15"));
+        assert_eq!(swift_double(9007199254740990.0).as_deref(), Some("9007199254740990"));
+        assert_eq!(swift_double(1e-4).as_deref(), Some("0.0001"));
         assert_eq!(swift_double(1.5e-5).as_deref(), Some("1.5e-05"));
         assert_eq!(swift_double(f64::NAN), None);
     }
