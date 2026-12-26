@@ -15,6 +15,14 @@
 //! parent before its children, earlier rows before later ones).
 //!
 //! The chip's caption is Fira Sans at the header's current font scale.
+//!
+//! A rebuild replaces views where SwiftUI keeps them: SwiftUI's tip state
+//! outlives a republish, but a new view's tracking area, made under a
+//! still pointer, reports nothing until the pointer moves. So each new tip
+//! is settled on the next turn of the run loop, once laid out
+//! ([`tooltip::settle`]): under the pointer it arms at once if the rebuild
+//! removed an armed tip from its window, else its hover begins. Each
+//! window shows its own last armed tip ([`tooltip::shown_by_window`]).
 
 use std::cell::{Cell, RefCell};
 
@@ -35,6 +43,10 @@ use crate::system::panel::Rect;
 pub struct OwnerIvars {
     tip: RefCell<HoverTip>,
     view: Weak<NSView>,
+    /// Not yet settled after it was made.
+    fresh: Cell<bool>,
+    /// The window it was in when it last armed.
+    armed_in: RefCell<Option<Weak<NSWindow>>>,
 }
 
 define_class!(
@@ -62,7 +74,12 @@ define_class!(
 
 impl TipOwner {
     fn new(mtm: MainThreadMarker, text: &str, view: &NSView) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(OwnerIvars { tip: RefCell::new(HoverTip::new(text)), view: Weak::from(view) });
+        let this = Self::alloc(mtm).set_ivars(OwnerIvars {
+            tip: RefCell::new(HoverTip::new(text)),
+            view: Weak::from(view),
+            fresh: Cell::new(true),
+            armed_in: RefCell::new(None),
+        });
         unsafe { msg_send![super(this), init] }
     }
 
@@ -75,12 +92,26 @@ impl TipOwner {
                 RunLoopTimer::once(self.mtm(), tooltip::DELAY, move || {
                     if let Some(o) = weak.load() {
                         o.ivars().tip.borrow_mut().fire(ticket);
+                        o.note_window();
                         redraw(o.mtm());
                     }
                 });
             }
             None => redraw(self.mtm()),
         }
+    }
+
+    /// Where an armed tip is, for [`settle`] to find once its view is gone.
+    fn note_window(&self) {
+        if self.ivars().tip.borrow().is_armed() {
+            let w = self.ivars().view.load().and_then(|v| v.window());
+            *self.ivars().armed_in.borrow_mut() = w.as_deref().map(Weak::from);
+        }
+    }
+
+    /// Whether its view is alive and in a window.
+    fn placed(&self) -> bool {
+        self.ivars().view.load().is_some_and(|v| v.window().is_some())
     }
 }
 
@@ -124,6 +155,8 @@ thread_local! {
     /// The font scale the chips are drawn at: 1 until the panel's live
     /// width sets it.
     static SCALE: Cell<f64> = const { Cell::new(1.0) };
+    /// A settle is scheduled for the tips made this turn.
+    static SETTLE_PENDING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// `.hudTip(text)` on `view`. The owner lives as long as the view does (a
@@ -137,11 +170,60 @@ pub fn hud_tip(mtm: MainThreadMarker, view: &NSView, text: &str) {
         NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), NSRect::ZERO, options, Some(any), None)
     };
     view.addTrackingArea(&area);
-    OWNERS.with(|o| {
+    // Owners of views gone are kept until the settle, which reads whether
+    // they were armed.
+    OWNERS.with(|o| o.borrow_mut().push(owner));
+    if !SETTLE_PENDING.with(|p| p.replace(true)) {
+        RunLoopTimer::once(mtm, 0.0, move || settle(mtm));
+    }
+}
+
+/// The rebuild's aftermath ([`tooltip::settle`]): the armed tips it removed
+/// are noted by window and dropped, then each new tip under the pointer is
+/// armed at once or begins its hover.
+fn settle(mtm: MainThreadMarker) {
+    SETTLE_PENDING.with(|p| p.set(false));
+    let (removed_armed_in, fresh): (Vec<Retained<NSWindow>>, Vec<Retained<TipOwner>>) = OWNERS.with(|o| {
         let mut o = o.borrow_mut();
+        let mut removed = vec![];
+        for x in o.iter() {
+            if x.ivars().tip.borrow().is_armed() && !x.placed() {
+                if let Some(w) = x.ivars().armed_in.borrow().as_ref().and_then(|w| w.load()) {
+                    removed.push(w);
+                }
+                // A view out of every window gets no exit: it is disarmed.
+                x.ivars().tip.borrow_mut().hover(false);
+            }
+        }
         o.retain(|x| x.ivars().view.load().is_some());
-        o.push(owner);
+        let fresh = o.iter().filter(|x| x.ivars().fresh.replace(false)).cloned().collect();
+        (removed, fresh)
     });
+    let pointer = NSEvent::mouseLocation();
+    for owner in fresh {
+        let Some(view) = owner.ivars().view.load() else { continue };
+        let Some(window) = view.window() else { continue };
+        if !window.isVisible() {
+            continue;
+        }
+        if let Some(c) = window.contentView() {
+            c.layoutSubtreeIfNeeded();
+        }
+        let p = view.convertPoint_fromView(window.convertPointFromScreen(pointer), None);
+        let r = view.visibleRect();
+        let on = crate::projects::model::under_pointer((r.origin.x, r.origin.y), (r.size.width, r.size.height), (p.x, p.y), view.isFlipped());
+        let here = removed_armed_in.iter().any(|w| std::ptr::eq(&**w, &*window));
+        let text = owner.ivars().tip.borrow().text.clone();
+        match tooltip::settle(on, here, &text) {
+            tooltip::Settle::Wait => {}
+            tooltip::Settle::ArmNow => {
+                owner.ivars().tip.borrow_mut().arm_now();
+                owner.note_window();
+            }
+            tooltip::Settle::Enter => owner.hover(true),
+        }
+    }
+    redraw(mtm);
 }
 
 /// The scale the chips' caption is drawn at (the panel's, as it follows
@@ -155,31 +237,41 @@ pub fn tipped_count() -> usize {
     OWNERS.with(|o| o.borrow().iter().filter(|x| x.ivars().view.load().is_some()).count())
 }
 
-/// `overlayPreferenceValue`: the last armed tip shown in its window's
-/// layer, every other layer's chip faded out.
+/// A window by its address, for [`tooltip::shown_by_window`].
+#[derive(Clone)]
+struct WindowKey(Retained<NSWindow>);
+
+impl PartialEq for WindowKey {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(&*self.0, &*other.0)
+    }
+}
+
+/// `overlayPreferenceValue` in each window: the last armed tip of that
+/// window shown in its layer, a layer with none fading its chip out.
 fn redraw(mtm: MainThreadMarker) {
-    let armed: Vec<(String, Retained<NSView>)> = OWNERS.with(|o| {
+    let armed: Vec<(Option<WindowKey>, (String, Retained<NSView>))> = OWNERS.with(|o| {
         let mut o = o.borrow_mut();
-        o.retain(|x| x.ivars().view.load().is_some());
+        if !SETTLE_PENDING.with(|p| p.get()) {
+            o.retain(|x| x.ivars().view.load().is_some());
+        }
         o.iter()
             .filter(|x| x.ivars().tip.borrow().is_armed())
-            .filter_map(|x| x.ivars().view.load().map(|v| (x.ivars().tip.borrow().text.clone(), v)))
+            .filter_map(|x| x.ivars().view.load().map(|v| (v.window().map(WindowKey), (x.ivars().tip.borrow().text.clone(), v))))
             .collect()
     });
-    // `items.last`, as `tooltip::shown` decides (an armed tip has text).
-    let shown = armed.into_iter().last();
-    let target = shown.as_ref().and_then(|(_, v)| v.window());
-    if let Some(w) = &target {
-        ensure_layer(mtm, w);
+    let shown = tooltip::shown_by_window(armed);
+    for (w, _) in &shown {
+        ensure_layer(mtm, &w.0);
     }
     LAYERS.with(|layers| {
         let mut layers = layers.borrow_mut();
         layers.retain(|l| l.window.load().is_some());
         for l in layers.iter_mut() {
-            let here = target.as_ref().is_some_and(|w| l.window.load().is_some_and(|lw| std::ptr::eq(&*lw, &**w)));
-            match (&shown, here) {
-                (Some((text, view)), true) => show(mtm, l, text, view),
-                _ => {
+            let mine = l.window.load().and_then(|lw| shown.iter().find(|(w, _)| std::ptr::eq(&*w.0, &*lw)));
+            match mine {
+                Some((_, (text, view))) => show(mtm, l, text, view),
+                None => {
                     if let Some((_, chip)) = &l.chip {
                         fade(chip, 0.0);
                     }

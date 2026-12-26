@@ -61,11 +61,63 @@ impl HoverTip {
             self.armed = true;
         }
     }
+
+    /// Armed at once, any pending arm cancelled: a tip rebuilt in the place
+    /// of one that was armed, as SwiftUI's `armed` outlives a republish.
+    pub fn arm_now(&mut self) {
+        self.ticket += 1;
+        self.armed = !self.text.is_empty();
+    }
 }
 
 /// `HUDTooltipLayer`: of every armed tip, in view order, the last is shown.
 pub fn shown<'a>(armed: impl IntoIterator<Item = (&'a str, Rect)>) -> Option<(&'a str, Rect)> {
     armed.into_iter().filter(|(t, _)| !t.is_empty()).last()
+}
+
+/// [`shown`] for each window: every window's layer reads only the tips of
+/// its own view tree, so each window shows the last armed tip in it, and a
+/// tip in no window shows nowhere and hides nothing. The windows come in
+/// the order their first armed tip does.
+pub fn shown_by_window<W: PartialEq + Clone, T>(armed: impl IntoIterator<Item = (Option<W>, T)>) -> Vec<(W, T)> {
+    let mut out: Vec<(W, T)> = vec![];
+    for (w, t) in armed {
+        let Some(w) = w else { continue };
+        match out.iter_mut().find(|(x, _)| *x == w) {
+            Some(slot) => slot.1 = t,
+            None => out.push((w, t)),
+        }
+    }
+    out
+}
+
+/// What a tip made by a rebuild does once it is laid out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// The pointer is not on it (or it has no text): it waits for a hover.
+    Wait,
+    /// The pointer is on it and the rebuild removed an armed tip from its
+    /// window. An armed tip is one the pointer has rested on, so the one
+    /// removed sat where this one is, and SwiftUI's tip in that place kept
+    /// its `armed` through the republish (its text may change, as the
+    /// section header's does when it toggles): the chip stays up.
+    ArmNow,
+    /// The pointer is on it and no armed tip went: a hover begins (the
+    /// 400 ms delay), which its tracking area, made under a still pointer,
+    /// would not report until the pointer moves.
+    Enter,
+}
+
+/// [`Settle`] for a tip with `text`, given whether the pointer is on its
+/// view and whether the rebuild removed an armed tip from its window.
+pub fn settle(pointer_on: bool, removed_armed_here: bool, text: &str) -> Settle {
+    if !pointer_on || text.is_empty() {
+        Settle::Wait
+    } else if removed_armed_here {
+        Settle::ArmNow
+    } else {
+        Settle::Enter
+    }
 }
 
 /// `PositionedTooltip`: the chip's top left for a control at `rect` in a
@@ -118,6 +170,42 @@ mod tests {
         assert!(tip.is_armed());
         tip.fire(again);
         assert!(tip.is_armed());
+    }
+
+    #[test]
+    fn arming_at_once_cancels_a_pending_arm_and_needs_text() {
+        let mut tip = HoverTip::new("Collapse section");
+        let t = tip.hover(true).unwrap();
+        tip.arm_now();
+        assert!(tip.is_armed());
+        tip.hover(false);
+        tip.fire(t);
+        assert!(!tip.is_armed(), "the old arm was cancelled");
+        let mut empty = HoverTip::new("");
+        empty.arm_now();
+        assert!(!empty.is_armed());
+    }
+
+    #[test]
+    fn each_window_shows_its_last_armed_tip_and_a_tip_in_no_window_hides_none() {
+        // The last armed tip has left its window: the panel's own still shows.
+        assert_eq!(shown_by_window([(Some(1), "Usage"), (None, "Lock")]), vec![(1, "Usage")]);
+        // Two windows: each its own last.
+        assert_eq!(
+            shown_by_window([(Some(1), "a"), (Some(2), "b"), (Some(1), "c")]),
+            vec![(1, "c"), (2, "b")]
+        );
+        assert!(shown_by_window(Vec::<(Option<u8>, &str)>::new()).is_empty());
+    }
+
+    #[test]
+    fn a_tip_rebuilt_under_the_pointer_keeps_an_armed_chip_or_starts_a_hover() {
+        // The header toggled under the pointer: its tip, now "Expand
+        // section", stays up as SwiftUI's does.
+        assert_eq!(settle(true, true, "Expand section"), Settle::ArmNow);
+        assert_eq!(settle(true, false, "Resume"), Settle::Enter);
+        assert_eq!(settle(false, true, "Expand section"), Settle::Wait);
+        assert_eq!(settle(true, true, ""), Settle::Wait);
     }
 
     #[test]
