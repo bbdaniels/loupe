@@ -376,15 +376,34 @@ impl Font {
     /// Perform shaping.  On entry, Buffer holds the text to shape.
     /// Once done, Buffer holds the output glyph and position info.
     /// hb_shape would run the program of any font that carries one, so name
-    /// the shapers: HarfBuzz's own list, without the WebAssembly shaper unless
-    /// this font was allowed its program.
+    /// the shapers: the WebAssembly shaper alone for a font that was allowed
+    /// its program, then, for every other font and for a program that failed,
+    /// HarfBuzz's own list without it. HarfBuzz does not go on to its next
+    /// shaper by itself: it would leave the text's codepoints in the buffer,
+    /// to be taken for glyph numbers.
     #[cfg(feature = "font-programs")]
     pub fn shape(&mut self, buf: &mut Buffer, features: &[hb_feature_t]) {
         const PROGRAM: &CStr = c"wasm";
-        let mut shapers: Vec<*const c_char> = vec![];
         if self.program_allowed {
-            shapers.push(PROGRAM.as_ptr());
+            unsafe {
+                // A program may fail after it has written to the buffer.
+                let text = hb_buffer_create_similar(buf.buf);
+                hb_buffer_append(text, buf.buf, 0, c_uint::MAX);
+                let ran = self.shape_with(buf, features, &[PROGRAM.as_ptr(), std::ptr::null()]);
+                if !ran {
+                    hb_buffer_clear_contents(buf.buf);
+                    hb_buffer_append(buf.buf, text, 0, c_uint::MAX);
+                }
+                hb_buffer_destroy(text);
+                if ran {
+                    return;
+                }
+            }
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| log::warn!("a font's program failed; drawing its text without it"));
         }
+
+        let mut shapers: Vec<*const c_char> = vec![];
         unsafe {
             let mut shaper = hb_shape_list_shapers();
             while !(*shaper).is_null() {
@@ -394,14 +413,26 @@ impl Font {
                 shaper = shaper.add(1);
             }
             shapers.push(std::ptr::null());
-            hb_shape_full(
-                self.font,
-                buf.buf,
-                features.as_ptr(),
-                features.len() as u32,
-                shapers.as_ptr(),
-            );
+            self.shape_with(buf, features, &shapers);
         }
+    }
+
+    /// Shape with the first of the named shapers that takes the font, and say
+    /// whether it succeeded. The list ends with a null pointer.
+    #[cfg(feature = "font-programs")]
+    unsafe fn shape_with(
+        &mut self,
+        buf: &mut Buffer,
+        features: &[hb_feature_t],
+        shapers: &[*const c_char],
+    ) -> bool {
+        hb_shape_full(
+            self.font,
+            buf.buf,
+            features.as_ptr(),
+            features.len() as u32,
+            shapers.as_ptr(),
+        ) != 0
     }
 
     /// Let shaping run the program this font carries.

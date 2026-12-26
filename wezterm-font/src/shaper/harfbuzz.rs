@@ -81,6 +81,9 @@ struct MetricsKey {
 
 pub struct HarfbuzzShaper {
     handles: Vec<ParsedFont>,
+    /// For each handle, whether it is the built-in chart font.
+    #[cfg(feature = "font-programs")]
+    is_chart_font: Vec<bool>,
     fonts: Vec<RefCell<Option<FontPair>>>,
     lib: ftwrap::Library,
     metrics: RefCell<HashMap<MetricsKey, FontMetrics>>,
@@ -134,6 +137,11 @@ impl HarfbuzzShaper {
 
         Ok(Self {
             fonts,
+            #[cfg(feature = "font-programs")]
+            is_chart_font: handles
+                .iter()
+                .map(|h| crate::parser::is_built_in_chart_font(&h.handle.source))
+                .collect(),
             handles,
             lib,
             metrics: RefCell::new(HashMap::new()),
@@ -175,7 +183,7 @@ impl HarfbuzzShaper {
                     };
 
                     #[cfg(feature = "font-programs")]
-                    if crate::parser::is_built_in_chart_font(&handle.handle.source) {
+                    if self.is_chart_font[font_idx] {
                         font.allow_program();
                     }
 
@@ -206,6 +214,18 @@ impl HarfbuzzShaper {
                 })))
             }
         }
+    }
+
+    /// Whether the font may draw this text. The chart font draws the points of
+    /// a chart and nothing else, whatever its program makes of other text.
+    #[cfg(feature = "font-programs")]
+    fn may_draw(&self, font_idx: FallbackIdx, text: &str) -> bool {
+        !self.is_chart_font[font_idx] || text.chars().all(|c| config::chart::decode(c).is_some())
+    }
+
+    #[cfg(not(feature = "font-programs"))]
+    fn may_draw(&self, _font_idx: FallbackIdx, _text: &str) -> bool {
+        true
     }
 
     fn do_shape(
@@ -399,6 +419,7 @@ impl HarfbuzzShaper {
                 ),
             };
             let len = cluster_info.byte_len;
+            let text = &s[cluster_info.start..cluster_info.start + len];
 
             let mut info = Info {
                 // Take care to use our adjusted cluster_info.start rather
@@ -407,7 +428,12 @@ impl HarfbuzzShaper {
                 // in this code
                 cluster: cluster_info.start,
                 len,
-                codepoint: info.codepoint,
+                // Glyph 0 sends the text on to the next font.
+                codepoint: if self.may_draw(font_idx, text) {
+                    info.codepoint
+                } else {
+                    0
+                },
                 x_advance: pos.x_advance,
                 y_advance: pos.y_advance,
                 x_offset: pos.x_offset,
@@ -1252,6 +1278,118 @@ mod test {
 ]
 "#
             );
+        }
+    }
+    #[cfg(feature = "font-programs")]
+    mod chart_font {
+        use super::*;
+        use crate::locator::{FontDataSource, FontOrigin};
+        use crate::parser::parse_and_collect_font_info;
+
+        const TEST_FONT: &[u8] =
+            include_bytes!("../../../deps/harfbuzz/tests/font-program/prefix-bars.ttf");
+        const CHARTS: &[u8] = include_bytes!("../../../assets/fonts/LoupeCharts.ttf");
+
+        fn load(data: &[u8]) -> ParsedFont {
+            let source = FontDataSource::BuiltIn {
+                name: "test",
+                data: Box::leak(data.to_vec().into_boxed_slice()),
+            };
+            let mut fonts = vec![];
+            parse_and_collect_font_info(&source, &mut fonts, FontOrigin::BuiltIn).unwrap();
+            fonts.remove(0)
+        }
+
+        /// Loupe Charts with a program that starts and then fails, because
+        /// the function HarfBuzz calls goes by another name.
+        fn charts_with_a_failing_program() -> ParsedFont {
+            let name = b"\x05shape\x00";
+            let at: Vec<_> = (0..CHARTS.len())
+                .filter(|&i| CHARTS[i..].starts_with(name))
+                .collect();
+            assert_eq!(at.len(), 1);
+            let mut data = CHARTS.to_vec();
+            data[at[0] + 1] = b'S';
+            load(&data)
+        }
+
+        /// The font index and glyph for each glyph of text, shaped with the
+        /// chart font (index 0) and then the test font (index 1), whose cmap
+        /// gives the space glyph 1 and digit d glyph 2 + d.
+        fn shape(chart_font: ParsedFont, text: &str) -> Vec<(usize, u32)> {
+            let mut shaper = HarfbuzzShaper::new(
+                &config::ConfigHandle::default_config(),
+                &[chart_font, load(TEST_FONT)],
+            )
+            .unwrap();
+            shaper.is_chart_font[0] = true;
+            shaper
+                .shape(
+                    text,
+                    12.,
+                    72,
+                    &mut vec![],
+                    None,
+                    Direction::LeftToRight,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .iter()
+                .map(|g| (g.font_idx, g.glyph_pos))
+                .collect()
+        }
+
+        #[test]
+        fn a_failed_program_leaves_plain_shaping() {
+            let _turn = one_test_at_a_time();
+            // Drawn by the font's cmap: glyph 1, a dot, for each point, and
+            // nothing for other text.
+            let handle = charts_with_a_failing_program();
+            let lib = ftwrap::Library::new().unwrap();
+            let mut face = lib.face_from_locator(&handle.handle).unwrap();
+            face.set_font_size(12., 72).unwrap();
+            let mut font = harfbuzz::Font::new(face.face);
+            font.allow_program();
+            let text = "3\u{f4003}\u{f4005}";
+            let mut buf = harfbuzz::Buffer::new().unwrap();
+            buf.add_str(text, 0..text.len());
+            buf.guess_segment_properties();
+            font.shape(&mut buf, &[]);
+            let glyphs: Vec<_> = buf
+                .glyph_infos()
+                .iter()
+                .map(|i| (i.cluster, i.codepoint))
+                .collect();
+            assert_eq!(glyphs, [(0, 0), (1, 1), (5, 1)]);
+            assert!(buf.glyph_positions().iter().all(|p| p.x_advance > 0));
+        }
+
+        #[test]
+        fn a_failed_program_does_not_keep_text_from_the_next_font() {
+            let _turn = one_test_at_a_time();
+            assert_eq!(
+                shape(charts_with_a_failing_program(), "37\u{f4003}\u{f4005}1"),
+                [(1, 5), (1, 9), (0, 1), (0, 1), (1, 3)]
+            );
+        }
+
+        #[test]
+        fn the_chart_font_draws_charts_only() {
+            let _turn = one_test_at_a_time();
+            // The test font in the place of the chart font: its program runs
+            // and draws digits (as glyphs 15, 12, 14, 13), and must not.
+            assert_eq!(
+                shape(load(TEST_FONT), "3729"),
+                [(1, 5), (1, 9), (1, 4), (1, 11)]
+            );
+            // The chart font itself, either side of its range.
+            assert_eq!(
+                shape(load(CHARTS), "3\u{f4000}\u{fbfff}7"),
+                [(1, 5), (0, 2), (0, 65), (1, 9)]
+            );
+            let outside = shape(load(CHARTS), "\u{f3fff}\u{fc000}");
+            assert!(outside.iter().all(|&(_, glyph)| glyph == 0), "{outside:?}");
         }
     }
 }
