@@ -74,15 +74,24 @@ impl InputMap {
                 //
                 // See: <https://github.com/wezterm/wezterm/issues/3262>
                 let (disable_code, disable_mods) = code.normalize_shift(mods);
-                if keys
+                let taken = keys
                     .default
-                    .contains_key(&(disable_code.clone(), disable_mods))
-                {
+                    .get(&(disable_code.clone(), disable_mods))
+                    .or_else(|| keys.default.get(&(code.clone(), mods)))
+                    .map(|entry| entry.action.clone());
+                if let Some(taken_by) = taken {
+                    // Loupe: a trial key comes after every other binding and
+                    // never takes a key bound to something else; say so.
+                    if let KeyAssignment::LoupeTrial(name) = &action {
+                        if taken_by != action {
+                            log::warn!(
+                                "Loupe trial action {name}: its key {mods:?} {code:?} is bound to {taken_by:?} already; use the palette or bind another key"
+                            );
+                        }
+                    }
                     continue;
                 }
-                keys.default
-                    .entry((code, mods))
-                    .or_insert(KeyTableEntry { action });
+                keys.default.insert((code, mods), KeyTableEntry { action });
             }
         }
 
