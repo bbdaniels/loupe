@@ -2,6 +2,10 @@
 //! process with its own panel. See README.md.
 
 mod lights;
+// The process model (slice S1), ported and tested ahead of the panel that
+// will use it; nothing in the binary calls it yet.
+#[allow(dead_code)]
+mod procs;
 #[cfg(target_os = "macos")]
 mod ui;
 
