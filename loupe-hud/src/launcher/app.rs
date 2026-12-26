@@ -121,32 +121,49 @@ pub fn did_finish_launching(
     shell.start_snapper();
 }
 
-/// What `loupe-launcher` was asked to do. The Swift app takes no
-/// arguments; `--selftest` is the port's, as loupe-hud's `--selftest`.
+/// What `loupe-launcher` was asked to do. The Swift app ignores its
+/// arguments; `--selftest` and `--help` are the port's, as loupe-hud's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    Run,
+    /// Run, as Swift does whatever it is given; `ignored` holds the
+    /// arguments that chose nothing, for a line on standard error.
+    Run { ignored: Vec<String> },
     /// Build the panel and the index, show nothing, bind nothing, move
     /// nothing; one line per part.
     Selftest,
     Help,
 }
 
-pub const USAGE: &str = "usage: loupe-launcher [--selftest]\n\n\
-  (no argument)  run Loupe Launcher: Command-Space opens the panel, and\n\
-                 Magnet's snapping chords are bound while Magnet is not running\n\
-  --selftest     build the panel and the app index without showing a window,\n\
-                 binding a hot key or moving a window; one line per part\n";
+// Written without line continuations, which would strip the indentation.
+pub const USAGE: &str = concat!(
+    "usage: loupe-launcher [--selftest | --help]\n",
+    "\n",
+    "  (no argument)  run Loupe Launcher: Command-Space opens the panel, and\n",
+    "                 Magnet's snapping chords are bound while Magnet is not running\n",
+    "  --selftest     build the panel and the app index without showing a window,\n",
+    "                 binding a hot key or moving a window; one line per part\n",
+    "  --help, -h     print this text\n",
+    "\n",
+    "Any other arguments are ignored, as the Swift app ignores them, so that one\n",
+    "passed at launch (an AppKit -NS default) cannot stop it starting.\n",
+);
 
-/// The arguments after the program name; an error names the one not known.
-pub fn parse_args(args: &[String]) -> Result<Command, String> {
+/// The arguments after the program name. Only a lone `--selftest` or
+/// `--help` chooses something else than running: an argument nobody
+/// expected must not stop the program at launch, where Loupe's supervisor
+/// would relaunch it into the same stop.
+pub fn parse_args(args: &[String]) -> Command {
     match args {
-        [] => Ok(Command::Run),
-        [a] if a == "--selftest" => Ok(Command::Selftest),
-        [a] if a == "--help" || a == "-h" => Ok(Command::Help),
-        [a] if a.starts_with('-') => Err(format!("unknown option {a}")),
-        _ => Err(format!("unexpected arguments: {}", args.join(" "))),
+        [a] if a == "--selftest" => Command::Selftest,
+        [a] if a == "--help" || a == "-h" => Command::Help,
+        _ => Command::Run { ignored: args.to_vec() },
     }
+}
+
+/// The line `loupe-launcher` writes to standard error before running with
+/// arguments it ignores.
+pub fn ignored_line(ignored: &[String]) -> Option<String> {
+    (!ignored.is_empty()).then(|| format!("loupe-launcher: ignoring arguments: {}", ignored.join(" ")))
 }
 
 /// What the parent watch logs before it terminates the app.
@@ -281,12 +298,42 @@ mod tests {
     #[test]
     fn the_arguments_choose_run_selftest_or_help() {
         let a = |v: &[&str]| parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert_eq!(a(&[]), Ok(Command::Run));
-        assert_eq!(a(&["--selftest"]), Ok(Command::Selftest));
-        assert_eq!(a(&["-h"]), Ok(Command::Help));
-        assert_eq!(a(&["--help"]), Ok(Command::Help));
-        assert_eq!(a(&["--selftest-platform"]), Err("unknown option --selftest-platform".into()));
-        assert_eq!(a(&["--selftest", "x"]), Err("unexpected arguments: --selftest x".into()));
-        assert!(USAGE.starts_with("usage: loupe-launcher [--selftest]"));
+        assert_eq!(a(&[]), Command::Run { ignored: vec![] });
+        assert_eq!(a(&["--selftest"]), Command::Selftest);
+        assert_eq!(a(&["-h"]), Command::Help);
+        assert_eq!(a(&["--help"]), Command::Help);
+        assert_eq!(ignored_line(&[]), None);
+    }
+
+    #[test]
+    fn an_argument_nobody_expected_runs_the_launcher_as_swift_does() {
+        let a = |v: &[&str]| parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let run = |v: &[&str]| Command::Run { ignored: v.iter().map(|s| s.to_string()).collect() };
+        // An AppKit default passed at launch, a typo, and a known option
+        // with something after it all run rather than stop.
+        assert_eq!(a(&["-NSDocumentRevisionsDebugMode", "YES"]), run(&["-NSDocumentRevisionsDebugMode", "YES"]));
+        assert_eq!(a(&["--selftest-platform"]), run(&["--selftest-platform"]));
+        assert_eq!(a(&["--selftest", "x"]), run(&["--selftest", "x"]));
+        assert_eq!(
+            ignored_line(&["-NSQuitAlwaysKeepsWindows".into(), "NO".into()]).as_deref(),
+            Some("loupe-launcher: ignoring arguments: -NSQuitAlwaysKeepsWindows NO")
+        );
+    }
+
+    #[test]
+    fn the_usage_keeps_its_columns() {
+        let lines: Vec<&str> = USAGE.lines().collect();
+        assert_eq!(lines[0], "usage: loupe-launcher [--selftest | --help]");
+        assert_eq!(lines[1], "");
+        // Each option starts two spaces in; each description, and its
+        // wrapped line, starts at column 17.
+        for line in &lines[2..7] {
+            assert!(line.starts_with("  "), "{line:?} is not indented");
+            assert_eq!(line.char_indices().nth(17).map(|(_, c)| c != ' '), Some(true), "{line:?}");
+            assert_eq!(&line[15..17], "  ", "{line:?}");
+        }
+        assert!(lines[3].starts_with("                 Magnet's snapping chords"));
+        assert!(lines[5].starts_with("                 binding a hot key"));
+        assert!(USAGE.ends_with("cannot stop it starting.\n"));
     }
 }

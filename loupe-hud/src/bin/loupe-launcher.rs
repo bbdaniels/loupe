@@ -10,11 +10,14 @@ use loupe_hud::launcher::app::{self, Command};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match app::parse_args(&args) {
-        Ok(Command::Help) => print!("{}", app::USAGE),
-        Ok(command) => std::process::exit(run(command)),
-        Err(e) => {
-            eprintln!("loupe-launcher: {e}\n\n{}", app::USAGE);
-            std::process::exit(2);
+        Command::Help => print!("{}", app::USAGE),
+        command => {
+            if let Command::Run { ignored } = &command {
+                if let Some(line) = app::ignored_line(ignored) {
+                    eprintln!("{line}");
+                }
+            }
+            std::process::exit(run(command))
         }
     }
 }

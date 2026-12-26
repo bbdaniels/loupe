@@ -21,9 +21,7 @@ pub mod panel;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::rc::{Rc, Weak};
-use std::sync::mpsc;
 use std::time::Duration;
 
 use objc2::rc::Retained;
@@ -32,7 +30,7 @@ use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent, NSImage, NSScreen, NSTableViewStyle,
 };
-use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSProcessInfo, NSString};
+use objc2_foundation::{NSFileManager, NSNotification, NSObject, NSObjectProtocol, NSProcessInfo, NSString};
 
 use self::panel::{ready_icon, AppKitPanel, PanelEvent, Rows};
 use super::app::{self, Level, Shell, BUNDLE_ID, IconGate};
@@ -40,6 +38,7 @@ use super::app_index::{self, candidates, indexed_line, AppIndex, DisplayNames, I
 use super::hotkeys::{HotKeyCenter, OsStatus, NO_ERR};
 use super::matcher::{self, Candidate, Frecency};
 use super::panel::{self as plain, LauncherController, PanelWindow, WorkspaceOpener};
+use super::queue::SerialQueue;
 use super::snap_layout::{self, Chord, Rect};
 use super::snapper::{self, Snapper, MAGNET};
 use super::Action;
@@ -57,6 +56,20 @@ type Center = Rc<RefCell<HotKeyCenter<Action, CarbonEvents>>>;
 
 fn log(category: &str, level: Level, line: &str) {
     Logger::new(BUNDLE_ID, category).log_public(level.into(), line);
+}
+
+/// The [`super::queue::Pool`] on macOS: an autorelease pool around each
+/// job, as GCD drains one around each block.
+fn autorelease(job: &mut dyn FnMut()) {
+    objc2::rc::autoreleasepool(|_| job())
+}
+
+/// `FileManager.default.homeDirectoryForCurrentUser`, which reads
+/// `CFFIXED_USER_HOME` or the account's entry in the user database before
+/// `$HOME`.
+fn home() -> std::path::PathBuf {
+    let url = NSFileManager::defaultManager().homeDirectoryForCurrentUser();
+    url.path().map(|p| p.to_string()).unwrap_or_default().into()
 }
 
 /// `ProcessInfo.processInfo.systemUptime`, the clock of an event's
@@ -192,7 +205,13 @@ unsafe impl Send for Icons {}
 /// thread; the cache keeps what a row already read meanwhile.
 fn preload_icons(index: &AppIndex, rows: &Rc<RefCell<Rows>>) {
     let paths = plain::icons_to_preload(index.candidates(), |p| rows.borrow().icons.contains_key(p));
-    let spawned = std::thread::Builder::new().name("loupe-launcher icons".into()).spawn(move || {
+    // A queue for this one job: dropped here, its thread ends when the job
+    // does. Without a thread the icons are drawn here, on the main thread.
+    let (queue, error) = SerialQueue::new("loupe-launcher icons", autorelease);
+    if let Some(e) = error {
+        log(plain::LOG_CATEGORY, Level::Error, &format!("the icon thread did not start, drawing on the main thread: {e}"));
+    }
+    queue.run(Box::new(move || {
         let loaded = Icons(paths.iter().map(|p| (p.clone(), ready_icon(p))).collect());
         main_thread::post(Box::new(move || {
             let loaded = loaded;
@@ -200,40 +219,37 @@ fn preload_icons(index: &AppIndex, rows: &Rc<RefCell<Rows>>) {
                 plain::fill_missing(&mut rows.borrow_mut().icons, loaded.0);
             }
         }));
-    });
-    if let Err(e) = spawned {
-        log(plain::LOG_CATEGORY, Level::Error, &format!("the icon preload did not start: {e}"));
-    }
+    }));
 }
 
 // MARK: - The index's queue
 
-/// AppIndex's `work` queue: builds the candidates from Spotlight's paths
-/// off the main thread, then merges them on the main thread, calls
-/// `onChange` and logs the count, in Swift's order.
-fn index_worker() -> Option<mpsc::Sender<Vec<String>>> {
-    let (send, receive) = mpsc::channel::<Vec<String>>();
-    let spawned = std::thread::Builder::new().name(app_index::QUEUE_LABEL.into()).spawn(move || {
-        for paths in receive {
-            let built = candidates(&paths, &InfoPlistFiles, &FinderNames);
-            main_thread::post(Box::new(move || {
-                let Some(live) = live() else { return };
-                let count = built.len();
-                live.index.borrow_mut().indexed_built(built, &system::running_apps());
-                if let Some(f) = live.on_change {
-                    f()
-                }
-                log(app_index::LOG_CATEGORY, Level::Info, &indexed_line(count));
-            }));
-        }
-    });
-    match spawned {
-        Ok(_) => Some(send),
-        Err(e) => {
-            log(app_index::LOG_CATEGORY, Level::Error, &format!("the index queue did not start: {e}"));
-            None
-        }
+/// AppIndex's `work` queue. Without its thread, the candidates are built
+/// on the main thread, so the index still fills.
+fn index_queue() -> SerialQueue {
+    let (queue, error) = SerialQueue::new(app_index::QUEUE_LABEL, autorelease);
+    if let Some(e) = error {
+        log(app_index::LOG_CATEGORY, Level::Error, &format!("the index queue did not start, building on the main thread: {e}"));
     }
+    queue
+}
+
+/// One gathering on the `work` queue: builds the candidates from
+/// Spotlight's paths off the main thread, then merges them on the main
+/// thread, calls `onChange` and logs the count, in Swift's order.
+fn index_gathering(queue: &SerialQueue, paths: Vec<String>) {
+    queue.run(Box::new(move || {
+        let built = candidates(&paths, &InfoPlistFiles, &FinderNames);
+        main_thread::post(Box::new(move || {
+            let Some(live) = live() else { return };
+            let count = built.len();
+            live.index.borrow_mut().indexed_built(built, &system::running_apps());
+            if let Some(f) = live.on_change {
+                f()
+            }
+            log(app_index::LOG_CATEGORY, Level::Info, &indexed_line(count));
+        }));
+    }));
 }
 
 // MARK: - The shell
@@ -324,10 +340,9 @@ impl Shell for AppKitShell {
                 f()
             }
         }));
-        let Some(worker) = index_worker() else { return };
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        self.spotlight = Some(SpotlightApps::start(&app_index::scopes(&home), move |paths| {
-            let _ = worker.send(paths);
+        let queue = index_queue();
+        self.spotlight = Some(SpotlightApps::start(&app_index::scopes(&home()), move |paths| {
+            index_gathering(&queue, paths)
         }));
     }
 
@@ -496,10 +511,11 @@ pub fn selftest() -> i32 {
     );
 
     // The index: Spotlight gathered once, built as the queue builds it.
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let scopes = app_index::scopes(&home());
+    r.info("scopes", scopes.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     let gathered: Rc<RefCell<Option<Vec<String>>>> = Rc::new(RefCell::new(None));
     let slot = gathered.clone();
-    let query = SpotlightApps::start(&app_index::scopes(&home), move |paths| {
+    let query = SpotlightApps::start(&scopes, move |paths| {
         slot.borrow_mut().get_or_insert(paths);
     });
     let came = pump_until(Duration::from_secs(20), || gathered.borrow().is_some());
@@ -507,7 +523,14 @@ pub fn selftest() -> i32 {
     let paths = gathered.borrow_mut().take().unwrap_or_default();
     r.check("spotlight", came && !paths.is_empty(), format!("{} application bundles found", paths.len()));
     let running = system::running_apps();
-    let built = candidates(&paths, &InfoPlistFiles, &FinderNames);
+    // Built on the index queue, inside its autorelease pool, as `run` does.
+    let (send, receive) = std::sync::mpsc::channel();
+    index_queue().run(Box::new(move || {
+        let thread = std::thread::current().name().unwrap_or_default().to_string();
+        let _ = send.send((thread, candidates(&paths, &InfoPlistFiles, &FinderNames)));
+    }));
+    let (thread, built) = receive.recv_timeout(Duration::from_secs(20)).unwrap_or_default();
+    r.check("index queue", thread == app_index::QUEUE_LABEL, format!("built on thread {thread:?}"));
     let count = built.len();
     index.borrow_mut().indexed_built(built, &running);
     index.borrow_mut().running_changed(&running);

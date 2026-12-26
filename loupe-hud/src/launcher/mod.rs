@@ -25,6 +25,7 @@ pub mod appkit;
 pub mod hotkeys;
 pub mod matcher;
 pub mod panel;
+pub mod queue;
 pub mod snap_layout;
 pub mod snapper;
 pub mod window_mover;
