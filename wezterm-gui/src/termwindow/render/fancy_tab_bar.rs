@@ -104,16 +104,29 @@ impl crate::TermWindow {
         let item_to_elem = |item: &TabEntry| -> Element {
             let element = Element::with_line(&font, &item.title, palette);
 
+            // The tab takes its colors from the title's first cell. With
+            // `tab_title_start_bubble` the first run is the bubble, in its
+            // own colors, so the tab takes them from the cell after that run.
+            let color_cell = if self.config.tab_title_start_bubble
+                && self.config.tab_close_button_at_title_start
+            {
+                let start = item.title.get_cell(0).map(|c| c.attrs().background());
+                (1..item.title.len())
+                    .find(|&i| item.title.get_cell(i).map(|c| c.attrs().background()) != start)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             let bg_color = item
                 .title
-                .get_cell(0)
+                .get_cell(color_cell)
                 .and_then(|c| match c.attrs().background() {
                     ColorAttribute::Default => None,
                     col => Some(palette.resolve_bg(col)),
                 });
             let fg_color = item
                 .title
-                .get_cell(0)
+                .get_cell(color_cell)
                 .and_then(|c| match c.attrs().foreground() {
                     ColorAttribute::Default => None,
                     col => Some(palette.resolve_fg(col)),
