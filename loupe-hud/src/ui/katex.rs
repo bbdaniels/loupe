@@ -23,6 +23,7 @@ use objc2_web_kit::{
     WKWebViewConfiguration,
 };
 
+use super::kit::Faded;
 use crate::markdown::katex::{self, LastLoad, Scheme};
 
 pub struct CoordinatorIvars {
@@ -184,8 +185,8 @@ pub fn math_block(mtm: MainThreadMarker, expression: &str, scale: f64, width: f6
     let view: Retained<MathBlockView> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
     view.setBoxType(NSBoxType::Custom);
     view.setTitlePosition(NSTitlePosition::NoTitle);
-    view.setFillColor(&NSColor::windowBackgroundColor().colorWithAlphaComponent(katex::BACKGROUND_OPACITY));
-    view.setBorderColor(&NSColor::secondaryLabelColor().colorWithAlphaComponent(katex::BORDER_OPACITY));
+    view.setFillColor(&NSColor::windowBackgroundColor().faded(katex::BACKGROUND_OPACITY));
+    view.setBorderColor(&NSColor::secondaryLabelColor().faded(katex::BORDER_OPACITY));
     view.setBorderWidth(katex::BORDER_WIDTH);
     view.setCornerRadius(katex::CORNER_RADIUS);
     view.setContentViewMargins(NSSize::new(0.0, 0.0));

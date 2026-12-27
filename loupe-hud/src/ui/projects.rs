@@ -40,19 +40,20 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, AllocAnyThread, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityButtonRole, NSBackingStoreType, NSBox, NSButton, NSClickGestureRecognizer, NSColor, NSControlTextEditingDelegate,
-    NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightBold, NSFontWeightRegular, NSFontWeightSemibold,
-    NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute,
-    NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSPopUpButton, NSStackView, NSStackViewDistribution,
+    NSFont, NSFontWeight, NSFontWeightBold, NSFontWeightRegular, NSFontWeightSemibold,
+    NSImage, NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton, NSStackView, NSStackViewDistribution,
     NSAttributedStringNSStringDrawing, NSEvent, NSStrikethroughStyleAttributeName, NSTextField, NSTextFieldDelegate, NSTrackingArea,
     NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
-    NSAttributedString, NSDictionary, NSEdgeInsets, NSNotification, NSNotificationCenter, NSNumber, NSObject,
-    NSObjectProtocol, NSOperationQueue, NSPoint, NSRect, NSSize, NSString,
+    NSAttributedString, NSEdgeInsets, NSNotification, NSNotificationCenter, NSNumber, NSObject,
+    NSObjectProtocol, NSOperationQueue, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
 use super::header::{add, app_font, chip, clear, code, label, line, scrolling, spacer, summary, wrapping};
-use super::markdown::{custom_box, divider, pin_size, stack};
+use super::kit::{filled, rule, text_piece, Faded};
+use super::markdown::{custom_box, pin_size, stack};
 use crate::header::scale::AppFont;
 use crate::lights::Light;
 use crate::markdown::layout::Tint;
@@ -83,22 +84,13 @@ use crate::vault::tree::LiveSessionLine;
 /// the lock was held would be lost now that no poll follows it.
 const LOCKED_RETRY_SECONDS: f64 = 0.25;
 
-/// `labelColor` and `secondaryLabelColor` are drawn at these alphas; SwiftUI's
-/// `.primary.opacity(a)` multiplies them, while AppKit's
-/// `colorWithAlphaComponent` replaces them, so the opacity is multiplied in.
-const LABEL_ALPHA: f64 = 0.85;
-const SECONDARY_ALPHA: f64 = 0.5;
-
 // MARK: - Colors and fonts
 
 fn paint(p: Paint) -> Retained<NSColor> {
     match p {
-        Paint::Primary(a) if a >= 1.0 => NSColor::labelColor(),
-        Paint::Primary(a) => NSColor::labelColor().colorWithAlphaComponent(LABEL_ALPHA * a),
-        Paint::Secondary(a) if a >= 1.0 => NSColor::secondaryLabelColor(),
-        Paint::Secondary(a) => NSColor::secondaryLabelColor().colorWithAlphaComponent(SECONDARY_ALPHA * a),
-        Paint::System(c, a) if a >= 1.0 => super::dot_color(c),
-        Paint::System(c, a) => super::dot_color(c).colorWithAlphaComponent(a),
+        Paint::Primary(a) => NSColor::labelColor().faded(a),
+        Paint::Secondary(a) => NSColor::secondaryLabelColor().faded(a),
+        Paint::System(c, a) => super::dot_color(c).faded(a),
         Paint::Rgb(rgb, a) => NSColor::colorWithSRGBRed_green_blue_alpha(
             rgb.r as f64 / 255.0,
             rgb.g as f64 / 255.0,
@@ -177,14 +169,12 @@ fn tip(view: &NSView, text: &str) {
 
 /// A text in a color and font, struck through when `strike`.
 fn styled(text: &str, color: &NSColor, font: &NSFont, strike: bool) -> Retained<NSAttributedString> {
-    if !strike {
-        return super::piece(text, color, font);
+    let s = text_piece(text, color, font, Some(NSLineBreakMode::ByTruncatingTail));
+    if strike {
+        let all = NSRange::new(0, s.length());
+        unsafe { s.addAttribute_value_range(NSStrikethroughStyleAttributeName, &NSNumber::new_isize(1), all) };
     }
-    let one = NSNumber::new_isize(1);
-    let keys = unsafe { [NSForegroundColorAttributeName, NSFontAttributeName, NSStrikethroughStyleAttributeName] };
-    let values: [&AnyObject; 3] = [color.as_ref(), font.as_ref(), one.as_ref()];
-    let attrs = NSDictionary::from_slices(&keys, &values);
-    unsafe { NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &NSString::from_str(text), Some(&attrs)) }
+    Retained::into_super(s)
 }
 
 /// A horizontal stack whose spacers take the slack.
@@ -1413,12 +1403,7 @@ fn header_bar(mtm: MainThreadMarker, target: &ProjectsTarget) -> Retained<NSBox>
     add(&row, &refresh_b);
     *target.ivars().search_field.borrow_mut() = Some(field);
     *target.ivars().clear_button.borrow_mut() = Some(clear_b);
-    let bar = custom_box(mtm, Tint::Clear, None, 0.0, 0.0);
-    bar.setFillColor(&NSColor::textBackgroundColor().colorWithAlphaComponent(BAR_BACKGROUND_OPACITY));
-    bar.setContentViewMargins(NSSize::new(BAR_PAD_H, BAR_PAD_V));
-    let v: &NSView = &row;
-    bar.setContentView(Some(v));
-    bar
+    filled(mtm, &row, &NSColor::textBackgroundColor().faded(BAR_BACKGROUND_OPACITY), (BAR_PAD_H, BAR_PAD_V))
 }
 
 /// The tab's root: the bar, the divider, the scrolling list.
@@ -1426,7 +1411,7 @@ fn root(mtm: MainThreadMarker, target: &ProjectsTarget) -> Retained<NSView> {
     let root = stack(mtm, true, 0.0);
     root.setAlignment(NSLayoutAttribute::Width);
     add(&root, &header_bar(mtm, target));
-    add(&root, &divider(mtm, DIVIDER_OPACITY, 1.0));
+    add(&root, &rule(mtm, DIVIDER_OPACITY));
     let list = stack(mtm, true, 0.0);
     list.setAlignment(NSLayoutAttribute::Width);
     list.setEdgeInsets(NSEdgeInsets { top: 0.0, left: LIST_PAD_H, bottom: 0.0, right: LIST_PAD_H });

@@ -45,6 +45,7 @@ use objc2_foundation::{
     NSMutableAttributedString, NSNumber, NSObject, NSRange, NSSize, NSString,
 };
 
+use super::kit::Faded;
 use crate::markdown::blocks::{self, ImageEnv, ObsidianBlock};
 use crate::markdown::inline::{self, LinkLook, RunStyle};
 use crate::markdown::layout::{self, FontSpec, ImageLook, Tint, Weight};
@@ -64,9 +65,17 @@ pub(super) fn weight_value(w: Weight) -> NSFontWeight {
     }
 }
 
-/// `.custom(family, size:).weight(w)`: the family at the weight, else the
-/// system font at that weight (DancingText's `font(size:weight:)` too).
+/// `.custom(family, size:).weight(w)`. SwiftUI draws a custom font at the
+/// nearest whole point of its size, and the system font at the size itself
+/// (measured in pictures of the Swift panel, 2026-12-27: Fira Code of 11.67
+/// points is 7.2 wide, Fira Sans of 16.33 is as wide as at 16).
 pub(super) fn family_font(family: &str, size: f64, weight: NSFontWeight) -> Retained<NSFont> {
+    exact_family_font(family, size.round(), weight)
+}
+
+/// `NSFont` of the family at the weight and at `size` itself, as DancingText
+/// makes its own, else the system font at that weight.
+pub(super) fn exact_family_font(family: &str, size: f64, weight: NSFontWeight) -> Retained<NSFont> {
     let weight_number = NSNumber::new_f64(weight);
     let traits = NSDictionary::from_slices(&[unsafe { NSFontWeightTrait }], &[&*weight_number]);
     let family_name = NSString::from_str(family);
@@ -107,10 +116,10 @@ pub(super) fn tint(t: Tint) -> Retained<NSColor> {
     match t {
         Tint::Primary => NSColor::labelColor(),
         Tint::Secondary(a) if a == 1.0 => NSColor::secondaryLabelColor(),
-        Tint::Secondary(a) => NSColor::secondaryLabelColor().colorWithAlphaComponent(a),
-        Tint::WindowBackground(a) => NSColor::windowBackgroundColor().colorWithAlphaComponent(a),
+        Tint::Secondary(a) => NSColor::secondaryLabelColor().faded(a),
+        Tint::WindowBackground(a) => NSColor::windowBackgroundColor().faded(a),
         Tint::Green => NSColor::systemGreenColor(),
-        Tint::Yellow(a) => NSColor::systemYellowColor().colorWithAlphaComponent(a),
+        Tint::Yellow(a) => NSColor::systemYellowColor().faded(a),
         Tint::Clear => NSColor::clearColor(),
     }
 }
@@ -212,7 +221,7 @@ fn add_strikethrough(s: &NSMutableAttributedString) {
 /// `lines` lines when given.
 pub(super) fn text_field(mtm: MainThreadMarker, s: &NSAttributedString, width: f64, lines: Option<usize>) -> Retained<NSTextField> {
     let field = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
-    field.setAttributedStringValue(s);
+    field.setAttributedStringValue(&super::kit::natural_lines(s));
     field.setSelectable(true);
     // Lets a click on a link run open it.
     field.setAllowsEditingTextAttributes(true);
@@ -287,9 +296,7 @@ fn boxed(b: &NSBox, content: &NSView) {
 
 /// `Divider()`, at `opacity`, `width` long.
 pub(super) fn divider(mtm: MainThreadMarker, opacity: f64, width: f64) -> Retained<NSBox> {
-    let d = NSBox::new(mtm);
-    d.setBoxType(NSBoxType::Separator);
-    d.setAlphaValue(opacity);
+    let d = super::kit::rule(mtm, opacity);
     pin_width(&d, width);
     d
 }

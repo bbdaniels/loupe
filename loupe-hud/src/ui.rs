@@ -16,17 +16,17 @@ use std::time::SystemTime;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSColor, NSFloatingWindowLevel,
-    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSLayoutAttribute,
+    NSFont, NSLayoutAttribute,
     NSPanel, NSSquareStatusItemLength, NSStackView, NSStatusBar,
     NSStatusItem, NSUserInterfaceLayoutOrientation, NSView, NSWindowButton,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSDictionary, NSEdgeInsets, NSMutableAttributedString, NSObject,
+    NSArray, NSAttributedString, NSEdgeInsets, NSMutableAttributedString, NSObject,
     NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
 };
 
@@ -39,6 +39,7 @@ mod editor;
 mod header;
 mod hud_tip;
 mod katex;
+mod kit;
 mod markdown;
 mod note;
 mod projects;
@@ -193,16 +194,7 @@ fn dot_color(c: DotColor) -> Retained<NSColor> {
 }
 
 fn piece(text: &str, color: &NSColor, font: &NSFont) -> Retained<NSAttributedString> {
-    let keys = unsafe { [NSForegroundColorAttributeName, NSFontAttributeName] };
-    let values: [&AnyObject; 2] = [color.as_ref(), font.as_ref()];
-    let attrs = NSDictionary::from_slices(&keys, &values);
-    unsafe {
-        NSAttributedString::initWithString_attributes(
-            NSAttributedString::alloc(),
-            &NSString::from_str(text),
-            Some(&attrs),
-        )
-    }
+    Retained::into_super(kit::text_piece(text, color, font, None))
 }
 
 /// "●  tab  folder": the dot in the light's color, the tab in the label

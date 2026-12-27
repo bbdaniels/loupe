@@ -29,6 +29,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSEdgeInsets, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue, NSSize, NSString};
 
+use super::kit::Faded;
 use super::header::{add, clear, code, label, line, scrolling, sans, spacer, summary};
 use super::markdown::{obsidian_markdown_view, pin_size, pin_width, stack};
 use super::today::{as_view, regular, row_stack, rule, symbol, symbol_button, symbol_view, tip};
@@ -369,7 +370,7 @@ fn build(mtm: MainThreadMarker, note: NoteFile, model: NoteModel, offline: bool)
     if !offline {
         let _ = panel.setFrameAutosaveName(&NSString::from_str(&plain::autosave_name(&target.ivars().note.path)));
     }
-    panel.setBackgroundColor(Some(&NSColor::windowBackgroundColor().colorWithAlphaComponent(plain::BACKGROUND_ALPHA)));
+    panel.setBackgroundColor(Some(&NSColor::windowBackgroundColor().faded(plain::BACKGROUND_ALPHA)));
     *target.ivars().panel.borrow_mut() = Some(panel);
     target
 }

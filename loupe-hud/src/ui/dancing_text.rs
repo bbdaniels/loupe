@@ -378,7 +378,7 @@ fn bob(index: usize) -> Retained<CABasicAnimation> {
 
 /// DancingText's font: Fira Sans at `weight`, else the system font.
 pub fn dancing_font(size: f64, weight: NSFontWeight) -> Retained<NSFont> {
-    super::markdown::family_font(dancing::FAMILY, size, weight)
+    super::markdown::exact_family_font(dancing::FAMILY, size, weight)
 }
 
 thread_local! {
@@ -506,12 +506,7 @@ pub fn dancing_text(
 }
 
 fn plain_label(mtm: MainThreadMarker, text: &str, font: &NSFont) -> Retained<NSTextField> {
-    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-    label.setFont(Some(font));
-    label.setTextColor(Some(&NSColor::labelColor()));
-    label.setMaximumNumberOfLines(1);
-    label.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
-    label
+    super::kit::line(mtm, text, font, &NSColor::labelColor())
 }
 
 define_class!(

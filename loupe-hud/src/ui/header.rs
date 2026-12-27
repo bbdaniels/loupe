@@ -24,13 +24,15 @@ use objc2_app_kit::{
     NSBox, NSButton, NSClickGestureRecognizer, NSColor, NSControlSize, NSControlTextEditingDelegate,
     NSFont, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
     NSLayoutAttribute, NSMenu, NSMenuItem, NSPopUpButton, NSPopover, NSPopoverBehavior,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSStackView, NSStackViewDistribution,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSStackView, NSStackViewDistribution,
     NSTextField, NSTextFieldDelegate, NSUserInterfaceItemIdentification, NSView, NSViewController,
 };
 use objc2_app_kit::{NSAnimationContext, NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventType};
 use objc2_foundation::{NSEdgeInsets, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString};
 use objc2_quartz_core::{kCAMediaTimingFunctionEaseInEaseOut, CAMediaTimingFunction};
 
+pub(super) use super::kit::{add, chip, label, line, scrolling, spacer, wrapping};
+use super::kit::{filled, rule, Faded, Place};
 use super::markdown::{custom_box, divider, family_font, highlighted_text, pin_size, stack, symbol_image};
 use crate::header::info::{self, CookieRow};
 use crate::header::launch::{self, LaunchEffects, LaunchRequest};
@@ -100,48 +102,6 @@ fn named_color(name: &str) -> Retained<NSColor> {
     }
 }
 
-pub(super) fn label(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor) -> Retained<NSTextField> {
-    let f = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-    f.setFont(Some(font));
-    f.setTextColor(Some(color));
-    f.setSelectable(false);
-    f
-}
-
-/// A one-line label truncated at the tail.
-pub(super) fn line(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor) -> Retained<NSTextField> {
-    let f = label(mtm, text, font, color);
-    f.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
-    f.setMaximumNumberOfLines(1);
-    f.setContentCompressionResistancePriority_forOrientation(
-        250.0,
-        objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
-    );
-    f
-}
-
-/// A wrapping label at most `width` wide.
-pub(super) fn wrapping(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor, width: f64) -> Retained<NSTextField> {
-    let f = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    f.setFont(Some(font));
-    f.setTextColor(Some(color));
-    f.setSelectable(false);
-    f.setPreferredMaxLayoutWidth(width);
-    f
-}
-
-/// A chip: `text` padded 4 by 1 on `fill`, corners of 3.
-pub(super) fn chip(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor, fill: &NSColor) -> Retained<NSBox> {
-    let b = custom_box(mtm, Tint::Clear, None, 0.0, 3.0);
-    b.setFillColor(fill);
-    b.setContentViewMargins(NSSize::new(4.0, 1.0));
-    let l = label(mtm, text, font, color);
-    let v: &NSView = &l;
-    b.setContentView(Some(v));
-    b.sizeToFit();
-    b
-}
-
 pub(super) fn symbol_button(
     mtm: MainThreadMarker,
     symbol: &str,
@@ -185,18 +145,6 @@ pub(super) fn clear(stack: &NSStackView) {
         stack.removeArrangedSubview(&v);
         v.removeFromSuperview();
     }
-}
-
-pub(super) fn add(stack: &NSStackView, view: &NSView) {
-    stack.addArrangedSubview(view);
-}
-
-/// A flexible empty view (SwiftUI's `Spacer()`).
-pub(super) fn spacer(mtm: MainThreadMarker) -> Retained<NSView> {
-    let v = NSView::new(mtm);
-    v.setContentHuggingPriority_forOrientation(1.0, objc2_app_kit::NSLayoutConstraintOrientation::Horizontal);
-    v.setContentHuggingPriority_forOrientation(1.0, objc2_app_kit::NSLayoutConstraintOrientation::Vertical);
-    v
 }
 
 /// What the header reads from the services; the selftest gives samples.
@@ -490,7 +438,7 @@ impl HeaderTarget {
         for (tab, slot, button) in self.ivars().tab_slots.borrow().iter() {
             let on = *tab == active;
             let fill = if on {
-                NSColor::controlAccentColor().colorWithAlphaComponent(tabs::ACTIVE_FILL_OPACITY)
+                NSColor::controlAccentColor().faded(tabs::ACTIVE_FILL_OPACITY)
             } else {
                 NSColor::clearColor()
             };
@@ -600,7 +548,8 @@ impl HeaderTarget {
                 b.ask = v;
             }
         }
-        self.show_body();
+        // The same view at another scale: it has not appeared again.
+        self.place_body(false);
     }
 
     /// The panel's width changed at the same scale: the wrapped text laid
@@ -626,8 +575,15 @@ impl HeaderTarget {
         }
     }
 
-    /// The active tab's body in the body container.
+    /// The active tab's body in the body container, each time its tab is
+    /// shown.
     fn show_body(&self) {
+        self.place_body(true);
+    }
+
+    /// [`Self::show_body`], running the body's `onAppear` only when it
+    /// `appears`.
+    fn place_body(&self, appears: bool) {
         let Some(body) = self.ivars().body.borrow().clone() else { return };
         let mtm = self.mtm();
         clear(&body);
@@ -636,7 +592,9 @@ impl HeaderTarget {
             // selftest builds the header without the bodies.
             FixedTab::Vault => match self.ivars().bodies.borrow().as_ref().map(|b| b.projects.clone()) {
                 Some(v) => {
-                    super::projects::appeared();
+                    if appears {
+                        super::projects::appeared();
+                    }
                     v
                 }
                 None => NSView::new(mtm),
@@ -647,21 +605,24 @@ impl HeaderTarget {
             }
             FixedTab::Today => match self.ivars().bodies.borrow().as_ref().map(|b| b.today.clone()) {
                 Some(v) => {
-                    super::today::appeared();
+                    if appears {
+                        super::today::appeared();
+                    }
                     v
                 }
                 None => NSView::new(mtm),
             },
             FixedTab::Ask => match self.ivars().bodies.borrow().as_ref().map(|b| b.ask.clone()) {
                 Some(v) => {
-                    super::ask::appeared();
+                    if appears {
+                        super::ask::appeared();
+                    }
                     v
                 }
                 None => NSView::new(mtm),
             },
         };
         add(&body, &view);
-        view.widthAnchor().constraintEqualToAnchor(&body.widthAnchor()).setActive(true);
     }
 
     /// SessionHistoryView, made once; its list is rebuilt on each change.
@@ -712,7 +673,7 @@ impl HeaderTarget {
                     *self.ivars().search_field.borrow_mut() = Some(field);
                     *self.ivars().search_extras.borrow_mut() = Some(extras);
                     add(&view, &bar);
-                    add(&view, &divider(mtm, 0.3, 1.0));
+                    add(&view, &rule(mtm, 0.3));
                     let list = stack(mtm, true, 0.0);
                     list.setAlignment(NSLayoutAttribute::Width);
                     *self.ivars().sessions_list.borrow_mut() = Some(list.clone());
@@ -940,6 +901,7 @@ fn root_frame_changed(mtm: MainThreadMarker) {
             return;
         }
         PANEL.with(|p| p.set((r.scale.unwrap_or(scale), width)));
+        let place = Place::of(&root);
         match r.scale {
             Some(k) => {
                 super::hud_tip::set_scale(k);
@@ -949,6 +911,7 @@ fn root_frame_changed(mtm: MainThreadMarker) {
                 with_header(|t| t.reflowed());
             }
         }
+        place.restore(&root);
     });
 }
 
@@ -1188,7 +1151,7 @@ fn fill_meter(mtm: MainThreadMarker, meter: &NSStackView, s: &UsageSnapshot, sca
     let segments = stack(mtm, false, crate::header::usage::SEGMENT_GAP * scale);
     let filled = s.filled();
     let on = band_color(s.tint());
-    let off = NSColor::secondaryLabelColor().colorWithAlphaComponent(crate::header::usage::EMPTY_SEGMENT_OPACITY);
+    let off = NSColor::secondaryLabelColor().faded(crate::header::usage::EMPTY_SEGMENT_OPACITY);
     for i in 0..SEGMENT_COUNT {
         let seg = custom_box(mtm, Tint::Clear, None, 0.0, crate::header::usage::SEGMENT_RADIUS * scale);
         seg.setFillColor(if i < filled { &on } else { &off });
@@ -1289,7 +1252,7 @@ fn empty_body(mtm: MainThreadMarker, loading: bool, scale: f64) -> Retained<NSSt
     } else {
         if let Some(img) = symbol_image(st::EMPTY_SYMBOL, Some(28.0)) {
             let iv = objc2_app_kit::NSImageView::imageViewWithImage(&img, mtm);
-            iv.setContentTintColor(Some(&NSColor::secondaryLabelColor().colorWithAlphaComponent(0.5)));
+            iv.setContentTintColor(Some(&NSColor::secondaryLabelColor().faded(0.5)));
             add(&s, &iv);
             s.setCustomSpacing_afterView(6.0, &iv);
         }
@@ -1319,11 +1282,7 @@ fn search_bar(mtm: MainThreadMarker, target: &HeaderTarget, scale: f64) -> (Reta
     add(&row, &field);
     let extras = stack(mtm, false, 6.0);
     add(&row, &extras);
-    let bar = custom_box(mtm, Tint::Clear, None, 0.0, 0.0);
-    bar.setFillColor(&NSColor::textBackgroundColor().colorWithAlphaComponent(0.3));
-    bar.setContentViewMargins(NSSize::new(14.0, 6.0));
-    let v: &NSView = &row;
-    bar.setContentView(Some(v));
+    let bar = filled(mtm, &row, &NSColor::textBackgroundColor().faded(0.3), (14.0, 6.0));
     (bar, field, extras)
 }
 
@@ -1359,11 +1318,11 @@ fn sections_view(
         let chev_image = symbol_image(chevron, Some(9.0 * scale)).unwrap_or_else(NSImage::new);
         let chev = objc2_app_kit::NSImageView::imageViewWithImage(&chev_image, mtm);
         // Swift tints: chevron `.secondary.opacity(0.5)`, title 0.7, count 0.6.
-        chev.setContentTintColor(Some(&NSColor::secondaryLabelColor().colorWithAlphaComponent(0.5)));
+        chev.setContentTintColor(Some(&NSColor::secondaryLabelColor().faded(0.5)));
         add(&head, &chev);
-        add(&head, &label(mtm, &title, &sans(AppFont::Caption.size(scale), Weight::Semibold), &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.7)));
+        add(&head, &label(mtm, &title, &sans(AppFont::Caption.size(scale), Weight::Semibold), &NSColor::secondaryLabelColor().faded(0.7)));
         if let Some(c) = count {
-            add(&head, &chip(mtm, &c, &code(10.0 * scale, Weight::Regular), &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.6), &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.1)));
+            add(&head, &chip(mtm, &c, &code(10.0 * scale, Weight::Regular), &NSColor::secondaryLabelColor().faded(0.6), &NSColor::secondaryLabelColor().faded(0.1)));
         }
         add(&head, &spacer(mtm));
         head.setIdentifier(Some(&NSString::from_str(&bi.to_string())));
@@ -1382,7 +1341,7 @@ fn sections_view(
             ids.push(r.session.clone());
             let row = detail_row(mtm, target, r, results.get(&r.session.id), feedback.get(&r.session.id), tag, now, scale);
             add(&content, &row);
-            add(&content, &divider(mtm, 0.3, 1.0));
+            add(&content, &rule(mtm, 0.3));
         }
         if let Some(title) = st::show_all_title(rows.len(), show_all.contains(bucket)) {
             let b = text_button(mtm, &title, &sans(11.0 * scale, Weight::Regular), &NSColor::controlAccentColor(), target.any(), sel!(showAllToggled:));
@@ -1414,14 +1373,14 @@ fn detail_row(
     let top = stack(mtm, false, 4.0);
     let tiny_code = code(10.0 * scale, Weight::Regular);
     if let Some(wt) = s.worktree_name() {
-        let c = chip(mtm, &wt, &tiny_code, &NSColor::systemPurpleColor(), &NSColor::systemPurpleColor().colorWithAlphaComponent(0.15));
+        let c = chip(mtm, &wt, &tiny_code, &NSColor::systemPurpleColor(), &NSColor::systemPurpleColor().faded(0.15));
         super::hud_tip::hud_tip(mtm, &c, &st::worktree_tip(&wt));
         add(&top, &c);
     }
     add(&top, &line(mtm, &s.preview, &sans(12.5 * scale, Weight::Regular), &NSColor::secondaryLabelColor()));
     add(&col, &top);
     if let Some(snippet) = result.map(|r| r.snippet.as_str()).filter(|t| !t.is_empty()) {
-        let f = line(mtm, snippet, &sans(11.0 * scale, Weight::Regular), &NSColor::controlAccentColor().colorWithAlphaComponent(0.8));
+        let f = line(mtm, snippet, &sans(11.0 * scale, Weight::Regular), &NSColor::controlAccentColor().faded(0.8));
         f.setMaximumNumberOfLines(2);
         f.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
         if let Some(cell) = f.cell() {
@@ -1430,20 +1389,20 @@ fn detail_row(
         add(&col, &f);
     }
     let meta = stack(mtm, false, 4.0);
-    add(&meta, &label(mtm, &st::short_id(&s.id), &tiny_code, &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.5)));
+    add(&meta, &label(mtm, &st::short_id(&s.id), &tiny_code, &NSColor::secondaryLabelColor().faded(0.5)));
     {
         let op = st::project_chip_opacity(r.is_unclaimed);
-        let c = chip(mtm, &r.project, &tiny_code, &NSColor::secondaryLabelColor().colorWithAlphaComponent(op), &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.1));
+        let c = chip(mtm, &r.project, &tiny_code, &NSColor::secondaryLabelColor().faded(op), &NSColor::secondaryLabelColor().faded(0.1));
         super::hud_tip::hud_tip(mtm, &c, &st::project_tip(&r.project, r.is_unclaimed));
         add(&meta, &c);
     }
     if s.host == SessionHost::IMac {
-        let c = chip(mtm, st::IMAC_CHIP, &tiny_code, &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.6), &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.1));
+        let c = chip(mtm, st::IMAC_CHIP, &tiny_code, &NSColor::secondaryLabelColor().faded(0.6), &NSColor::secondaryLabelColor().faded(0.1));
         super::hud_tip::hud_tip(mtm, &c, st::IMAC_CHIP_TIP);
         add(&meta, &c);
     }
     add(&meta, &spacer(mtm));
-    add(&meta, &label(mtm, &abbreviated(s.timestamp, now), &tiny_code, &NSColor::secondaryLabelColor().colorWithAlphaComponent(0.5)));
+    add(&meta, &label(mtm, &abbreviated(s.timestamp, now), &tiny_code, &NSColor::secondaryLabelColor().faded(0.5)));
     add(&col, &meta);
     add(&row, &col);
     add(&row, &spacer(mtm));
@@ -1473,20 +1432,6 @@ fn detail_row(
         unsafe { row.setMenu(Some(&menu)) };
     }
     row
-}
-
-/// `content` in a vertical scroll view, pinned to its top and width.
-pub(super) fn scrolling(mtm: MainThreadMarker, content: &NSView) -> Retained<NSScrollView> {
-    let scroll = NSScrollView::new(mtm);
-    scroll.setHasVerticalScroller(true);
-    scroll.setDrawsBackground(false);
-    scroll.setDocumentView(Some(content));
-    content.setTranslatesAutoresizingMaskIntoConstraints(false);
-    let clip = scroll.contentView();
-    content.topAnchor().constraintEqualToAnchor(&clip.topAnchor()).setActive(true);
-    content.leadingAnchor().constraintEqualToAnchor(&clip.leadingAnchor()).setActive(true);
-    content.trailingAnchor().constraintEqualToAnchor(&clip.trailingAnchor()).setActive(true);
-    scroll
 }
 
 // MARK: - The popovers
@@ -1833,7 +1778,7 @@ fn build_root(mtm: MainThreadMarker, target: &HeaderTarget, bodies: Option<TabBo
     root.setAlignment(NSLayoutAttribute::Width);
     // The header sits in the title bar strip (.fullSizeContentView).
     add(&root, &header_bar(mtm, target, visible, &target.snapshot()));
-    let d = divider(mtm, DIVIDER_OPACITY, 1.0);
+    let d = rule(mtm, DIVIDER_OPACITY);
     add(&root, &d);
     let body = stack(mtm, true, 0.0);
     body.setAlignment(NSLayoutAttribute::Width);

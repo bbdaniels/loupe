@@ -38,6 +38,7 @@ use objc2_foundation::{
     NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 
+use super::kit::Faded;
 use super::{hud_background, piece};
 use crate::askbox::ask_box::{self, Phase};
 use crate::askbox::dictation::{self, DictationWatch, Update};
@@ -488,7 +489,7 @@ pub fn tooltip_chip(mtm: MainThreadMarker, text: &str, scale: f64) -> Retained<N
     chip.setTitlePosition(NSTitlePosition::NoTitle);
     chip.setBorderWidth(0.0);
     chip.setCornerRadius(tooltip::CORNER_RADIUS);
-    chip.setFillColor(&NSColor::windowBackgroundColor().colorWithAlphaComponent(tooltip::BACKGROUND_OPACITY));
+    chip.setFillColor(&NSColor::windowBackgroundColor().faded(tooltip::BACKGROUND_OPACITY));
     chip.setContentViewMargins(NSSize::new(tooltip::PADDING.0, tooltip::PADDING.1));
     let font = super::header::app_font(crate::header::scale::AppFont::Caption, scale);
     let l = label(mtm, text, &font, &NSColor::labelColor(), None);

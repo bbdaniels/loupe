@@ -392,6 +392,23 @@ fn in_its_window(view: &NSView, background: &NSColor, appearance: &NSAppearance)
     picture(view, background, appearance)
 }
 
+/// A label draws its text in a view of its own, and `cacheDisplay` has the
+/// label draw it once more under that, which doubles the text's alpha and
+/// weight as the screen never does (SwiftUI's fields too). The inner view is
+/// left out of the picture; the label's own drawing stays.
+fn draw_labels_once(view: &NSView) {
+    if view.downcast_ref::<objc2_app_kit::NSTextField>().is_some() {
+        for inner in view.subviews().iter() {
+            // Hidden is not enough: it is drawn all the same.
+            inner.setAlphaValue(0.0);
+        }
+        return;
+    }
+    for v in view.subviews().iter() {
+        draw_labels_once(&v);
+    }
+}
+
 /// `view` over `background`, two pixels to a point, as a PNG file.
 fn picture(view: &NSView, background: &NSColor, appearance: &NSAppearance) -> Result<Vec<u8>, String> {
     view.layoutSubtreeIfNeeded();
@@ -402,6 +419,7 @@ fn picture(view: &NSView, background: &NSColor, appearance: &NSAppearance) -> Re
     if size.width < 1.0 || size.height < 1.0 {
         return Err("the view has no size".into());
     }
+    draw_labels_once(view);
     // SAFETY: no planes are passed, so AppKit allocates the bitmap itself.
     let rep = unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(

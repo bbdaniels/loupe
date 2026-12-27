@@ -20,19 +20,20 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSBox, NSBoxType, NSButton, NSCellImagePosition, NSClickGestureRecognizer, NSColor, NSControlTextEditingDelegate,
+    NSBox, NSButton, NSCellImagePosition, NSClickGestureRecognizer, NSColor, NSControlTextEditingDelegate,
     NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightRegular, NSFontWeightSemibold,
     NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSImageView, NSKernAttributeName,
     NSLayoutAttribute, NSLayoutConstraintOrientation, NSStackView, NSStackViewDistribution,
     NSStrikethroughStyleAttributeName, NSTextField, NSTextFieldDelegate, NSView,
 };
-use objc2_foundation::{NSAttributedString, NSDictionary, NSEdgeInsets, NSNotification, NSNumber, NSObject, NSObjectProtocol, NSSize, NSString};
+use objc2_foundation::{NSAttributedString, NSDictionary, NSEdgeInsets, NSNotification, NSNumber, NSObject, NSObjectProtocol, NSString};
 
+use super::kit::Faded;
+pub(super) use super::kit::{filled, rule};
 use super::header::{add, app_font, clear, code, label, scrolling, spacer, summary};
-use super::markdown::{add_line_spacing, custom_box, inline_markdown, pin_width, stack, text_field};
+use super::markdown::{add_line_spacing, inline_markdown, pin_width, stack, text_field};
 use crate::header::scale::{AppFont, Weight};
 use crate::markdown::inline::LinkLook;
-use crate::markdown::layout::Tint;
 use crate::platform::defaults::UserDefaults;
 use crate::platform::logger::{Level, Logger, Privacy};
 use crate::platform::main_thread;
@@ -45,24 +46,14 @@ use crate::vault::service::VaultProjectService;
 
 // MARK: - Shared drawing (the note window, the editor and the Ask tab use these)
 
-/// `labelColor` and `secondaryLabelColor` are drawn at these alphas; SwiftUI's
-/// `.primary.opacity(a)` multiplies them, while AppKit's
-/// `colorWithAlphaComponent` replaces them, so the opacity is multiplied in
-/// (as the Projects tab does).
-const LABEL_ALPHA: f64 = 0.85;
-const SECONDARY_ALPHA: f64 = 0.5;
-
 /// `.primary.opacity(a)`.
 pub(super) fn primary(a: f64) -> Retained<NSColor> {
-    if a >= 1.0 {
-        return NSColor::labelColor();
-    }
-    NSColor::labelColor().colorWithAlphaComponent(LABEL_ALPHA * a)
+    NSColor::labelColor().faded(a)
 }
 
 /// `.secondary.opacity(a)`.
 pub(super) fn secondary(a: f64) -> Retained<NSColor> {
-    NSColor::secondaryLabelColor().colorWithAlphaComponent(SECONDARY_ALPHA * a)
+    NSColor::secondaryLabelColor().faded(a)
 }
 
 pub(super) fn semibold() -> NSFontWeight {
@@ -151,29 +142,11 @@ pub(super) fn spacer_min(mtm: MainThreadMarker, min: f64) -> Retained<NSView> {
     s
 }
 
-/// `Divider().opacity(opacity)`, as long as its stack is wide (the stack
-/// aligns its views to its width).
-pub(super) fn rule(mtm: MainThreadMarker, opacity: f64) -> Retained<NSBox> {
-    let d = NSBox::new(mtm);
-    d.setBoxType(NSBoxType::Separator);
-    d.setAlphaValue(opacity);
-    d
-}
-
 /// A horizontal stack whose spacers take the slack.
 pub(super) fn row_stack(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
     let s = stack(mtm, false, spacing);
     s.setDistribution(NSStackViewDistribution::Fill);
     s
-}
-
-/// `view` on a fill of `color`, padded `pad` (horizontal, vertical).
-pub(super) fn filled(mtm: MainThreadMarker, view: &NSView, color: &NSColor, pad: (f64, f64)) -> Retained<NSBox> {
-    let b = custom_box(mtm, Tint::Clear, None, 0.0, 0.0);
-    b.setFillColor(color);
-    b.setContentViewMargins(NSSize::new(pad.0, pad.1));
-    b.setContentView(Some(view));
-    b
 }
 
 pub(super) fn as_view<T: AsRef<NSView>>(v: &T) -> Retained<NSView> {
@@ -534,7 +507,7 @@ impl TodayTarget {
         add(&row, &spacer(mtm));
         *self.ivars().title.borrow_mut() = Some(title);
         *self.ivars().today_button.borrow_mut() = Some(today);
-        filled(mtm, &row, &NSColor::textBackgroundColor().colorWithAlphaComponent(daily::NAV_FILL_OPACITY), daily::BAR_PADDING)
+        filled(mtm, &row, &NSColor::textBackgroundColor().faded(daily::NAV_FILL_OPACITY), daily::BAR_PADDING)
     }
 
     /// The section's header: the chevron, "DAILY NOTE", the line count, on
@@ -545,12 +518,18 @@ impl TodayTarget {
         add(&row, &symbol_view(mtm, daily::section_chevron(self.ivars().collapsed.get()), daily::CHEVRON_SIZE * k, semibold(), &secondary(0.6)));
         let title_font = super::markdown::family_font(AppFont::Caption.family(), AppFont::Caption.size(k), semibold());
         let title = label(mtm, "", &title_font, &secondary(0.75));
-        title.setAttributedStringValue(&styled(&daily::section_title_shown(), &secondary(0.75), &title_font, Some(0.5), false));
+        title.setAttributedStringValue(&super::kit::natural_lines(&styled(
+            &daily::section_title_shown(),
+            &secondary(0.75),
+            &title_font,
+            Some(0.5),
+            false,
+        )));
         add(&row, &title);
         add(&row, &spacer(mtm));
         let content = self.ivars().content.borrow().clone();
         add(&row, &label(mtm, &preview::summary(content.as_deref()), &code(daily::SUMMARY_SIZE * k, Weight::Regular), &secondary(0.55)));
-        let b = filled(mtm, &row, &NSColor::textBackgroundColor().colorWithAlphaComponent(daily::HEADER_FILL_OPACITY), daily::BAR_PADDING);
+        let b = filled(mtm, &row, &NSColor::textBackgroundColor().faded(daily::HEADER_FILL_OPACITY), daily::BAR_PADDING);
         self.record(mtm, &b, Click::Header);
         b
     }
@@ -585,7 +564,7 @@ impl TodayTarget {
         super::hud_tip::hud_tip(mtm, &send, daily::CAPTURE_TIP);
         send.setHidden(true);
         add(&row, &send);
-        let b = filled(mtm, &row, &NSColor::textBackgroundColor().colorWithAlphaComponent(daily::CAPTURE_FILL_OPACITY), daily::BAR_PADDING);
+        let b = filled(mtm, &row, &NSColor::textBackgroundColor().faded(daily::CAPTURE_FILL_OPACITY), daily::BAR_PADDING);
         let v = as_view(&b);
         *self.ivars().capture_field.borrow_mut() = Some(field);
         *self.ivars().send_button.borrow_mut() = Some(send);
