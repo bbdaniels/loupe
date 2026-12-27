@@ -16,8 +16,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::pane_color;
 use super::project::{filing_claims, sorted, VaultProject};
 use super::resolver::{self, Claims, RepoLocator};
+use super::tree::session_menu::GENERAL_TITLE;
 use crate::procs::gate::SessionHost;
 use crate::sessions::agent::{AgentDisplayState, AgentSession, DISTANT_PAST};
 use crate::sessions::filing::{self, read_claim, repo_cwd};
@@ -66,8 +68,7 @@ pub struct FilingResult {
 }
 
 /// Swift publishes `projects` and `filingGeneration`. This service is a
-/// plain value behind the app's lock, replaced whole at a start, so it holds
-/// no listeners (they would be lost at each replacement); every writer in
+/// plain value behind the app's lock and holds no listeners; every writer in
 /// the app calls `ui::projects::changed` after its write instead (slice D1).
 pub struct VaultProjectService {
     vault_path: Option<PathBuf>,
@@ -120,6 +121,20 @@ impl VaultProjectService {
     pub fn start(&mut self, vault_path: Option<PathBuf>) {
         self.vault_path = vault_path;
         self.refresh();
+    }
+
+    /// Takes over what `fresh`, started apart so its scan ran unlocked, read:
+    /// Swift's `start(vaultPath:)` on this same service. The filing
+    /// generation goes on from here, so whoever files again when it changes
+    /// (the Projects tab, the tabs' names) never misses the emptied caches.
+    pub fn take_start(&mut self, fresh: Self) {
+        self.vault_path = fresh.vault_path;
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        if self.vault_path.is_some() {
+            self.publish(fresh.projects);
+        } else {
+            self.projects.clear();
+        }
     }
 
     // MARK: - Scanning
@@ -424,6 +439,34 @@ impl VaultProjectService {
         }
     }
 
+    /// `tabProject(forSession:cwd:)`: the name a session's tab shows, the row
+    /// the panel files it under, a project's folder or "General"; None while
+    /// the session is not filed yet (`prime_live` has not seen it), so the
+    /// tab never shows "General" for a session a claim files a moment later.
+    pub fn tab_project(&self, session_id: Option<&str>, cwd: &str) -> Option<String> {
+        let named = |folder: &Option<String>| folder.clone().unwrap_or_else(|| GENERAL_TITLE.to_string());
+        if let Some(filed) = session_id.and_then(|sid| self.session_folder_cache.get(sid)) {
+            return Some(named(filed));
+        }
+        match repo_cwd(cwd) {
+            "" => Some(GENERAL_TITLE.to_string()),
+            repo => self.cwd_folder_cache.get(repo).map(named),
+        }
+    }
+
+    /// `tabColor(forSession:cwd:)`: the color a session's tab and pane wear,
+    /// its project's (the color of the project's launch directory, which its
+    /// row's lines are drawn in), so a session started in another folder and
+    /// filed under a project by a claim matches that project in the panel.
+    /// None for a session filed under no project, or under one with no launch
+    /// directory: its own folder colors it then, as `pane_color::session`
+    /// has it.
+    pub fn tab_color(&self, session_id: Option<&str>, cwd: &str) -> Option<String> {
+        let name = self.folder_for_session(session_id, cwd)?;
+        let launch = self.projects.iter().find(|p| p.name == name)?.primary_cwd()?;
+        Some(pane_color::color(&pane_color::folder_of(&launch)).hex())
+    }
+
     // MARK: - Live sessions per project
 
     fn is_badged(state: Option<AgentDisplayState>) -> bool {
@@ -524,6 +567,50 @@ mod tests {
         s.vault_path = None;
         assert!(s.begin_scan().is_none());
         assert!(s.projects().is_empty());
+    }
+
+    /// A tab is named for its session's row once the session is filed, never
+    /// before, and wears its project's color wherever it was started.
+    #[test]
+    fn a_tab_wears_its_projects_name_and_color_once_filed() {
+        let t = TempDir::new("svc-tabs");
+        project(t.path(), "Loupe", &["/w/loupe"]);
+        let mut s = service(t.path());
+        assert_eq!(s.tab_project(Some("s1"), "/w/loupe"), None, "not filed yet");
+        assert_eq!(s.tab_project(None, ""), Some("General".into()), "no folder at all");
+        s.prime_resolution(&["/w/loupe".into(), "/elsewhere".into()]);
+        let loupe = pane_color::color("loupe").hex();
+        assert_eq!(s.tab_project(Some("s1"), "/w/loupe"), Some("Loupe".into()));
+        assert_eq!(s.tab_color(Some("s1"), "/w/loupe"), Some(loupe.clone()));
+        assert_eq!(s.tab_project(Some("s2"), "/elsewhere"), Some("General".into()));
+        assert_eq!(s.tab_color(Some("s2"), "/elsewhere"), None);
+        // Filed by a claim: the project's name and color, not the folder's.
+        s.session_folder_cache.insert("s2".into(), Some("Loupe".into()));
+        s.session_folder_cache.insert("s1".into(), None);
+        assert_eq!(s.tab_project(Some("s2"), "/elsewhere"), Some("Loupe".into()));
+        assert_eq!(s.tab_color(Some("s2"), "/elsewhere"), Some(loupe));
+        assert_eq!(s.tab_project(Some("s1"), "/w/loupe"), Some("General".into()));
+        assert_eq!(s.tab_color(Some("s1"), "/w/loupe"), None);
+    }
+
+    /// Beyond Swift, whose service starts in place: a second start scanned
+    /// apart keeps the caches and generation when it claims the same, and
+    /// moves the generation on when it does not.
+    #[test]
+    fn a_start_taken_over_moves_the_generation_on() {
+        let t = TempDir::new("svc-take");
+        project(t.path(), "Loupe", &["/w/loupe"]);
+        let mut s = VaultProjectService::new(no_repo());
+        s.take_start(service(t.path()));
+        assert_eq!((s.filing_generation(), s.projects().len()), (1, 1));
+        s.prime_resolution(&["/w/loupe".into()]);
+        s.take_start(service(t.path()));
+        assert_eq!((s.filing_generation(), s.folder_name("/w/loupe")), (1, Some("Loupe".into())));
+        project(t.path(), "Other", &["/w/other"]);
+        s.take_start(service(t.path()));
+        assert_eq!((s.filing_generation(), s.folder_name("/w/loupe")), (2, None));
+        s.take_start(VaultProjectService::new(no_repo()));
+        assert!(s.projects().is_empty() && s.vault_path().is_none());
     }
 
     #[test]

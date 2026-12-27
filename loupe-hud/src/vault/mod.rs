@@ -25,6 +25,7 @@ pub mod pane_color;
 pub mod project;
 pub mod resolver;
 pub mod service;
+pub mod tab_filing;
 pub mod tree;
 
 /// ICU's `\s` (NSRegularExpression): the White_Space property, which is

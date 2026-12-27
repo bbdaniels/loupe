@@ -78,9 +78,17 @@ pub struct LiveSessionLine {
     /// The session's directory, which names its pane's color; None when it
     /// has none.
     pub cwd: Option<String>,
+    /// Its tab's number in the tab bar, from 1; None with no tab here.
+    pub tab_number: Option<i64>,
 }
 
 impl LiveSessionLine {
+    /// `LiveSessionLine.byTab`: `lines` with those in a tab first, in the
+    /// tab bar's order, then the rest in the order given.
+    pub fn by_tab(lines: &[Self]) -> Vec<Self> {
+        project_tree::tab_ordered(lines, |l| l.tab_number)
+    }
+
     /// `LiveSessionLine(_:now:)` (VaultTabView.swift): the name is the
     /// session's title, the one History shows; a placeholder such as
     /// "personal-8c" (a tmux session name) shows only until a title is
@@ -108,14 +116,15 @@ impl LiveSessionLine {
             light: a.light(now),
             has_window: a.has_window(),
             cwd: Some(a.cwd.clone()),
+            tab_number: a.tab_number,
         }
     }
 
-    /// `LiveSessionLine.lines`: the lines of these sessions in their order,
-    /// those with no tab last.
+    /// `LiveSessionLine.lines`: the lines of these sessions in their tabs'
+    /// order, those with no tab last.
     pub fn lines(sessions: &[&AgentSession], now: f64) -> Vec<Self> {
         let lines: Vec<Self> = sessions.iter().map(|a| Self::of(a, now)).collect();
-        tabbed_first(&lines, |l| l.light.clone())
+        tabbed_first(&Self::by_tab(&lines), |l| l.light.clone())
     }
 }
 
@@ -208,6 +217,12 @@ impl Node {
         self.children.iter().fold(activity(&self.project), |acc, c| acc.max(activity(c)))
     }
 
+    /// The lowest tab number among the family's sessions, by folder name;
+    /// None when none of them is in a tab here.
+    pub fn first_tab(&self, tabs: &dyn Fn(&str) -> Option<i64>) -> Option<i64> {
+        self.folder_names().iter().filter_map(|n| tabs(n)).min()
+    }
+
     /// The parent or any child has an overdue task.
     pub fn has_overdue(&self, now: f64) -> bool {
         self.project.is_overdue(now) || self.children.iter().any(|c| c.is_overdue(now))
@@ -225,6 +240,7 @@ impl Node {
 pub mod project_tree {
     use super::*;
     use std::cmp::Ordering;
+    use std::collections::BTreeSet;
 
     /// Build the tree. A project is a child when its `parent:` is the exact
     /// folder name of another scanned project that declares no `parent:` of
@@ -258,10 +274,48 @@ pub mod project_tree {
             .collect()
     }
 
-    /// Order top-level rows: a family with a session waiting on the user
-    /// first, then a family with an overdue task, then most recent family
-    /// activity first. Swift's sort is not stable; this one is.
+    /// The last of `items` (already in tab order) whose tab number comes
+    /// before `tab`: the row a tabbed row outside the list stands after.
+    /// None when `tab` is None or nothing comes before it.
+    pub fn last_before<T>(tab: Option<i64>, items: &[T], of: impl Fn(&T) -> Option<i64>) -> Option<&T> {
+        let tab = tab?;
+        items.iter().rev().find(|i| of(i).is_some_and(|n| n < tab))
+    }
+
+    /// `items` with those in a tab first, in the tab bar's order, then the
+    /// rest in the order given: the one rule that puts sessions, children
+    /// and families in the order of their tab numbers.
+    pub fn tab_ordered<T: Clone>(items: &[T], tab: impl Fn(&T) -> Option<i64>) -> Vec<T> {
+        let mut out = items.to_vec();
+        out.sort_by_key(|i| tab(i).map_or((1, 0), |n| (0, n)));
+        out
+    }
+
+    /// Whether a family's sessions and children are listed: Ben's own choice
+    /// when he has made one (`opened`, `folded`), else listed while the
+    /// family has a live session and folded away when it has none.
+    pub fn is_open(family: &str, opened: &BTreeSet<String>, folded: &BTreeSet<String>, has_sessions: bool) -> bool {
+        opened.contains(family) || (!folded.contains(family) && has_sessions)
+    }
+
+    /// Order top-level rows within one recency section: families with a
+    /// session in a tab first, by their lowest tab number (`first_tab`), so
+    /// the numbers read down the panel as they read across the tab bar.
+    /// Among the rest, a family with a session waiting on the user first,
+    /// then a family with an overdue task, then most recent family activity
+    /// first.
     pub fn ordered(
+        nodes: &[Node],
+        live: &HashMap<String, LiveSessionCounts>,
+        activity: &dyn Fn(&VaultProject) -> f64,
+        now: f64,
+        first_tab: &dyn Fn(&Node) -> Option<i64>,
+    ) -> Vec<Node> {
+        tab_ordered(&by_need(nodes, live, activity, now), first_tab)
+    }
+
+    /// Swift's sort is not stable; this one is.
+    fn by_need(
         nodes: &[Node],
         live: &HashMap<String, LiveSessionCounts>,
         activity: &dyn Fn(&VaultProject) -> f64,
@@ -499,12 +553,12 @@ mod tests {
         let names = |nodes: Vec<Node>| -> Vec<String> { nodes.into_iter().map(|n| n.project.name).collect() };
         // Personal's own activity is the oldest; its child makes it the newest.
         let a = activity_of(&[("Cayda", day(8.0)), ("Personal", day(1.0)), ("Investing", day(9.0)), ("Mumbai", day(5.0))]);
-        assert_eq!(names(ordered(&tree, &HashMap::new(), &a, NOW)), ["Personal", "Cayda", "Mumbai"]);
+        assert_eq!(names(ordered(&tree, &HashMap::new(), &a, NOW, &|_| None)), ["Personal", "Cayda", "Mumbai"]);
         // A session waiting on the user in a child floats the whole family.
         let stale = activity_of(&[("Cayda", day(8.0)), ("Personal", day(1.0)), ("Investing", day(2.0)), ("Mumbai", day(5.0))]);
         let live: HashMap<String, LiveSessionCounts> = [("Investing".to_string(), counts(0, 1, 0))].into_iter().collect();
-        assert_eq!(names(ordered(&tree, &live, &stale, NOW)), ["Personal", "Cayda", "Mumbai"]);
-        assert_eq!(names(ordered(&tree, &HashMap::new(), &stale, NOW)), ["Cayda", "Mumbai", "Personal"]);
+        assert_eq!(names(ordered(&tree, &live, &stale, NOW, &|_| None)), ["Personal", "Cayda", "Mumbai"]);
+        assert_eq!(names(ordered(&tree, &HashMap::new(), &stale, NOW, &|_| None)), ["Cayda", "Mumbai", "Personal"]);
     }
 
     #[test]
@@ -524,7 +578,7 @@ mod tests {
             ("Waiting", day(0.0)),
         ]);
         let live: HashMap<String, LiveSessionCounts> = [("Waiting".to_string(), counts(0, 1, 0))].into_iter().collect();
-        let names: Vec<String> = ordered(&tree, &live, &a, now).into_iter().map(|n| n.project.name).collect();
+        let names: Vec<String> = ordered(&tree, &live, &a, now, &|_| None).into_iter().map(|n| n.project.name).collect();
         assert_eq!(names, ["Waiting", "Personal", "Cayda", "Mumbai"]);
     }
 
@@ -570,6 +624,58 @@ mod tests {
         assert_eq!(placed, projects.len(), "every scanned project appears exactly once");
     }
 
+    // The dropdown
+
+    /// A family is listed while it has a live session and folded when it
+    /// has none, until Ben chooses for it; then his choice holds.
+    #[test]
+    fn a_family_is_open_while_it_has_sessions_unless_ben_chose() {
+        let set = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<_>>();
+        assert!(is_open("A", &set(&[]), &set(&[]), true));
+        assert!(!is_open("A", &set(&[]), &set(&[]), false));
+        assert!(!is_open("A", &set(&[]), &set(&["A"]), true));
+        assert!(is_open("A", &set(&["A"]), &set(&[]), false));
+        assert!(is_open("A", &set(&[]), &set(&["B"]), true));
+    }
+
+    /// Whatever is in a tab comes first, in the tab bar's order; the rest
+    /// keep the order they came in.
+    #[test]
+    fn tab_order_puts_tabbed_first_by_number() {
+        let tabs = HashMap::from([("a", 3), ("c", 1), ("e", 3)]);
+        assert_eq!(tab_ordered(&["a", "b", "c", "d", "e"], |i| tabs.get(i).copied()), ["c", "a", "e", "b", "d"]);
+        assert_eq!(tab_ordered(&["b", "d"], |i| tabs.get(i).copied()), ["b", "d"]);
+    }
+
+    /// A family with a session in a tab sorts by its lowest tab number, its
+    /// children's included, ahead of a family waiting on Ben with none.
+    #[test]
+    fn families_read_down_the_panel_in_tab_order() {
+        let nodes = build(&[
+            project("Cayda", None),
+            project("Personal", None),
+            project("Investing", Some("Personal")),
+            project("Mumbai", None),
+        ]);
+        let a = activity_of(&[("Cayda", day(8.0)), ("Personal", day(1.0)), ("Investing", day(2.0)), ("Mumbai", day(5.0))]);
+        let tabs = |n: &str| HashMap::from([("Cayda", 3), ("Investing", 1)]).get(n).copied();
+        let live = HashMap::from([("Mumbai".to_string(), counts(0, 1, 0))]);
+        assert_eq!(nodes.iter().find(|n| n.project.name == "Personal").unwrap().first_tab(&tabs), Some(1));
+        let out = ordered(&nodes, &live, &a, NOW, &|n| n.first_tab(&tabs));
+        assert_eq!(out.iter().map(|n| n.project.name.as_str()).collect::<Vec<_>>(), ["Personal", "Cayda", "Mumbai"]);
+    }
+
+    #[test]
+    fn a_row_outside_the_list_stands_after_the_last_earlier_tab() {
+        // 0 stands for a row with no tab.
+        let rows = [1, 3, 6, 0];
+        let tab = |n: &i64| (*n != 0).then_some(*n);
+        assert_eq!(last_before(Some(4), &rows, tab), Some(&3));
+        assert_eq!(last_before(Some(9), &rows, tab), Some(&6));
+        assert_eq!(last_before(Some(1), &rows, tab), None);
+        assert_eq!(last_before(None, &rows, tab), None);
+    }
+
     // LiveSessionLine(_:now:) and lines (VaultTabView.swift)
 
     #[test]
@@ -612,7 +718,18 @@ mod tests {
             light,
             has_window: false,
             cwd: None,
+            tab_number: None,
         }
+    }
+
+    /// A project's lines follow the tab bar: tabbed sessions by their tab's
+    /// number, then those with no tab in the order given.
+    #[test]
+    fn lines_follow_the_tab_bar() {
+        let tabbed = |id: &str, n: i64| LiveSessionLine { tab_number: Some(n), ..line(id, id, "iMac", Light::Running) };
+        let c = line("c", "C", "iMac", Light::NoTab);
+        let out = LiveSessionLine::by_tab(&[tabbed("a", 3), c, tabbed("b", 1), tabbed("d", 2)]);
+        assert_eq!(out.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["b", "d", "a", "c"]);
     }
 
     #[test]

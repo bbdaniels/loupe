@@ -24,7 +24,7 @@
 //! the slice's report): the section toggle animation and the sheet's
 //! presentation. `hudTip` is [`super::hud_tip`]'s chip; `.help` stays
 //! AppKit's tool tip. The hover looks (the
-//! dot's ×, the launch button, the line washes and a lost line's ×) are
+//! light's ×, the launch button, the line washes and a lost line's ×) are
 //! tracking areas whose looks the model decides; a rebuild restores the
 //! looks under a still pointer, as SwiftUI's state survives a republish.
 
@@ -39,11 +39,11 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, AllocAnyThread, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAccessibility, NSBackingStoreType, NSBox, NSButton, NSClickGestureRecognizer, NSColor, NSControlTextEditingDelegate,
-    NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightRegular, NSFontWeightSemibold,
+    NSAccessibility, NSAccessibilityButtonRole, NSBackingStoreType, NSBox, NSButton, NSClickGestureRecognizer, NSColor, NSControlTextEditingDelegate,
+    NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightBold, NSFontWeightRegular, NSFontWeightSemibold,
     NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute,
     NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSPopUpButton, NSStackView, NSStackViewDistribution,
-    NSEvent, NSStrikethroughStyleAttributeName, NSTextField, NSTextFieldDelegate, NSTrackingArea,
+    NSAttributedStringNSStringDrawing, NSEvent, NSStrikethroughStyleAttributeName, NSTextField, NSTextFieldDelegate, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
@@ -64,15 +64,16 @@ use crate::procs::host_procs::StrayTree;
 use crate::projects::actions::{self, ProjectEffects, Startup, Submit};
 use crate::projects::filing;
 use crate::projects::model::{
-    self, DueChipModel, GeneralModel, LaunchModel, LineFrame, LostLineModel, Paint, PaneLook, ProjectRowModel,
-    SectionModel, SessionLineModel, TabInputs, TabModel, AGE_PAINT, BAR_SYMBOL_PAINT, CHEVRON_PAINT, CONTROL_PAINT,
-    COUNT_FILL, COUNT_PAINT, SECTION_TITLE_PAINT,
+    self, DueChipModel, FoldModel, GeneralModel, LaunchModel, LineFrame, LostLineModel, Paint, PaneLook, ProjectRowModel,
+    SectionModel, SessionLineModel, TabInputs, TabModel, AGE_PAINT, BAR_SYMBOL_PAINT, CHEVRON_PAINT,
+    BUBBLE_INK_PAINT, COUNT_FILL, COUNT_PAINT, FOLD_PAINT, SECTION_TITLE_PAINT, STOP_MARK_PAINT,
 };
 use crate::projects::*;
 use crate::sessions::agent::AgentSession;
 use crate::sessions::refresh::SessionHistory;
 use crate::terminal::agents::AgentsService;
 use crate::terminal::Workspace;
+use crate::vault::access::Defaults;
 use crate::vault::service::VaultProjectService;
 use crate::vault::tree::LiveSessionLine;
 
@@ -115,6 +116,10 @@ fn rgb_color(rgb: crate::vault::pane_color::Rgb) -> Retained<NSColor> {
 
 fn semibold() -> NSFontWeight {
     unsafe { NSFontWeightSemibold }
+}
+
+fn bold() -> NSFontWeight {
+    unsafe { NSFontWeightBold }
 }
 
 fn regular() -> NSFontWeight {
@@ -205,12 +210,24 @@ fn dot(mtm: MainThreadMarker, color: &NSColor, size: f64, width: f64, height: f6
     pin_size(&holder, NSSize::new(width, height));
     let b = custom_box(mtm, Tint::Clear, None, 0.0, size / 2.0);
     b.setFillColor(color);
-    b.setTranslatesAutoresizingMaskIntoConstraints(false);
     pin_size(&b, NSSize::new(size, size));
-    holder.addSubview(&b);
-    b.centerXAnchor().constraintEqualToAnchor(&holder.centerXAnchor()).setActive(true);
-    b.centerYAnchor().constraintEqualToAnchor(&holder.centerYAnchor()).setActive(true);
+    center(&holder, &b);
     holder
+}
+
+/// `view` centered in `holder`.
+fn center(holder: &NSView, view: &NSView) {
+    view.setTranslatesAutoresizingMaskIntoConstraints(false);
+    holder.addSubview(view);
+    view.centerXAnchor().constraintEqualToAnchor(&holder.centerXAnchor()).setActive(true);
+    view.centerYAnchor().constraintEqualToAnchor(&holder.centerYAnchor()).setActive(true);
+}
+
+/// A view that is a button to VoiceOver, named `label`.
+fn as_button(view: &NSView, label: &str) {
+    view.setAccessibilityElement(true);
+    view.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
+    view.setAccessibilityLabel(Some(&NSString::from_str(label)));
 }
 
 fn click(mtm: MainThreadMarker, target: &ProjectsTarget, view: &NSView) {
@@ -238,6 +255,8 @@ pub struct ProjectsDeps {
 #[derive(Clone, Debug)]
 enum Click {
     Section(String),
+    /// A first-level project's fold, and whether it is shown open.
+    Fold(String, bool),
     Light(usize),
     Stop(usize),
     Open(usize),
@@ -246,8 +265,9 @@ enum Click {
 /// What the pointer changes on a view (SwiftUI's `onHover` states).
 #[derive(Clone, Debug)]
 enum Hover {
-    /// A session line's stop control: the dot, or the × while the pointer
-    /// is on it and the session can be stopped (`dotHovering`).
+    /// A session line's stop control: the dot (or, in a bubble, the tab's
+    /// number), or the × while the pointer is on it and the session can be
+    /// stopped (`dotHovering`).
     Stop { dot: Retained<NSView>, mark: Retained<NSView>, enabled: bool },
     /// A session or lost tree line (`hovering`): the panel darkened or the
     /// plain line washed, and a lost line's × brightened.
@@ -257,12 +277,10 @@ enum Hover {
     Launch { button: Retained<NSButton>, launched: bool },
 }
 
-/// A drawn row: its sessions' folders (None for General), its launch and
-/// its manuscript.
+/// A drawn row: its sessions' folders (None for General) and its launch.
 struct RowEntry {
     folders: Option<Vec<String>>,
     launch: Option<LaunchModel>,
-    manuscript: Option<String>,
 }
 
 /// What the last rebuild's tags and clicks index.
@@ -378,6 +396,15 @@ define_class!(
                     model::toggle_section(&mut self.ivars().collapsed.borrow_mut(), &title);
                     self.refresh(true);
                 }
+                Some(Click::Fold(family, open)) => {
+                    let mut d = UserDefaults::standard();
+                    let mut opened = model::families(d.string(OPEN_FAMILIES_KEY).as_deref());
+                    let mut folded = model::families(d.string(FOLDED_FAMILIES_KEY).as_deref());
+                    model::toggle_family(&mut opened, &mut folded, &family, open);
+                    d.set_string(OPEN_FAMILIES_KEY, &model::families_text(&opened));
+                    d.set_string(FOLDED_FAMILIES_KEY, &model::families_text(&folded));
+                    self.refresh(true);
+                }
                 Some(Click::Light(row)) => self.focus(row),
                 Some(Click::Stop(line)) => self.stop_line(line),
                 Some(Click::Open(line)) => self.open_line(line),
@@ -429,14 +456,6 @@ define_class!(
         fn launch_on(&self, sender: &NSMenuItem) {
             let tag = sender.tag() as usize;
             self.launch(tag / 2, tag % 2 == 1);
-        }
-
-        #[unsafe(method(manuscriptorClicked:))]
-        fn manuscriptor_clicked(&self, sender: &NSButton) {
-            let dir = self.ivars().tables.borrow().rows.get(sender.tag() as usize).and_then(|r| r.manuscript.clone());
-            if let (Some(dir), Some(deps)) = (dir, self.ivars().deps.clone()) {
-                deps.fx.open_in_manuscriptor(&dir);
-            }
         }
 
         #[unsafe(method(lostStop:))]
@@ -561,6 +580,9 @@ impl ProjectsTarget {
         }
 
         model::prune_stopping(&mut self.ivars().stopping.borrow_mut(), &agents, &lost_trees);
+        let defaults = UserDefaults::standard();
+        let opened = model::families(defaults.string(OPEN_FAMILIES_KEY).as_deref());
+        let folded = model::families(defaults.string(FOLDED_FAMILIES_KEY).as_deref());
         let built = {
             let search = self.ivars().search.borrow();
             let collapsed = self.ivars().collapsed.borrow();
@@ -572,6 +594,8 @@ impl ProjectsTarget {
                 lost_trees: &lost_trees,
                 search: &search,
                 collapsed: &collapsed,
+                opened: &opened,
+                folded: &folded,
                 today: self.ivars().today.get(),
                 now: crate::vault::now(),
                 folder_latest: &folder_latest,
@@ -618,7 +642,7 @@ impl ProjectsTarget {
                     // then swapped in.
                     let mut fresh = VaultProjectService::shared_locator();
                     fresh.start(Some(path.clone()));
-                    *projects.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+                    projects.lock().unwrap_or_else(|e| e.into_inner()).take_start(fresh);
                     let vault = path.to_string_lossy().into_owned();
                     main_thread::post(Box::new(move || super::shell::watch_vault(&vault)));
                 }
@@ -645,8 +669,8 @@ impl ProjectsTarget {
         }
         if let Some(deps) = self.ivars().deps.as_ref() {
             if let Some(a) = &deps.agents {
-                a.on_change(Arc::new(changed));
-                a.open_wait().on_change(Arc::new(changed));
+                a.on_change(Arc::new(redraw));
+                a.open_wait().on_change(Arc::new(redraw));
             }
             // The history's `changed` hook calls [`changed`] (the shell's
             // `connect_session_history`), since a hook is set at its making.
@@ -787,16 +811,19 @@ impl ProjectsTarget {
     /// The list's views, top to bottom, with their clicks recorded.
     fn views(&self, mtm: MainThreadMarker, m: &TabModel) -> Vec<Retained<NSView>> {
         let mut out = vec![];
-        if let Some(g) = &m.general {
+        if let (Some(g), None) = (&m.general, m.general_after) {
             out.push(self.general_row(mtm, g));
         }
         if let Some(text) = m.empty_text {
             out.push(empty_text(mtm, text));
         }
-        for s in &m.sections {
+        for (i, s) in m.sections.iter().enumerate() {
             out.push(self.section_header(mtm, s));
-            for r in &s.rows {
+            for (j, r) in s.rows.iter().enumerate() {
                 out.push(self.project_row(mtm, r));
+                if let (Some(g), 0, true) = (&m.general, i, m.general_after == Some(j + 1)) {
+                    out.push(self.general_row(mtm, g));
+                }
             }
         }
         out
@@ -871,7 +898,7 @@ impl ProjectsTarget {
     /// `GeneralRowView`.
     fn general_row(&self, mtm: MainThreadMarker, g: &GeneralModel) -> Retained<NSView> {
         let k = scale();
-        let row = self.push_row(RowEntry { folders: None, launch: None, manuscript: None });
+        let row = self.push_row(RowEntry { folders: None, launch: None });
         let col = stack(mtm, true, 0.0);
         col.setAlignment(NSLayoutAttribute::Width);
         let head = row_stack(mtm, ROW_SPACING);
@@ -903,13 +930,15 @@ impl ProjectsTarget {
         let row = self.push_row(RowEntry {
             folders: Some(r.badge_folders.clone()),
             launch: Some(r.launch.clone()),
-            manuscript: r.manuscript_dir.clone(),
         });
         let col = stack(mtm, true, 0.0);
         col.setAlignment(NSLayoutAttribute::Width);
         let head = row_stack(mtm, ROW_SPACING);
         head.setEdgeInsets(NSEdgeInsets { top: r.vertical, left: r.leading, bottom: r.vertical, right: 0.0 });
         add(&head, &name_text(mtm, &r.name, ROW_NAME_SIZE * k, if r.semibold { semibold() } else { regular() }));
+        if let Some(f) = &r.fold {
+            add(&head, &self.fold(mtm, &r.name, f, k));
+        }
         if let Some(light) = &r.light {
             add(&head, &self.header_light(mtm, light, r.light_tip, row));
         }
@@ -917,20 +946,6 @@ impl ProjectsTarget {
             add(&head, &due_chip(mtm, due, k));
         }
         add(&head, &spacer(mtm));
-        if r.manuscript_dir.is_some() {
-            let b = symbol_button(
-                mtm,
-                SYMBOL_MANUSCRIPTOR,
-                CONTROL_SYMBOL_SIZE * k,
-                regular(),
-                &paint(CONTROL_PAINT),
-                self.any(),
-                sel!(manuscriptorClicked:),
-                row as isize,
-            );
-            tip(&b, MANUSCRIPTOR_TIP);
-            add(&head, &b);
-        }
         if let Some(age) = &r.age {
             add(&head, &label(mtm, age, &code(AGE_SIZE * k, crate::header::scale::Weight::Regular), &paint(AGE_PAINT)));
         }
@@ -943,6 +958,24 @@ impl ProjectsTarget {
             add(&col, &self.lost_line(mtm, l));
         }
         as_view(&col)
+    }
+
+    /// `ProjectRowView.Fold`'s control: the count of the sessions folded
+    /// away, then the chevron, one click for both.
+    fn fold(&self, mtm: MainThreadMarker, family: &str, f: &FoldModel, k: f64) -> Retained<NSView> {
+        let s = stack(mtm, false, FOLD_SPACING);
+        s.setEdgeInsets(NSEdgeInsets { top: FOLD_PAD_V, left: FOLD_PAD_H, bottom: FOLD_PAD_V, right: FOLD_PAD_H });
+        let color = paint(FOLD_PAINT);
+        if let Some(n) = f.count {
+            add(&s, &label(mtm, &n.to_string(), &system(FOLD_COUNT_SIZE * k, semibold()), &color));
+        }
+        add(&s, &symbol_view(mtm, f.chevron, FOLD_CHEVRON_SIZE * k, semibold(), &color));
+        // At its own width: the row's spacer takes the slack.
+        s.setContentHuggingPriority_forOrientation(750.0, NSLayoutConstraintOrientation::Horizontal);
+        super::hud_tip::hud_tip(mtm, &s, f.tip);
+        as_button(&s, &f.label);
+        self.record(&s, Click::Fold(family.to_string(), f.open));
+        as_view(&s)
     }
 
     /// `magicLaunchButton`: a click starts on the iMac; the right-click
@@ -971,8 +1004,9 @@ impl ProjectsTarget {
         b
     }
 
-    /// `SessionLineView`: the stop dot, then the name, the clock while it
-    /// waits to open, and the machine, as one click.
+    /// `SessionLineView`: the name, the clock while it waits to open, and
+    /// the machine, as one click; and outside it, in the space to its left,
+    /// the light, which is the stop control.
     fn session_line(&self, mtm: MainThreadMarker, l: &SessionLineModel, row: usize) -> Retained<NSView> {
         let k = scale();
         let index = {
@@ -981,25 +1015,6 @@ impl ProjectsTarget {
             t.lines.len() - 1
         };
         let on_panel = l.pane.is_some();
-        let line_row = row_stack(mtm, LINE_SPACING);
-        // The stop control: the dot, and the × in its place while the
-        // pointer is on it (`showsClose`).
-        let stop = dot(mtm, &paint(l.dot), LINE_DOT, STOP_FRAME_W, STOP_FRAME_H);
-        let mark = symbol_view(mtm, SYMBOL_STOP, LINE_STOP_SIZE * k, semibold(), &paint(model::stop_mark_paint(on_panel)));
-        mark.setTranslatesAutoresizingMaskIntoConstraints(false);
-        mark.setHidden(true);
-        stop.addSubview(&mark);
-        mark.centerXAnchor().constraintEqualToAnchor(&stop.centerXAnchor()).setActive(true);
-        mark.centerYAnchor().constraintEqualToAnchor(&stop.centerYAnchor()).setActive(true);
-        let dot_box = stop.subviews().firstObject().expect("the dot");
-        tip(&stop, STOP_SESSION);
-        // VoiceOver never hovers: named for its action, dot or ×.
-        stop.setAccessibilityLabel(Some(&NSString::from_str(STOP_SESSION)));
-        if l.stop_enabled {
-            self.record(&stop, Click::Stop(index));
-        }
-        self.track(&stop, Hover::Stop { dot: dot_box, mark: as_view(&mark), enabled: l.stop_enabled });
-        add(&line_row, &stop);
         let open = row_stack(mtm, LINE_SPACING);
         let font = system(LINE_NAME_SIZE * k, regular());
         let name = line(mtm, &l.name, &font, &paint(l.name_paint));
@@ -1014,10 +1029,54 @@ impl ProjectsTarget {
         add(&open, &label(mtm, &l.machine, &code(LINE_META_SIZE * k, crate::header::scale::Weight::Regular), &paint(l.meta_paint)));
         tip(&open, l.tip);
         self.record(&open, Click::Open(index));
-        add(&line_row, &open);
-        let (v, fill) = pane_line(mtm, &line_row, &l.frame, l.pane.as_ref());
+        let (v, fill) = pane_line(mtm, &open, &l.frame, l.pane.as_ref());
+        // The light over the line's left inset, its own size and no part of
+        // the line's: its trailing edge short of the line, on the line's
+        // middle.
+        let stop = self.stop_light(mtm, l, index, k);
+        stop.setTranslatesAutoresizingMaskIntoConstraints(false);
+        v.addSubview(&stop);
+        let (trailing, down) = model::light_place(&l.frame, on_panel);
+        stop.trailingAnchor().constraintEqualToAnchor_constant(&v.leadingAnchor(), trailing).setActive(true);
+        stop.centerYAnchor().constraintEqualToAnchor_constant(&v.centerYAnchor(), down).setActive(true);
         self.track(&v, Hover::Line { fill, pane: l.pane, lost_stop: None });
         v
+    }
+
+    /// The light: a bubble in the light's color with the tab's number in
+    /// white, or a dot with no tab here. Under the pointer the × takes the
+    /// number's or the dot's place (`showsClose`).
+    fn stop_light(&self, mtm: MainThreadMarker, l: &SessionLineModel, index: usize, k: f64) -> Retained<NSView> {
+        let side = BUBBLE_SIDE * k;
+        let (stop, shown, mark) = match l.tab_number {
+            Some(n) => {
+                let (text, font, ink) = (n.to_string(), system(BUBBLE_NUMBER_SIZE * k, bold()), paint(BUBBLE_INK_PAINT));
+                let number = label(mtm, &text, &font, &ink);
+                let size = NSSize::new(model::bubble_width(styled(&text, &ink, &font, false).size().width, k), side);
+                let stop = NSView::new(mtm);
+                pin_size(&stop, size);
+                let bubble = custom_box(mtm, Tint::Clear, None, 0.0, side / 2.0);
+                bubble.setFillColor(&paint(l.dot));
+                pin_size(&bubble, size);
+                center(&stop, &bubble);
+                center(&stop, &number);
+                (stop, as_view(&number), symbol_view(mtm, SYMBOL_STOP, BUBBLE_STOP_SIZE * k, bold(), &paint(BUBBLE_INK_PAINT)))
+            }
+            None => {
+                let stop = dot(mtm, &paint(l.dot), LIGHT_DOT, side, side);
+                let shown = stop.subviews().firstObject().expect("the dot");
+                (stop, shown, symbol_view(mtm, SYMBOL_STOP, LINE_STOP_SIZE * k, semibold(), &paint(STOP_MARK_PAINT)))
+            }
+        };
+        mark.setHidden(true);
+        center(&stop, &mark);
+        tip(&stop, STOP_SESSION);
+        as_button(&stop, &l.stop_label);
+        if l.stop_enabled {
+            self.record(&stop, Click::Stop(index));
+        }
+        self.track(&stop, Hover::Stop { dot: shown, mark: as_view(&mark), enabled: l.stop_enabled });
+        stop
     }
 
     /// `LostTreeLineView`.
@@ -1029,12 +1088,12 @@ impl ProjectsTarget {
             t.lost.len() - 1
         };
         let r = row_stack(mtm, LINE_SPACING);
-        add(&r, &dot(mtm, &paint(l.dot), LINE_DOT, LOST_DOT_FRAME, LINE_DOT));
+        add(&r, &dot(mtm, &paint(l.dot), LOST_DOT, LOST_DOT_FRAME, LOST_DOT));
         add(&r, &line(mtm, &l.command, &code(LOST_COMMAND_SIZE * k, crate::header::scale::Weight::Regular), &paint(l.command_paint)));
         add(&r, &spacer_min(mtm, LINE_SPACER_MIN));
         add(&r, &label(mtm, &l.meta, &code(LINE_META_SIZE * k, crate::header::scale::Weight::Regular), &paint(l.meta_paint)));
         let b = symbol_button(mtm, SYMBOL_STOP, LINE_STOP_SIZE * k, semibold(), &paint(l.stop_paint), self.any(), sel!(lostStop:), index as isize);
-        b.widthAnchor().constraintEqualToConstant(STOP_FRAME_W).setActive(true);
+        b.widthAnchor().constraintEqualToConstant(LOST_STOP_FRAME).setActive(true);
         b.setEnabled(!l.stopping);
         tip(&b, STOP_TREE_TIP);
         add(&r, &b);
@@ -1386,8 +1445,15 @@ pub fn projects_view(mtm: MainThreadMarker, deps: ProjectsDeps) -> Retained<NSVi
     view
 }
 
-/// Something the tab shows changed (any thread): it reads again.
+/// The vault's projects or the history changed (any thread): the live
+/// sessions are filed again if need be, and the tab reads again.
 pub fn changed() {
+    super::shell::file_tabs();
+    redraw();
+}
+
+/// Something the tab shows changed (any thread): it reads again.
+fn redraw() {
     main_thread::post(Box::new(|| {
         with_projects(|t| t.refresh(false));
     }));
@@ -1426,6 +1492,7 @@ fn sample_model(now: f64) -> TabModel {
         light,
         has_window,
         cwd: cwd.map(String::from),
+        tab_number: has_window.then_some(12),
     };
     let none = BTreeSet::new();
     let tree = StrayTree {
@@ -1455,7 +1522,7 @@ fn sample_model(now: f64) -> TabModel {
         light: Some(Light::Attention),
         light_tip: Some(model::header_light_tip(&Light::Attention)),
         due: Some(model::due_chip(&crate::vault::active_tasks::NextDue { title: "Send the draft".into(), date: now + 86_400.0 }, now)),
-        manuscript_dir: Some("/sample/Projects/alpha/paper".into()),
+        fold: Some(model::fold("Alpha", true, 1)),
         age: Some(model::relative_age(now - 3.0 * 86_400.0, now)),
         launch: launch("Alpha"),
         badge_folders: vec!["Alpha".into(), "Alpha Child".into()],
@@ -1471,7 +1538,7 @@ fn sample_model(now: f64) -> TabModel {
         light: None,
         light_tip: None,
         due: None,
-        manuscript_dir: None,
+        fold: None,
         age: Some("2w".into()),
         launch: launch("Alpha Child"),
         badge_folders: vec!["Alpha Child".into()],
@@ -1488,6 +1555,7 @@ fn sample_model(now: f64) -> TabModel {
     };
     TabModel {
         general: Some(general),
+        general_after: None,
         empty_text: None,
         sections: vec![SectionModel {
             title: SECTION_TITLES[0],
@@ -1566,6 +1634,10 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         alpha.lost.len(),
         summary(&row)
     ));
+    for f in [alpha.fold.clone().expect("sample fold"), model::fold("Alpha", false, 3)] {
+        let v = target.fold(mtm, "Alpha", &f, 1.0);
+        out.push(format!("projects fold: open={} tip=\"{}\" label=\"{}\" text=\"{}\"", f.open, f.tip, f.label, summary(&v)));
+    }
     let line = target.session_line(mtm, &alpha.lines[0], 0);
     out.push(format!("projects session line: pane={} plate={} text=\"{}\"", alpha.lines[0].pane.is_some(), alpha.lines[0].pane.and_then(|p| p.plate).is_some(), summary(&line)));
     let lost = target.lost_line(mtm, &alpha.lost[0]);

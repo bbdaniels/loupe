@@ -43,13 +43,13 @@ pub fn color(folder: &str) -> Rgb {
     Rgb { r: (r * 255.0) as u8, g: (g * 255.0) as u8, b: (bl * 255.0) as u8 }
 }
 
-/// The color of a session's own pane: from its directory, or its project's
-/// when it has none (None when neither is known).
+/// The color of a session's own pane, which its Projects line is drawn in:
+/// its project's, as the lights file tells `sessions.py`
+/// (`VaultProjectService::tab_color`), or its own directory's when it is
+/// filed under no project or one with no launch directory (None when neither
+/// is known).
 pub fn session(cwd: Option<&str>, project: Option<Rgb>) -> Option<Rgb> {
-    match cwd {
-        Some(c) if !c.is_empty() => Some(color(&folder_of(c))),
-        _ => project,
-    }
+    project.or_else(|| cwd.filter(|c| !c.is_empty()).map(|c| color(&folder_of(c))))
 }
 
 /// Python's `colorsys.hsv_to_rgb`.
@@ -170,12 +170,14 @@ mod tests {
     }
 
     #[test]
-    fn session_color_is_its_own_panes_then_its_projects() {
+    fn session_color_is_its_projects_then_its_own_folders() {
         let personal = color("personal");
-        assert_eq!(session(Some("/home/bbdaniels/Projects/loupe"), Some(personal)).map(|c| c.hex()).as_deref(), Some("#2f6c63"));
-        assert_eq!(session(Some("/Users/bbdaniels/Projects/loupe/"), None).map(|c| c.hex()).as_deref(), Some("#2f6c63"));
+        // Its project colors it, wherever the session started.
+        assert_eq!(session(Some("/home/bbdaniels/Projects/loupe"), Some(personal)), Some(personal));
         assert_eq!(session(None, Some(personal)), Some(personal));
         assert_eq!(session(Some(""), Some(personal)), Some(personal));
+        // No project color: its own directory's, else none.
+        assert_eq!(session(Some("/Users/bbdaniels/Projects/loupe/"), None).map(|c| c.hex()).as_deref(), Some("#2f6c63"));
         assert_eq!(session(None, None), None);
     }
 

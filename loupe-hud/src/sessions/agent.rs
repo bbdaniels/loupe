@@ -212,6 +212,8 @@ pub struct AgentSession {
     pub in_flight_tasks: i64,
     pub is_open: bool,
     pub attached_tab: Option<String>,
+    /// That tab's number in the tab bar, from 1 (`wezterm::tab_numbers`).
+    pub tab_number: Option<i64>,
     pub transcript_mtime: Option<f64>,
     pub worktree_path: Option<String>,
     pub session_id: Option<String>,

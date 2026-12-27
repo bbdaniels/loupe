@@ -1,6 +1,6 @@
 //! `TerminalService`: marking a folder trusted in ~/.claude.json before a
-//! HUD launch, and opening a file in VS Code or a manuscript folder in
-//! Manuscriptor. Ported from helpers/LoupeHUD/Services/TerminalService.swift.
+//! HUD launch, and opening a file in VS Code. Ported from
+//! helpers/LoupeHUD/Services/TerminalService.swift.
 //!
 //! `launchClaudeInProjects` calls `launchClaudeSession`, which is in
 //! HUDContentView.swift (a V slice), so it is ported with it.
@@ -20,7 +20,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub const VSCODE_PATH: &str = "/Applications/Visual Studio Code.app";
-pub const MANUSCRIPTOR_PATH: &str = "/Applications/Manuscriptor.app";
 
 /// `URL.resolvingSymlinksInPath().standardizedFileURL.path`: the real path
 /// when it exists, without a leading "/private" when the path without it
@@ -122,29 +121,19 @@ impl AppOpener for SystemOpener {
     }
 }
 
-/// `openInVSCode` and `openInManuscriptor`: `open -a` the app on the path;
-/// when the app is not there or `open` does not start, the path goes to
-/// `NSWorkspace.open` instead and the answer is false.
-pub fn open_in_app(app: &str, path: &str, opener: &dyn AppOpener, workspace: &dyn Workspace) -> bool {
-    if !opener.app_exists(app) {
+/// `openInVSCode`: `open -a` the app on the path; when the app is not there
+/// or `open` does not start, the path goes to `NSWorkspace.open` instead and
+/// the answer is false.
+pub fn open_in_vscode(path: &str, opener: &dyn AppOpener, workspace: &dyn Workspace) -> bool {
+    if !opener.app_exists(VSCODE_PATH) {
         workspace.open(path);
         return false;
     }
-    if opener.open_with(app, path).is_ok() {
+    if opener.open_with(VSCODE_PATH, path).is_ok() {
         return true;
     }
     workspace.open(path);
     false
-}
-
-pub fn open_in_vscode(path: &str, opener: &dyn AppOpener, workspace: &dyn Workspace) -> bool {
-    open_in_app(VSCODE_PATH, path, opener, workspace)
-}
-
-/// The project's declared `manuscript:` folder (Manuscriptor's root rule
-/// resolves upward only, so it is declared rather than guessed).
-pub fn open_in_manuscriptor(path: &str, opener: &dyn AppOpener, workspace: &dyn Workspace) -> bool {
-    open_in_app(MANUSCRIPTOR_PATH, path, opener, workspace)
 }
 
 #[cfg(test)]
@@ -255,10 +244,10 @@ mod tests {
         assert_eq!(ok.calls.borrow()[0], (VSCODE_PATH.to_string(), "/p/a.md".to_string()));
         assert!(ws.0.lock().unwrap().is_empty());
         let gone = FakeOpener { exists: false, starts: true, calls: RefCell::default() };
-        assert!(!open_in_manuscriptor("/p/paper", &gone, &ws));
+        assert!(!open_in_vscode("/p/paper", &gone, &ws));
         assert!(gone.calls.borrow().is_empty());
         let fails = FakeOpener { exists: true, starts: false, calls: RefCell::default() };
-        assert!(!open_in_manuscriptor("/p/paper", &fails, &ws));
+        assert!(!open_in_vscode("/p/paper", &fails, &ws));
         assert_eq!(*ws.0.lock().unwrap(), vec!["/p/paper".to_string(), "/p/paper".to_string()]);
     }
 }

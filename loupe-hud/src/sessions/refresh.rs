@@ -201,6 +201,16 @@ impl SessionHistory {
         self.lock_state().clone()
     }
 
+    /// `transcriptCwdGeneration` and `transcriptCwdCounts`, without the
+    /// rest of the state.
+    pub fn tally_generation(&self) -> u64 {
+        self.lock_state().tallies.generation
+    }
+
+    pub fn tally_counts(&self) -> HashMap<String, HashMap<String, i64>> {
+        self.lock_state().tallies.counts.clone()
+    }
+
     /// The transcript index the service keeps.
     pub fn index(&self) -> &Arc<TranscriptIndex> {
         &self.index

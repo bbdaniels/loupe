@@ -3,7 +3,8 @@
 //!
 //! The writer is `WezTerm.lightsJSON` and `WezTerm.publishLights` in
 //! helpers/LoupeHUD/Services/WezTermService.swift: a JSON object
-//! `{"at": <seconds since 1970>, "tabs": [{"pane", "tab", "light", "cwd"}]}`,
+//! `{"at": <seconds since 1970>, "tabs": [{"pane", "tab", "light", "cwd",
+//! "project", "color"}]}` (the last two left out while unknown),
 //! keys sorted, rows sorted by pane, written atomically on each change and at
 //! least every 30 seconds, at `~/Library/Caches/Loupe/wezterm-lights.json`.
 //! The light names are `SessionLight.name` (VaultProjectTree.swift). The other
@@ -74,13 +75,20 @@ pub enum DotColor {
     Gray,
 }
 
-/// One row: a WezTerm pane, its tab's title, its light and folder.
+/// One row: a WezTerm pane, its tab's title, its light and folder, and what
+/// the tab wears.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabLight {
     pub pane: u64,
     pub tab: String,
     pub light: Light,
     pub cwd: String,
+    /// The row the panel files the session under, a project's folder or
+    /// "General", which the tab shows as its name; None until it is filed.
+    pub project: Option<String>,
+    /// Its project's color as `#rrggbb`, which the tab and its pane wear;
+    /// None leaves `sessions.py` the color of the session's own folder.
+    pub color: Option<String>,
 }
 
 impl TabLight {
@@ -124,6 +132,8 @@ struct RawRow {
     light: String,
     #[serde(default)]
     cwd: String,
+    project: Option<String>,
+    color: Option<String>,
 }
 
 pub fn parse(json: &str) -> Result<Lights, serde_json::Error> {
@@ -136,6 +146,8 @@ pub fn parse(json: &str) -> Result<Lights, serde_json::Error> {
             tab: r.tab,
             light: Light::from_name(&r.light),
             cwd: r.cwd,
+            project: r.project,
+            color: r.color,
         })
         .collect();
     tabs.sort_by_key(|t| t.pane);
@@ -193,6 +205,7 @@ mod tests {
         assert_eq!(lights.tabs[0].light.color(), DotColor::Gray);
         assert_eq!(lights.tabs[0].cwd, "");
         assert_eq!(lights.tabs[0].tab, "");
+        assert_eq!((&lights.tabs[0].project, &lights.tabs[0].color), (&None, &None));
     }
 
     #[test]

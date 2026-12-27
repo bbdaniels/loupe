@@ -71,6 +71,7 @@ use crate::system::launch::{self, LaunchSteps, TearDown};
 use crate::system::panel::{toggle_action, PanelAction, Rect};
 use crate::terminal::agents::{AgentsDeps, AgentsService};
 use crate::vault::service::VaultProjectService;
+use crate::vault::tab_filing::TabFiling;
 use crate::vault::tree::SessionMenuEntry;
 use crate::terminal::wezterm::{SystemWezTerm, BUNDLE_IDENTIFIER};
 use crate::terminal::SystemPrograms;
@@ -1335,7 +1336,7 @@ impl launch::SetupSteps for AppSetup {
         std::thread::spawn(move || {
             let mut fresh = VaultProjectService::shared_locator();
             fresh.start(path.clone().map(std::path::PathBuf::from));
-            *projects.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+            projects.lock().unwrap_or_else(|e| e.into_inner()).take_start(fresh);
             super::projects::changed();
             if let Some(path) = path {
                 main_thread::post(Box::new(move || watch_vault(&path)));
@@ -1400,7 +1401,8 @@ impl launch::SetupSteps for AppSetup {
                 }),
             },
         );
-        with_shell(|s| s.history = Some(history));
+        with_shell(|s| s.history = Some(history.clone()));
+        name_tabs(history);
     }
 
     /// `Task { await sessionHistoryService.refresh() }`, off the main thread.
@@ -1421,6 +1423,39 @@ impl launch::SetupSteps for AppSetup {
         if let Some(Some(u)) = with_shell(|s| s.usage.clone()) {
             u.unlock_then_reread();
         }
+    }
+}
+
+/// `tabNames`: the filing kept primed for the tabs' names and colors, from
+/// launch on.
+static TAB_FILING: std::sync::OnceLock<Arc<TabFiling>> = std::sync::OnceLock::new();
+
+/// `agentsService.tabProject`, `tabColor` and the filing behind them: each
+/// tab is named for the project the panel files its session under, with the
+/// panel hidden too.
+fn name_tabs(history: Arc<SessionHistory>) {
+    let Some((Some(agents), projects)) = with_shell(|s| (s.agents.clone(), s.projects.clone())) else { return };
+    let roster = Arc::downgrade(&agents);
+    let tallied = history.clone();
+    let filing = TAB_FILING.get_or_init(|| {
+        TabFiling::new(
+            projects,
+            Box::new(move || roster.upgrade().map(|a| a.state().agents).unwrap_or_default()),
+            Box::new(move || tallied.tally_generation()),
+            Box::new(move || history.tally_counts()),
+            &crate::procs::home_dir(),
+        )
+    });
+    agents.set_tab_dresser(Arc::new(|a| filing.dress(a)));
+    agents.on_change(Arc::new(file_tabs));
+    file_tabs();
+}
+
+/// Files the live sessions again when what they are filed against changed
+/// (any thread; nothing before `name_tabs`).
+pub(super) fn file_tabs() {
+    if let Some(f) = TAB_FILING.get() {
+        f.check();
     }
 }
 

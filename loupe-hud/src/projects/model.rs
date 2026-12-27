@@ -53,15 +53,6 @@ pub fn on_pastel(light: &Light) -> Rgb {
     }
 }
 
-/// A line's dot: on a panel the darkened hue, else the system color.
-pub fn dot_paint(light: &Light, on_panel: bool) -> Paint {
-    if on_panel {
-        Paint::Rgb(on_pastel(light), 1.0)
-    } else {
-        Paint::System(light.color(), 1.0)
-    }
-}
-
 /// The fixed colors of the bar, the section headers and the row controls,
 /// as VaultTabView names them.
 pub const BAR_SYMBOL_PAINT: Paint = Paint::Secondary(1.0);
@@ -70,20 +61,32 @@ pub const SECTION_TITLE_PAINT: Paint = Paint::Secondary(0.7);
 pub const COUNT_PAINT: Paint = Paint::Secondary(0.6);
 pub const COUNT_FILL: Paint = Paint::Secondary(0.1);
 pub const AGE_PAINT: Paint = Paint::Secondary(0.5);
-/// The Manuscriptor button and the launch button at rest.
+/// The fold control: the folded count and the chevron.
+pub const FOLD_PAINT: Paint = Paint::Secondary(0.6);
+/// The launch button at rest.
 pub const CONTROL_PAINT: Paint = Paint::Secondary(0.45);
 /// The launch button under the pointer (`launchHovering`).
 pub const CONTROL_HOVER_PAINT: Paint = Paint::Secondary(0.95);
 pub const LAUNCHED_PAINT: Paint = Paint::System(DotColor::Green, 1.0);
-/// The session line's × on a plain line (`.primary.opacity(0.8)`) and on a
-/// panel (the ink).
-pub fn stop_mark_paint(on_panel: bool) -> Paint {
-    if on_panel {
-        Paint::Rgb(INK, 1.0)
-    } else {
-        Paint::Primary(0.8)
-    }
+/// The × in place of a dot (`.primary.opacity(0.8)`), and the number and
+/// the × in a bubble (white).
+pub const STOP_MARK_PAINT: Paint = Paint::Primary(0.8);
+pub const BUBBLE_INK_PAINT: Paint = Paint::Rgb(Rgb { r: 0xff, g: 0xff, b: 0xff }, 1.0);
+
+/// The bubble's width at font scale `k` for a number `text` wide: a circle,
+/// or a capsule once the number needs the room.
+pub fn bubble_width(text: f64, k: f64) -> f64 {
+    (text + 2.0 * BUBBLE_PAD_H).max(BUBBLE_SIDE * k)
 }
+
+/// The light's trailing edge, from its line's left edge
+/// (`max(inset - 2, 0)`), and how far it is moved down from the middle of the
+/// whole line: up half the plate's offset on a panel, onto the panel's own
+/// middle.
+pub fn light_place(frame: &LineFrame, on_panel: bool) -> (f64, f64) {
+    ((frame.leading - LIGHT_GAP).max(0.0), if on_panel { -PLATE_OFFSET / 2.0 } else { 0.0 })
+}
+
 /// The launch button's symbol and color: the check mark in green for
 /// `LAUNCHED_SECONDS` after a launch, else the pencil, brighter under the
 /// pointer.
@@ -97,7 +100,7 @@ pub fn launch_symbol(launched: bool, hovering: bool) -> (&'static str, Paint) {
     }
 }
 
-/// `showsClose`: the stop control shows its × in place of the dot only
+/// `showsClose`: the stop control shows its × in place of the dot or number only
 /// while the pointer is on it and the session can be stopped from here
 /// (`stop_enabled`: not stopping, and it has a session id).
 pub fn shows_close(hovering: bool, stop_enabled: bool) -> bool {
@@ -206,7 +209,14 @@ pub struct SessionLineModel {
     pub is_imac: bool,
     pub name: String,
     pub machine: String,
+    /// The light's color, outside the line.
     pub dot: Paint,
+    /// The number of its tab, in a bubble of that color; None with no tab
+    /// here, whose light is a dot.
+    pub tab_number: Option<i64>,
+    /// The stop control's name, which VoiceOver reads whether it shows the
+    /// light or the ×.
+    pub stop_label: String,
     /// The stop control works: not stopping and the session has an id.
     pub stop_enabled: bool,
     pub stopping: bool,
@@ -241,7 +251,9 @@ pub fn session_line(
         is_imac: line.is_imac,
         name: line.name.clone(),
         machine: line.machine.clone(),
-        dot: dot_paint(&line.light, on_panel),
+        dot: Paint::System(line.light.color(), 1.0),
+        tab_number: line.tab_number,
+        stop_label: line.tab_number.map_or_else(|| STOP_SESSION.to_string(), |n| format!("{STOP_SESSION}, tab {n}")),
         stop_enabled: !stopping && line.session_id.is_some(),
         stopping,
         name_paint,
@@ -434,6 +446,30 @@ pub fn launch_model(project: &VaultProject, home: &str) -> LaunchModel {
     }
 }
 
+/// The dropdown on a first-level project with children or sessions
+/// (`ProjectRowView.Fold`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoldModel {
+    /// Whether its sessions and children are listed.
+    pub open: bool,
+    /// The sessions beneath the row, its children's included, while a fold
+    /// hides them: shown before the arrow.
+    pub count: Option<usize>,
+    pub chevron: &'static str,
+    pub tip: &'static str,
+    pub label: String,
+}
+
+pub fn fold(name: &str, open: bool, sessions: usize) -> FoldModel {
+    FoldModel {
+        open,
+        count: (!open && sessions > 0).then_some(sessions),
+        chevron: if open { SYMBOL_EXPANDED } else { SYMBOL_COLLAPSED },
+        tip: if open { FOLD_TIP } else { UNFOLD_TIP },
+        label: format!("{} {name}", if open { "Fold" } else { "Unfold" }),
+    }
+}
+
 /// One project row (`ProjectRowView`), as drawn.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectRowModel {
@@ -444,7 +480,8 @@ pub struct ProjectRowModel {
     pub light: Option<Light>,
     pub light_tip: Option<&'static str>,
     pub due: Option<DueChipModel>,
-    pub manuscript_dir: Option<String>,
+    /// None on a child, and on a project with neither children nor sessions.
+    pub fold: Option<FoldModel>,
     pub age: Option<String>,
     pub launch: LaunchModel,
     /// The folders whose sessions a click on the light chooses among: the
@@ -483,6 +520,9 @@ pub struct SectionModel {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabModel {
     pub general: Option<GeneralModel>,
+    /// How many of the first section's rows General stands below; None at the
+    /// top of the list.
+    pub general_after: Option<usize>,
     /// "No projects." or "No matches" when no section is left.
     pub empty_text: Option<&'static str>,
     pub sections: Vec<SectionModel>,
@@ -521,19 +561,24 @@ pub fn section_rank(recency: f64, today: f64) -> usize {
 }
 
 /// `recencySections`: the filtered tree grouped by its families' recency,
-/// each group in `ProjectTree.ordered`'s order, empty groups dropped.
+/// each group in `ProjectTree.ordered`'s order, empty groups dropped. A
+/// family with a session in a tab is open now: it stands in the first
+/// section, so the tab numbers read down the panel unbroken.
 pub fn recency_sections(
     nodes: &[Node],
     live: &HashMap<String, LiveSessionCounts>,
+    first_tabs: &HashMap<String, i64>,
     folder_latest: &HashMap<String, f64>,
     today: f64,
     now: f64,
 ) -> Vec<(&'static str, Vec<Node>)> {
     let activity = |p: &VaultProject| effective_updated(p, folder_latest);
+    let first_tab = |n: &Node| n.first_tab(&|f| first_tabs.get(f).copied());
+    let rank = |n: &Node| if first_tab(n).is_some() { 0 } else { section_rank(n.recency(&activity), today) };
     let mut out = Vec::new();
     for (idx, title) in SECTION_TITLES.iter().enumerate() {
-        let group: Vec<Node> = nodes.iter().filter(|n| section_rank(n.recency(&activity), today) == idx).cloned().collect();
-        let group = project_tree::ordered(&group, live, &activity, now);
+        let group: Vec<Node> = nodes.iter().filter(|n| rank(n) == idx).cloned().collect();
+        let group = project_tree::ordered(&group, live, &activity, now, &first_tab);
         if !group.is_empty() {
             out.push((*title, group));
         }
@@ -551,6 +596,9 @@ pub struct TabInputs<'a> {
     pub lost_trees: &'a [StrayTree],
     pub search: &'a str,
     pub collapsed: &'a BTreeSet<String>,
+    /// The first-level projects Ben opened, and folded away, himself.
+    pub opened: &'a BTreeSet<String>,
+    pub folded: &'a BTreeSet<String>,
     /// The day the chips and ages are read against (`VaultTabView.today`).
     pub today: f64,
     pub now: f64,
@@ -584,6 +632,7 @@ fn project_row(
     lines: &[LiveSessionLine],
     lost: &[StrayTree],
     badge_folders: Vec<String>,
+    fold: Option<FoldModel>,
     inp: &TabInputs,
 ) -> ProjectRowModel {
     let pane = project.primary_cwd().map(|c| pane_color::color(&pane_color::folder_of(&c)));
@@ -597,7 +646,7 @@ fn project_row(
         light_tip: light.as_ref().map(header_light_tip),
         light,
         due: project.next_due.as_ref().map(|d| due_chip(d, inp.today)),
-        manuscript_dir: project.manuscript_dir().map(String::from),
+        fold,
         age: (effective > DISTANT_PAST).then(|| relative_age(effective, inp.today)),
         launch: launch_model(project, inp.home),
         badge_folders,
@@ -625,20 +674,35 @@ pub fn build(inp: &TabInputs) -> TabModel {
         by_folder.iter().map(|(k, v)| (k.clone(), LiveSessionLine::lines(v, inp.now))).collect();
     let lost = super::filing::lost_trees_by_folder(inp.service, inp.lost_trees);
     let nodes = project_tree::filter(&project_tree::build(inp.service.projects()), inp.search);
-    let sections = recency_sections(&nodes, &live, inp.folder_latest, inp.today, inp.now);
+    // Folder name to the lowest tab number among its sessions.
+    let first_tabs: HashMap<String, i64> =
+        lines.iter().filter_map(|(k, v)| Some((k.clone(), v.iter().filter_map(|l| l.tab_number).min()?))).collect();
+    let sections = recency_sections(&nodes, &live, &first_tabs, inp.folder_latest, inp.today, inp.now);
 
     let general_sessions = inp.service.general_sessions(inp.agents);
     let general_lost = lost.get("").cloned().unwrap_or_default();
+    let general_lines = LiveSessionLine::lines(&general_sessions, inp.now);
     let general = ((!general_sessions.is_empty() || !general_lost.is_empty()) && inp.search.is_empty()).then(|| {
-        let glines = LiveSessionLine::lines(&general_sessions, inp.now);
         let mut counts = LiveSessionCounts::default();
-        for l in &glines {
+        for l in &general_lines {
             counts.add(&l.light);
         }
-        let (lines, lost) = lines_of(&glines, &general_lost, GENERAL_LINE_INSET, None, inp);
+        let (lines, lost) = lines_of(&general_lines, &general_lost, GENERAL_LINE_INSET, None, inp);
         let light = counts.light();
         GeneralModel { light_tip: light.as_ref().map(header_light_tip), light, lines, lost }
     });
+
+    // Tab numbers read 1, 2, 3 down the panel, so General stands after the
+    // last family whose first tab comes before its own; at the top when there
+    // is none, or when that family's section is shut.
+    let general_family = sections.first().filter(|_| general.is_some()).and_then(|(title, nodes)| {
+        if inp.collapsed.contains(*title) {
+            return None;
+        }
+        let tab = general_lines.iter().filter_map(|l| l.tab_number).min();
+        project_tree::last_before(tab, nodes, |n| n.first_tab(&|f| first_tabs.get(f).copied())).map(|n| n.project.name.clone())
+    });
+    let mut general_after = None;
 
     let activity = |p: &VaultProject| effective_updated(p, inp.folder_latest);
     let empty: Vec<LiveSessionLine> = Vec::new();
@@ -651,27 +715,38 @@ pub fn build(inp: &TabInputs) -> TabModel {
             if !collapsed {
                 for node in &nodes {
                     let name = &node.project.name;
+                    let children =
+                        project_tree::tab_ordered(&node.children_by_recency(&activity), |c| first_tabs.get(&c.name).copied());
+                    // The sessions beneath the row, its children's included:
+                    // what a fold hides and counts.
+                    let beneath: usize = node.folder_names().iter().filter_map(|n| lines.get(n)).map(Vec::len).sum();
+                    let open = !inp.search.is_empty() || project_tree::is_open(name, inp.opened, inp.folded, beneath > 0);
                     rows.push(project_row(
                         &node.project,
                         false,
                         node.recency(&activity),
                         node.live_counts(&live),
-                        lines.get(name).unwrap_or(&empty),
-                        lost.get(name).unwrap_or(&no_trees),
+                        lines.get(name).filter(|_| open).unwrap_or(&empty),
+                        lost.get(name).filter(|_| open).unwrap_or(&no_trees),
                         node.folder_names(),
+                        (!children.is_empty() || beneath > 0).then(|| fold(name, open, beneath)),
                         inp,
                     ));
-                    for child in node.children_by_recency(&activity) {
+                    for child in children.iter().filter(|_| open) {
                         rows.push(project_row(
-                            &child,
+                            child,
                             true,
-                            activity(&child),
+                            activity(child),
                             live.get(&child.name).copied().unwrap_or_default(),
                             lines.get(&child.name).unwrap_or(&empty),
                             lost.get(&child.name).unwrap_or(&no_trees),
                             vec![child.name.clone()],
+                            None,
                             inp,
                         ));
+                    }
+                    if general_family.as_ref() == Some(name) {
+                        general_after = Some(rows.len());
                     }
                 }
             }
@@ -688,6 +763,7 @@ pub fn build(inp: &TabInputs) -> TabModel {
         .collect();
     TabModel {
         general,
+        general_after,
         empty_text: sections.is_empty().then_some(if inp.search.is_empty() { NO_PROJECTS } else { NO_MATCHES }),
         sections,
     }
@@ -698,6 +774,24 @@ pub fn toggle_section(collapsed: &mut BTreeSet<String>, title: &str) {
     if !collapsed.remove(title) {
         collapsed.insert(title.to_string());
     }
+}
+
+/// The folder names a defaults key holds, one per line (`names`).
+pub fn families(raw: Option<&str>) -> BTreeSet<String> {
+    raw.unwrap_or("").split('\n').filter(|n| !n.is_empty()).map(String::from).collect()
+}
+
+/// `toggleFamily`: flips a family from how it is shown now (`open`); the
+/// choice is kept for it in one of the two sets.
+pub fn toggle_family(opened: &mut BTreeSet<String>, folded: &mut BTreeSet<String>, family: &str, open: bool) {
+    let (from, to) = if open { (opened, folded) } else { (folded, opened) };
+    from.remove(family);
+    to.insert(family.to_string());
+}
+
+/// The text a set is kept as, which [`families`] reads.
+pub fn families_text(set: &BTreeSet<String>) -> String {
+    set.iter().map(String::as_str).collect::<Vec<_>>().join("\n")
 }
 
 /// The stopping marks still meaningful: Swift's `stopping` is a view's own
@@ -756,8 +850,6 @@ mod tests {
     fn the_launch_button_shows_the_green_check_after_a_launch() {
         assert_eq!(launch_symbol(false, false), ("pencil.and.outline", Paint::Secondary(0.45)));
         assert_eq!(launch_symbol(true, false), ("checkmark.circle.fill", Paint::System(DotColor::Green, 1.0)));
-        assert_eq!(stop_mark_paint(true), Paint::Rgb(INK, 1.0));
-        assert_eq!(stop_mark_paint(false), Paint::Primary(0.8));
     }
 
     #[test]
@@ -903,6 +995,7 @@ mod tests {
             light: Light::Running,
             has_window,
             cwd: cwd.map(String::from),
+            tab_number: None,
         }
     }
 
@@ -913,7 +1006,7 @@ mod tests {
         let pane = pane_color::color(&pane_color::folder_of("/w/alpha"));
         assert_eq!(m.pane, Some(PaneLook { fill: pane_color::pastel(pane), plate: Some(pane) }));
         assert_eq!(m.name_paint, Paint::Rgb(INK, 1.0));
-        assert_eq!(m.dot, Paint::Rgb(on_pastel(&Light::Running), 1.0));
+        assert_eq!(m.dot, Paint::System(DotColor::Green, 1.0), "the light stands outside the panel");
         assert!(m.waiting);
         assert_eq!(m.tip, LINE_TIP_WAITING);
         assert!(m.stop_enabled);
@@ -941,6 +1034,133 @@ mod tests {
         let m = session_line(&line(None, false, None), 16.0, Some(p), &none, false);
         assert_eq!(m.pane, Some(PaneLook { fill: pane_color::pastel(p), plate: None }));
         assert_eq!(m.name_paint, Paint::Rgb(MUTED, 1.0));
+        // With both, still the project's: the tab wears it too.
+        let m = session_line(&line(Some("/w/alpha"), true, None), 16.0, Some(p), &none, false);
+        assert_eq!(m.pane, Some(PaneLook { fill: pane_color::pastel(p), plate: Some(p) }));
+    }
+
+    #[test]
+    fn a_tabbed_lines_light_is_a_bubble_with_the_tabs_number_left_of_the_line() {
+        let none = BTreeSet::new();
+        let tabbed = LiveSessionLine { tab_number: Some(3), ..line(Some("/w/alpha"), true, Some("s1")) };
+        let m = session_line(&tabbed, 16.0, None, &none, false);
+        assert_eq!((m.tab_number, m.stop_label.as_str()), (Some(3), "Stop this session, tab 3"));
+        // Two points left of the panel, on the panel's middle rather than
+        // the plate's.
+        assert_eq!(light_place(&m.frame, true), (14.0, -1.5));
+        let bare = session_line(&line(None, false, Some("s1")), 16.0, None, &none, false);
+        assert_eq!((bare.tab_number, bare.stop_label.as_str()), (None, "Stop this session"));
+        assert_eq!(light_place(&bare.frame, false), (14.0, 0.0));
+        assert_eq!(light_place(&line_frame(1.0, None), false).0, 0.0);
+        // A circle for one digit, a capsule for a wider number.
+        assert_eq!(bubble_width(6.0, 1.0), 14.0);
+        assert_eq!(bubble_width(12.0, 1.0), 18.0);
+        assert_eq!(bubble_width(6.0, 1.5), 21.0);
+    }
+
+    #[test]
+    fn a_fold_counts_what_it_hides() {
+        let shut = fold("Alpha", false, 2);
+        assert_eq!((shut.count, shut.chevron, shut.tip), (Some(2), "chevron.right", "List its sessions and projects"));
+        assert_eq!(shut.label, "Unfold Alpha");
+        assert_eq!(fold("Alpha", false, 0).count, None);
+        let open = fold("Alpha", true, 2);
+        assert_eq!((open.count, open.chevron, open.tip), (None, "chevron.down", "Fold its sessions and projects away"));
+        assert_eq!(open.label, "Fold Alpha");
+    }
+
+    #[test]
+    fn a_familys_choice_is_kept_in_one_of_two_lists() {
+        let (mut opened, mut folded) = (families(Some("B\nA\n\n")), families(None));
+        assert_eq!(families_text(&opened), "A\nB");
+        toggle_family(&mut opened, &mut folded, "A", true);
+        assert_eq!((families_text(&opened).as_str(), families_text(&folded).as_str()), ("B", "A"));
+        toggle_family(&mut opened, &mut folded, "A", false);
+        assert_eq!((families_text(&opened).as_str(), families_text(&folded).as_str()), ("A\nB", ""));
+    }
+
+    /// Five sessions: tabs 1 and 4 in General, 2 in Gamma (Alpha's child),
+    /// 3 in Beta, whose activity is old, and one with no tab in Delta.
+    #[test]
+    fn tab_numbers_read_down_the_whole_panel() {
+        let d = TempDir::new("tabnumbers");
+        let vault = d.path().join("vault");
+        for n in ["alpha", "beta", "delta", "gamma"] {
+            std::fs::create_dir_all(d.path().join("w").join(n)).unwrap();
+        }
+        let cwd = |n: &str| d.path().join("w").join(n).to_str().unwrap().to_string();
+        project(&vault, "Alpha", &[&cwd("alpha")]);
+        project(&vault, "Beta", &[&cwd("beta")]);
+        project(&vault, "Delta", &[&cwd("delta")]);
+        project(&vault, "Gamma", &[&cwd("gamma")]);
+        let tasks = vault.join("Gamma/Tasks.md");
+        let text = std::fs::read_to_string(&tasks).unwrap().replace("status:", "parent: Alpha\nstatus:");
+        std::fs::write(&tasks, text).unwrap();
+        let mut s = service(&vault);
+        let tabbed = |id: &str, cwd: &str, tab: i64| AgentSession { tab_number: Some(tab), ..agent(id, cwd, "working", Some(id)) };
+        let agents = vec![
+            tabbed("g4", "/nowhere", 4),
+            tabbed("b3", &cwd("beta"), 3),
+            tabbed("g1", "/nowhere", 1),
+            tabbed("c2", &cwd("gamma"), 2),
+            AgentSession { attached_tab: None, ..agent("d", &cwd("delta"), "working", Some("d")) },
+        ];
+        s.prime_live(&agents, &[], Vec::new(), HashMap::new(), "/home/u");
+        let today = day(2026, 12, 26) + 12.0 * 3600.0;
+        let latest = HashMap::from([("Beta".to_string(), today - 90.0 * 86_400.0), ("Delta".to_string(), today - 60.0)]);
+        let (none, waiting, stopping) = (BTreeSet::new(), BTreeSet::new(), HashSet::new());
+        let inp = TabInputs {
+            service: &s,
+            agents: &agents,
+            lost_trees: &[],
+            search: "",
+            collapsed: &none,
+            opened: &none,
+            folded: &none,
+            today,
+            now: today,
+            folder_latest: &latest,
+            waiting: &waiting,
+            stopping: &stopping,
+            home: "/home/u",
+        };
+        let names = |m: &TabModel| m.sections[0].rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        let m = build(&inp);
+        assert_eq!(m.sections.len(), 1, "a family in a tab stands in the first section: {:?}", summary(&m));
+        assert_eq!(names(&m), ["Alpha", "Gamma", "Beta", "Delta"]);
+        let general = m.general.as_ref().unwrap();
+        assert_eq!(general.lines.iter().map(|l| l.tab_number).collect::<Vec<_>>(), [Some(1), Some(4)]);
+        assert_eq!(m.general_after, None, "General holds tab 1");
+        assert!(m.sections[0].rows[0].fold.as_ref().is_some_and(|f| f.open), "a live session keeps the family listed");
+        assert!(m.sections[0].rows[1].fold.is_none(), "a child has no fold");
+
+        // Without tab 1, General stands after Beta (3), before Delta.
+        let fewer: Vec<AgentSession> = agents.iter().filter(|a| a.id != "g1").cloned().collect();
+        let m = build(&TabInputs { agents: &fewer, ..inp });
+        assert_eq!(m.general_after, Some(3));
+        // Alpha folded: its child goes, the count stays, General moves up.
+        let folded = BTreeSet::from(["Alpha".to_string()]);
+        let m = build(&TabInputs { agents: &fewer, folded: &folded, ..inp });
+        assert_eq!(names(&m), ["Alpha", "Beta", "Delta"]);
+        assert_eq!(m.sections[0].rows[0].fold, Some(fold("Alpha", false, 1)));
+        assert_eq!(m.sections[0].rows[0].light, Some(Light::Running), "the light still speaks for the family");
+        assert_eq!((m.general_after, m.sections[0].count), (Some(2), 4));
+        // The section shut: General at the top.
+        let shut = BTreeSet::from(["Today".to_string()]);
+        assert_eq!(build(&TabInputs { agents: &fewer, collapsed: &shut, ..inp }).general_after, None);
+        // A search lists a folded family.
+        let m = build(&TabInputs { agents: &fewer, folded: &folded, search: "alpha", ..inp });
+        assert_eq!(names(&m), ["Alpha", "Gamma"]);
+        assert_eq!(m.general_after, None);
+        // With no session, a family is folded until Ben opens it.
+        let m = build(&TabInputs { agents: &[], ..inp });
+        let alpha = m.sections.iter().flat_map(|s| &s.rows).find(|r| r.name == "Alpha").unwrap();
+        assert_eq!(alpha.fold, Some(fold("Alpha", false, 0)));
+        assert!(!m.sections.iter().flat_map(|s| &s.rows).any(|r| r.name == "Gamma"));
+        let m = build(&TabInputs { agents: &[], opened: &folded, ..inp });
+        assert!(m.sections.iter().flat_map(|s| &s.rows).any(|r| r.name == "Gamma"));
+        let beta = m.sections.iter().flat_map(|s| &s.rows).find(|r| r.name == "Beta").unwrap();
+        assert_eq!(beta.fold, None, "neither children nor sessions");
     }
 
     #[test]
@@ -990,6 +1210,8 @@ mod tests {
             lost_trees: &trees,
             search: "",
             collapsed: &collapsed,
+            opened: &BTreeSet::new(),
+            folded: &BTreeSet::new(),
             today,
             now: today,
             folder_latest: &latest,
@@ -1047,6 +1269,8 @@ mod tests {
             lost_trees: &[],
             search: "",
             collapsed: &collapsed,
+            opened: &BTreeSet::new(),
+            folded: &BTreeSet::new(),
             today: 0.0,
             now: 0.0,
             folder_latest: &latest,

@@ -254,6 +254,8 @@ pub struct ReloadInputs<'a> {
     pub alive: &'a BTreeMap<String, RosterWorker>,
     pub pins: &'a HashSet<String>,
     pub attaches: &'a HashMap<String, Pane>,
+    /// `wezterm::tab_numbers` of the same scan.
+    pub tab_numbers: &'a HashMap<i64, i64>,
     /// The CLI's own records of its running sessions.
     pub cli_live: &'a [ClaudeSessionRecord],
     /// The job folders with a readable `state.json`.
@@ -330,6 +332,7 @@ pub fn build_rows(inp: &ReloadInputs) -> Vec<AgentSession> {
             in_flight_tasks,
             is_open: attach.is_some(),
             attached_tab: attach.map(|p| p.tab_title.clone()),
+            tab_number: attach.and_then(|p| inp.tab_numbers.get(&p.tab_id).copied()),
             transcript_mtime: transcript_path.and_then(mtime_of),
             worktree_path: existing_worktree(s),
             session_id: job_session_id
@@ -397,6 +400,7 @@ pub fn build_rows(inp: &ReloadInputs) -> Vec<AgentSession> {
                 template: Some(AgentSession::gate_template(host).to_string()),
                 is_open: true,
                 attached_tab: attach.map(|p| p.tab_title.clone()),
+                tab_number: attach.and_then(|p| inp.tab_numbers.get(&p.tab_id).copied()),
                 transcript_mtime,
                 session_id: Some(r.session_id.clone()),
                 gate_tmux: tmux,
@@ -448,13 +452,38 @@ pub fn live_session_ids(rows: &[AgentSession]) -> BTreeSet<String> {
     rows.iter().filter(|a| a.is_alive).filter_map(|a| a.session_id.clone()).collect()
 }
 
-/// Each open tab's dot in WezTerm: the light of the live session in it.
-pub fn tab_lights(rows: &[AgentSession], attaches: &HashMap<String, Pane>, now: f64) -> Vec<TabLight> {
+/// What a session's tab wears: the name of the Projects row it is filed
+/// under and that project's color (`VaultProjectService::tab_dress`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabDress {
+    pub project: Option<String>,
+    pub color: Option<String>,
+}
+
+/// `AgentsService.tabProject` and `tabColor`, read together.
+pub type TabDresser = Arc<dyn Fn(&AgentSession) -> TabDress + Send + Sync>;
+
+/// Each open tab's dot in WezTerm: the light of the live session in it, and
+/// its project's name and color.
+pub fn tab_lights(
+    rows: &[AgentSession],
+    attaches: &HashMap<String, Pane>,
+    now: f64,
+    dress: &dyn Fn(&AgentSession) -> TabDress,
+) -> Vec<TabLight> {
     rows.iter()
         .filter(|a| a.is_alive)
         .filter_map(|a| {
             let pane = attaches.get(&attach_key(a)?)?;
-            Some(TabLight { pane: pane.pane_id as u64, tab: pane.tab_title.clone(), light: a.light(now), cwd: a.cwd.clone() })
+            let TabDress { project, color } = dress(a);
+            Some(TabLight {
+                pane: pane.pane_id as u64,
+                tab: pane.tab_title.clone(),
+                light: a.light(now),
+                cwd: a.cwd.clone(),
+                project,
+                color,
+            })
         })
         .collect()
 }
@@ -711,6 +740,8 @@ pub struct AgentsState {
 #[derive(Clone)]
 struct AttachCache {
     map: HashMap<String, Pane>,
+    /// Each tab's number in the tab bar, by tab id.
+    numbers: HashMap<i64, i64>,
     at: f64,
     /// Loupe answered with at least one pane.
     windowed: bool,
@@ -730,6 +761,7 @@ pub struct AgentsService {
     state: Mutex<AgentsState>,
     caches: Mutex<Caches>,
     lights: LightsPublisher,
+    dresser: Mutex<Option<TabDresser>>,
     open_wait: Arc<IMacOpenWait>,
     poll: Mutex<Option<Arc<AtomicBool>>>,
     /// Held for the whole of a reload. Swift runs every reload on the main
@@ -758,6 +790,7 @@ impl AgentsService {
             state: Mutex::new(AgentsState::default()),
             caches: Mutex::new(Caches::default()),
             lights,
+            dresser: Mutex::new(None),
             open_wait: Arc::new(IMacOpenWait::new()),
             poll: Mutex::new(None),
             reloading: Mutex::new(()),
@@ -767,6 +800,12 @@ impl AgentsService {
 
     pub fn state(&self) -> AgentsState {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Names and colors the tabs from now on. Set by the shell, which also
+    /// keeps the filing primed (`vault::tab_filing`).
+    pub fn set_tab_dresser(&self, dresser: TabDresser) {
+        *self.dresser.lock().unwrap_or_else(|e| e.into_inner()) = Some(dresser);
     }
 
     /// The iMac sessions whose open waits for their turn to end.
@@ -835,17 +874,17 @@ impl AgentsService {
         }
     }
 
-    fn attach_scan(&self) -> HashMap<String, Pane> {
+    fn attach_scan(&self) -> AttachCache {
         if let Some(c) = &self.caches.lock().unwrap_or_else(|e| e.into_inner()).attach {
             if now() - c.at < ATTACH_SCAN_REUSE {
-                return c.map.clone();
+                return c.clone();
             }
         }
         let panes = wezterm::panes(&*self.deps.cli).unwrap_or_default();
         let map = scan_attaches(&panes, &(self.deps.process_table)());
-        self.caches.lock().unwrap_or_else(|e| e.into_inner()).attach =
-            Some(AttachCache { map: map.clone(), at: now(), windowed: !panes.is_empty() });
-        map
+        let scan = AttachCache { map, numbers: wezterm::tab_numbers(&panes), at: now(), windowed: !panes.is_empty() };
+        self.caches.lock().unwrap_or_else(|e| e.into_inner()).attach = Some(scan.clone());
+        scan
     }
 
     /// `reload()`: the list read again, its tab lights published, the
@@ -855,7 +894,7 @@ impl AgentsService {
         let home = self.deps.home.clone();
         let alive = snapshot::read_roster(&SystemSource, &snapshot::claude_dir(&home)).workers;
         let pins = read_pins(&pins_file(&home));
-        let attaches = self.attach_scan();
+        let AttachCache { map: attaches, numbers: tab_numbers, .. } = self.attach_scan();
         let cli_live = ClaudeSessionRecords::read_live(Path::new(&ClaudeSessionRecords::dir(&home)), &ClaudeSessionRecords::is_running);
         let (job_entries, jobs) = read_jobs(&home);
         for host in SessionHost::ALL {
@@ -869,6 +908,7 @@ impl AgentsService {
             alive: &alive,
             pins: &pins,
             attaches: &attaches,
+            tab_numbers: &tab_numbers,
             cli_live: &cli_live,
             jobs: &jobs,
             gate: &gate,
@@ -877,7 +917,9 @@ impl AgentsService {
         let lost = procs.lost(&live_session_ids(&rows));
         self.deps.host_procs.stop_unneeded(&lost, &procs.idle_services(), now(), self.reload_later());
         let t = now();
-        self.lights.publish(&tab_lights(&rows, &attaches, t), t);
+        let dresser = self.dresser.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let dress = |a: &AgentSession| dresser.as_ref().map(|d| d(a)).unwrap_or_default();
+        self.lights.publish(&tab_lights(&rows, &attaches, t, &dress), t);
         self.publish(|st| {
             if st.lost_trees != lost {
                 st.lost_trees = lost;
@@ -1277,6 +1319,7 @@ mod tests {
             alive,
             pins: &read_pins(&pins_file(home)),
             attaches,
+            tab_numbers: &wezterm::tab_numbers(&attaches.values().cloned().collect::<Vec<_>>()),
             cli_live,
             jobs: &jobs,
             gate,
@@ -1330,7 +1373,7 @@ mod tests {
         assert_eq!(live.updated_at, Some(9000.0));
         assert_eq!(live.cwd, "/w/proj");
         assert_eq!(live.name, "proj · bg");
-        assert_eq!(live.attached_tab.as_deref(), Some("proj"));
+        assert_eq!((live.attached_tab.as_deref(), live.tab_number), (Some("proj"), Some(1)));
         assert_eq!(live.worktree_path, Some(worktree.to_string_lossy().into_owned()));
         assert_eq!(live.daemon_flags, Some(vec!["--remote-control".to_string()]));
         let dead = rows.iter().find(|a| a.id == "dead1").unwrap();
@@ -1378,7 +1421,7 @@ mod tests {
         assert_eq!(i.cwd, format!("{home}/Projects/tv"));
         assert_eq!(i.name, "rc-tv");
         assert_eq!(i.gate_tmux.as_deref(), Some("rc-tv"));
-        assert_eq!(i.attached_tab.as_deref(), Some("rc-tv"));
+        assert_eq!((i.attached_tab.as_deref(), i.tab_number), (Some("rc-tv"), Some(1)));
         assert_eq!(i.pid, None);
         assert!(i.is_imac());
     }
@@ -1406,8 +1449,19 @@ mod tests {
         let mut attaches = HashMap::new();
         attaches.insert("live".to_string(), pane(5, 1, "t", None));
         attaches.insert("dead".to_string(), pane(6, 2, "u", None));
-        let lights = tab_lights(&[live.clone(), dead], &attaches, 100.0);
-        assert_eq!(lights, vec![TabLight { pane: 5, tab: "t".into(), light: live.light(100.0), cwd: "/p".into() }]);
+        let dress = |_: &AgentSession| TabDress { project: Some("P".into()), color: Some("#102030".into()) };
+        let lights = tab_lights(&[live.clone(), dead], &attaches, 100.0, &dress);
+        assert_eq!(
+            lights,
+            vec![TabLight {
+                pane: 5,
+                tab: "t".into(),
+                light: live.light(100.0),
+                cwd: "/p".into(),
+                project: Some("P".into()),
+                color: Some("#102030".into()),
+            }]
+        );
     }
 
     #[test]

@@ -38,8 +38,8 @@
 //!   WezTerm tab, pre-trust and failure alert), slice V3.
 //! - [`usage`]: `UsageService`'s 5 minute poll and the secrets vault on
 //!   the security tool, for the header's usage meter (slice V3).
-//! - [`projects`]: the Projects tab's open, stop, reap, launch and
-//!   Manuscriptor effects (slice V4).
+//! - [`projects`]: the Projects tab's open, stop, reap and launch effects
+//!   (slice V4).
 //! - [`selftest`]: `--selftest-platform`, loupe-hud's checks that are safe
 //!   to run without a window, a setting change or a prompt.
 //! - [`checks`]: the run loop pump and the report lines both programs'

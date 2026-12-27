@@ -1,6 +1,6 @@
 //! The Projects tab's effects on the system (slice V4): the roster's open,
 //! end and reap through [`AgentsService`], the launch through the header's
-//! launch path, Manuscriptor through `open`, and the beep.
+//! launch path, and the beep.
 
 use std::sync::Arc;
 
@@ -11,7 +11,6 @@ use crate::procs::host_procs::StrayTree;
 use crate::projects::actions::ProjectEffects;
 use crate::sessions::host::GateLive;
 use crate::terminal::agents::AgentsService;
-use crate::terminal::terminal_service::{open_in_manuscriptor, SystemOpener};
 use crate::terminal::Workspace;
 
 pub struct PlatformProjects {
@@ -62,9 +61,5 @@ impl ProjectEffects for PlatformProjects {
     fn launch(&self, project_name: &str, cwd: &str, vault_folder: &str, on_this_mac: bool) -> bool {
         let Some(gate_live) = self.gate_live.clone() else { return false };
         perform_magic_launch(Arc::new(PlatformLaunch { gate_live }), project_name, cwd, Some(vault_folder), on_this_mac)
-    }
-
-    fn open_in_manuscriptor(&self, dir: &str) -> bool {
-        open_in_manuscriptor(dir, &SystemOpener, &AppKitWorkspace)
     }
 }

@@ -99,6 +99,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSResponder",
     "NSRunningApplication",
     "NSScrollView",
+    # The width of a tab number (ui/projects.rs).
+    "NSStringDrawing",
     "NSStackView",
     "NSStatusBar",
     "NSStatusBarButton",

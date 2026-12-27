@@ -54,6 +54,22 @@ pub fn parse_panes(data: &[u8]) -> Option<Vec<Pane>> {
     serde_json::from_slice(data).ok()
 }
 
+/// `WezTerm.tabNumbers`: each tab's number as the tab bar shows it, by tab
+/// id: its place in its window, from 1, in the order `wezterm cli list` gives
+/// the tabs, which is the bar's.
+pub fn tab_numbers(panes: &[Pane]) -> HashMap<i64, i64> {
+    let mut count: HashMap<i64, i64> = HashMap::new();
+    let mut out = HashMap::new();
+    for p in panes {
+        out.entry(p.tab_id).or_insert_with(|| {
+            let n = count.entry(p.window_id).or_insert(0);
+            *n += 1;
+            *n
+        });
+    }
+    out
+}
+
 /// `WezTerm.psTTY`: the terminal as ps prints it, without "/dev/".
 pub fn ps_tty(tty_name: &str) -> String {
     tty_name.strip_prefix("/dev/").unwrap_or(tty_name).to_string()
@@ -244,13 +260,22 @@ pub(crate) fn escape_slashes(json: String) -> String {
 }
 
 /// `WezTerm.lightsJSON`: `{"at": <whole seconds>, "tabs": [...]}`, keys
-/// sorted, rows sorted by pane. `Int(at)` cuts toward zero.
+/// sorted, rows sorted by pane, "project" and "color" left out while
+/// unknown. `Int(at)` cuts toward zero.
 pub fn lights_json(tabs: &[TabLight], at: f64) -> String {
     let mut sorted = tabs.to_vec();
     sorted.sort_by_key(|t| t.pane);
     let rows: Vec<serde_json::Value> = sorted
         .iter()
-        .map(|t| serde_json::json!({"pane": t.pane, "tab": t.tab, "light": t.light.name(), "cwd": t.cwd}))
+        .map(|t| {
+            let mut row = serde_json::json!({"pane": t.pane, "tab": t.tab, "light": t.light.name(), "cwd": t.cwd});
+            for (key, value) in [("project", &t.project), ("color", &t.color)] {
+                if let Some(v) = value {
+                    row[key] = v.as_str().into();
+                }
+            }
+            row
+        })
         .collect();
     // serde_json's map is ordered by key (no preserve_order feature), which
     // is `.sortedKeys`.
@@ -621,6 +646,10 @@ mod tests {
         format!("imac-tmux:{t}")
     }
 
+    fn tab_light(pane: u64, tab: &str, light: Light, cwd: &str) -> TabLight {
+        TabLight { pane, tab: tab.into(), light, cwd: cwd.into(), project: None, color: None }
+    }
+
     #[test]
     fn the_list_is_read() {
         assert_eq!(
@@ -715,8 +744,8 @@ mod tests {
     #[test]
     fn the_lights_file_carries_each_tabs_light() {
         let tabs = vec![
-            TabLight { pane: 7, tab: "projects (Mac)".into(), light: Light::Holding, cwd: "/Users/u/Projects".into() },
-            TabLight { pane: 1, tab: "rc-tech-setup-1107".into(), light: Light::Running, cwd: "/home/u/Projects/pi".into() },
+            tab_light(7, "projects (Mac)", Light::Holding, "/Users/u/Projects"),
+            tab_light(1, "rc-tech-setup-1107", Light::Running, "/home/u/Projects/pi"),
         ];
         let data = lights_json(&tabs, 1_000.0);
         let obj: serde_json::Value = serde_json::from_str(&data).unwrap();
@@ -734,6 +763,40 @@ mod tests {
         // Foundation's: keys sorted, "/" escaped.
         assert_eq!(crate::lights::parse(&data).unwrap().tabs[1].cwd, "/Users/u/Projects");
         assert!(data.starts_with(r#"{"at":1000,"tabs":[{"cwd":"\/home\/u\/Projects\/pi","light":"running","pane":1,"#));
+    }
+
+    /// The HUD numbers a session's line as the tab bar numbers its tab: by
+    /// place in its window, from 1, a tab of two panes counted once.
+    #[test]
+    fn tabs_are_numbered_in_the_bars_order() {
+        let pane = |window_id, tab_id, pane_id| Pane { window_id, tab_id, pane_id, tab_title: String::new(), tty_name: None };
+        let numbers = tab_numbers(&[pane(0, 7, 1), pane(0, 7, 9), pane(0, 3, 2), pane(1, 5, 3), pane(0, 4, 4)]);
+        assert_eq!(numbers, HashMap::from([(7, 1), (3, 2), (4, 3), (5, 1)]));
+        assert!(tab_numbers(&[]).is_empty());
+    }
+
+    /// The lights file names the project a tab's session is filed under, and
+    /// leaves the key out while it is not filed yet. The bytes are what
+    /// wezterm.lua, sessions.py and wezterm-gui read.
+    #[test]
+    fn the_lights_file_names_each_tabs_project() {
+        let tabs = [
+            TabLight {
+                project: Some("Loupe".into()),
+                color: Some("#2f6c63".into()),
+                ..tab_light(1, "rc-a", Light::Running, "/Users/u/Projects")
+            },
+            tab_light(2, "b", Light::Running, "/Users/u"),
+        ];
+        assert_eq!(
+            lights_json(&tabs, 10.0),
+            concat!(
+                r##"{"at":10,"tabs":[{"color":"#2f6c63","cwd":"\/Users\/u\/Projects","light":"running","pane":1,"##,
+                r##""project":"Loupe","tab":"rc-a"},{"cwd":"\/Users\/u","light":"running","pane":2,"tab":"b"}]}"##
+            )
+        );
+        let read = crate::lights::parse(&lights_json(&tabs, 10.0)).unwrap();
+        assert_eq!(read.tabs, tabs);
     }
 
     #[test]
@@ -952,12 +1015,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("loupe-hud-lights-{}", std::process::id()));
         let path = dir.join("Library/Caches/Loupe/wezterm-lights.json");
         let p = LightsPublisher::at(path.clone());
-        let tabs = vec![TabLight { pane: 1, tab: "a".into(), light: Light::Running, cwd: "/".into() }];
+        let tabs = vec![tab_light(1, "a", Light::Running, "/")];
         assert!(p.publish(&tabs, 100.0));
         assert!(!p.publish(&tabs, 129.0));
         assert!(p.publish(&tabs, 130.0));
-        let other = vec![TabLight { pane: 1, tab: "a".into(), light: Light::Holding, cwd: "/".into() }];
+        let other = vec![tab_light(1, "a", Light::Holding, "/")];
         assert!(p.publish(&other, 131.0));
+        // The project alone is a change too.
+        let named = vec![TabLight { project: Some("Loupe".into()), ..other[0].clone() }];
+        assert!(p.publish(&named, 131.0));
         assert_eq!(crate::lights::parse(&std::fs::read_to_string(&path).unwrap()).unwrap().at, 131);
         let _ = std::fs::remove_dir_all(dir);
     }

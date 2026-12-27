@@ -1,5 +1,5 @@
 //! The tab's clicks: a header light's open, a line's open and stop, a lost
-//! tree's stop, the launch and Manuscriptor buttons, the new project sheet,
+//! tree's stop, the launch button, the new project sheet,
 //! and what the tab does when it appears. Each decision is a plain function;
 //! what reaches the world goes through [`ProjectEffects`], whose real
 //! implementation is `platform/projects.rs`.
@@ -32,8 +32,6 @@ pub trait ProjectEffects {
     fn reap(&self, tree: &StrayTree) -> Option<String>;
     /// `performMagicLaunch`.
     fn launch(&self, project_name: &str, cwd: &str, vault_folder: &str, on_this_mac: bool) -> bool;
-    /// `TerminalService.openInManuscriptor`.
-    fn open_in_manuscriptor(&self, dir: &str) -> bool;
 }
 
 /// The session a header light opens: the first waiting on Ben, else the
@@ -255,9 +253,6 @@ mod tests {
             self.reap_failure.clone()
         }
         fn launch(&self, _: &str, _: &str, _: &str, _: bool) -> bool {
-            true
-        }
-        fn open_in_manuscriptor(&self, _: &str) -> bool {
             true
         }
     }

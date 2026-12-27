@@ -25,8 +25,6 @@ pub struct VaultProject {
     pub updated: Option<f64>,
     /// Frontmatter `cwds:`; the first absolute non-glob is the launch dir.
     pub cwds: Vec<String>,
-    /// Frontmatter `manuscript:`, the declared paper dir.
-    pub manuscript: Option<String>,
     /// Frontmatter `parent:` as declared; only `ProjectTree::build`
     /// interprets it.
     pub parent: Option<String>,
@@ -47,7 +45,6 @@ impl VaultProject {
             status: status.into(),
             updated: None,
             cwds: vec![],
-            manuscript: None,
             parent: parent.map(str::to_string),
             next_due: None,
             open_tasks: vec![],
@@ -58,11 +55,6 @@ impl VaultProject {
     /// Where the project's sessions start (`launch_cwd` on this machine).
     pub fn primary_cwd(&self) -> Option<String> {
         launch_cwd(&self.cwds, &|p| Path::new(p).exists(), &crate::procs::home_dir())
-    }
-
-    /// The declared `manuscript:` directory when absolute; never guessed.
-    pub fn manuscript_dir(&self) -> Option<&str> {
-        self.manuscript.as_deref().filter(|m| m.starts_with('/'))
     }
 
     pub fn is_active(&self) -> bool {
@@ -91,7 +83,6 @@ impl VaultProject {
             status: fm.scalar("status").unwrap_or_else(|| "unknown".into()),
             updated: parse_day(&updated_raw),
             cwds: fm.list("cwds"),
-            manuscript: fm.scalar("manuscript"),
             parent: fm.scalar("parent"),
             next_due: active_tasks::next_due(&tasks),
             open_tasks: active_tasks::open_items(&tasks).into_iter().map(|i| i.raw_title).collect(),
