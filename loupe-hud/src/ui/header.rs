@@ -1881,6 +1881,8 @@ fn across(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
 fn usage_popover_content(mtm: MainThreadMarker, target: &HeaderTarget, s: &UsageSnapshot) -> Retained<NSStackView> {
     use crate::header::usage::{POPOVER_PADDING, POPOVER_WIDTH};
     let v = popover_column(mtm, POPOVER_WIDTH, POPOVER_PADDING, 12.0);
+    // The title's line is a point higher than SwiftUI's, all above its text.
+    v.setEdgeInsets(NSEdgeInsets { top: POPOVER_PADDING - 1.0, ..v.edgeInsets() });
     fill_usage_popover(mtm, &v, s);
     settled(&v);
     *target.ivars().usage_column.borrow_mut() = Some(v.clone());
@@ -1893,8 +1895,6 @@ fn fill_usage_popover(mtm: MainThreadMarker, v: &NSStackView, s: &UsageSnapshot)
     let width = POPOVER_WIDTH - 2.0 * POPOVER_PADDING;
     let secondary = NSColor::secondaryLabelColor();
     let head = across(mtm, 8.0);
-    // The row as high as SwiftUI's; a text field's line is a point higher.
-    head.heightAnchor().constraintEqualToConstant(15.0).setActive(true);
     add(&head, &label(mtm, "Usage", &sans(13.0, Weight::Semibold), &NSColor::labelColor()));
     add(&head, &spacer(mtm));
     if s.is_loading {
