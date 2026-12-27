@@ -22,14 +22,37 @@ final class VaultProjectTreeTests: XCTestCase {
 
     // MARK: The dropdown
 
-    /// A folded family still lists a child with something running, so a
-    /// session is never hidden; an open one lists every child.
-    func testAFoldedFamilyKeepsItsBusyChildren() {
-        let kids = [project("A"), project("B"), project("C")]
-        let busy: (VaultProject) -> Bool = { $0.name == "B" }
-        XCTAssertEqual(ProjectTree.Node.shownChildren(kids, open: false, busy: busy).map(\.name), ["B"])
-        XCTAssertEqual(ProjectTree.Node.shownChildren(kids, open: true, busy: busy).map(\.name), ["A", "B", "C"])
-        XCTAssertEqual(ProjectTree.Node.shownChildren(kids, open: false, busy: { _ in false }), [])
+    /// A family is listed while it has a live session and folded when it
+    /// has none, until Ben chooses for it; then his choice holds.
+    func testAFamilyIsOpenWhileItHasSessionsUnlessBenChose() {
+        XCTAssertTrue(ProjectTree.isOpen("A", opened: [], folded: [], hasSessions: true))
+        XCTAssertFalse(ProjectTree.isOpen("A", opened: [], folded: [], hasSessions: false))
+        XCTAssertFalse(ProjectTree.isOpen("A", opened: [], folded: ["A"], hasSessions: true))
+        XCTAssertTrue(ProjectTree.isOpen("A", opened: ["A"], folded: [], hasSessions: false))
+        XCTAssertTrue(ProjectTree.isOpen("A", opened: [], folded: ["B"], hasSessions: true))
+    }
+
+    /// Whatever is in a tab comes first, in the tab bar's order; the rest
+    /// keep the order they came in.
+    func testTabOrderPutsTabbedFirstByNumber() {
+        let tabs = ["a": 3, "c": 1, "e": 3]
+        XCTAssertEqual(ProjectTree.tabOrdered(["a", "b", "c", "d", "e"]) { tabs[$0] },
+                       ["c", "a", "e", "b", "d"])
+        XCTAssertEqual(ProjectTree.tabOrdered(["b", "d"]) { tabs[$0] }, ["b", "d"])
+    }
+
+    /// A family with a session in a tab sorts by its lowest tab number,
+    /// its children's included, ahead of a family waiting on Ben with none.
+    func testFamiliesReadDownThePanelInTabOrder() {
+        let nodes = ProjectTree.build([project("Cayda"), project("Personal"),
+                                       project("Investing", parent: "Personal"), project("Mumbai")])
+        let activity = ["Cayda": day(8), "Personal": day(1), "Investing": day(2), "Mumbai": day(5)]
+        let tabs = ["Cayda": 3, "Investing": 1]
+        let live = ["Mumbai": LiveSessionCounts(running: 0, attention: 1, noTab: 0)]
+        XCTAssertEqual(nodes.first { $0.project.name == "Personal" }?.firstTab { tabs[$0] }, 1)
+        XCTAssertEqual(ProjectTree.ordered(nodes, live: live, activity: { activity[$0.name]! },
+                                           firstTab: { $0.firstTab { tabs[$0] } }).map(\.project.name),
+                       ["Personal", "Cayda", "Mumbai"])
     }
 
     // MARK: Frontmatter

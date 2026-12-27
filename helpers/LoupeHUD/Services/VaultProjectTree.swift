@@ -597,10 +597,7 @@ struct LiveSessionLine: Identifiable, Equatable {
     /// `lines` with those in a tab first, in the tab bar's order, then the
     /// rest in the order given.
     static func byTab(_ lines: [LiveSessionLine]) -> [LiveSessionLine] {
-        let tabbed = lines.enumerated().filter { $0.element.tabNumber != nil }
-            .sorted { ($0.element.tabNumber ?? 0, $0.offset) < ($1.element.tabNumber ?? 0, $1.offset) }
-            .map(\.element)
-        return tabbed + lines.filter { $0.tabNumber == nil }
+        ProjectTree.tabOrdered(lines, tab: \.tabNumber)
     }
 }
 
@@ -674,13 +671,10 @@ enum ProjectTree {
             children.reduce(activity(project)) { max($0, activity($1)) }
         }
 
-        /// The children listed under the row: all of them when it is open,
-        /// else only those with something running (`busy`: a live session or
-        /// a process left out), so folding a family never hides a session
-        /// (Ben, 2026-12-26: "dropdown on first-level projects").
-        static func shownChildren(_ ordered: [VaultProject], open: Bool,
-                                  busy: (VaultProject) -> Bool) -> [VaultProject] {
-            open ? ordered : ordered.filter(busy)
+        /// The lowest tab number among the family's sessions, by folder
+        /// name; nil when none of them is in a tab here.
+        func firstTab(_ tabs: (String) -> Int?) -> Int? {
+            folderNames.compactMap(tabs).min()
         }
 
         /// The parent or any child has an overdue task.
@@ -722,13 +716,43 @@ enum ProjectTree {
         return roots.map { Node(project: $0, children: childrenOf[$0.name] ?? []) }
     }
 
-    /// Order top-level rows within one recency section: a family with a
-    /// session waiting on the user (the parent's own or any child's) floats
-    /// first, then a family with an overdue task, each compared as a boolean
-    /// so two such families keep their recency order relative to each other;
-    /// then most recent family activity first.
+    /// `items` with those in a tab first, in the tab bar's order, then the
+    /// rest in the order given: the one rule that puts sessions, children
+    /// and families in the order of their tab numbers (Ben, 2026-12-26:
+    /// "sessions listed similarly in numerical order").
+    static func tabOrdered<T>(_ items: [T], tab: (T) -> Int?) -> [T] {
+        let tabbed = items.enumerated().compactMap { i, item in tab(item).map { (number: $0, offset: i, item: item) } }
+            .sorted { ($0.number, $0.offset) < ($1.number, $1.offset) }
+            .map { $0.item }
+        return tabbed + items.filter { tab($0) == nil }
+    }
+
+    /// Whether a family's sessions and children are listed: Ben's own
+    /// choice when he has made one (`opened`, `folded`), else listed while
+    /// the family has a live session and folded away when it has none.
+    static func isOpen(_ family: String, opened: Set<String>, folded: Set<String>,
+                       hasSessions: Bool) -> Bool {
+        if opened.contains(family) { return true }
+        if folded.contains(family) { return false }
+        return hasSessions
+    }
+
+    /// Order top-level rows within one recency section: families with a
+    /// session in a tab first, by their lowest tab number (`firstTab`), so
+    /// the numbers read down the panel as they read across the tab bar.
+    /// Among the rest, a family with a session waiting on the user (the
+    /// parent's own or any child's) floats first, then a family with an
+    /// overdue task, each compared as a boolean so two such families keep
+    /// their recency order relative to each other; then most recent family
+    /// activity first.
     static func ordered(_ nodes: [Node], live: [String: LiveSessionCounts],
-                        activity: (VaultProject) -> Date, now: Date = Date()) -> [Node] {
+                        activity: (VaultProject) -> Date, now: Date = Date(),
+                        firstTab: (Node) -> Int? = { _ in nil }) -> [Node] {
+        tabOrdered(byNeed(nodes, live: live, activity: activity, now: now), tab: firstTab)
+    }
+
+    private static func byNeed(_ nodes: [Node], live: [String: LiveSessionCounts],
+                               activity: (VaultProject) -> Date, now: Date) -> [Node] {
         nodes.sorted { a, b in
             let wa = a.liveCounts(in: live).attention > 0
             let wb = b.liveCounts(in: live).attention > 0
