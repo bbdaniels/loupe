@@ -100,9 +100,9 @@ impl VaultProject {
     /// The full filesystem scan: one `parse_folder` per non-hidden folder,
     /// sorted. A symlink to a folder is skipped: the scan reads the
     /// `isDirectory` resource value, which does not follow it, while
-    /// `resolver::resolve_folder` (`fileExists`) follows it. Swift's order
-    /// among folders is the directory's, undefined; they are read by name
-    /// here so a run is repeatable.
+    /// `resolver::resolve_folder` (`fileExists`) follows it. Projects that
+    /// tie keep the directory's own order, as in Swift; off the Mac they are
+    /// read by name, so that a test is repeatable.
     pub fn scan(vault: &Path) -> Vec<VaultProject> {
         let Ok(entries) = std::fs::read_dir(vault) else { return sorted(vec![]) };
         let mut folders: Vec<(String, PathBuf)> = entries
@@ -111,7 +111,9 @@ impl VaultProject {
             .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
             .filter(|(n, _)| !n.starts_with('.'))
             .collect();
-        folders.sort();
+        if cfg!(not(target_os = "macos")) {
+            folders.sort();
+        }
         sorted(folders.iter().filter_map(|(_, p)| Self::parse_folder(p)).collect())
     }
 }
@@ -150,7 +152,7 @@ pub fn launch_cwd(cwds: &[String], exists: &dyn Fn(&str) -> bool, home: &str) ->
 }
 
 /// Active and wrapping-up first, each part by `updated` newest first (none
-/// is the distant past). Swift's sort is not stable; this one is.
+/// is the distant past). Ties keep their order, as Swift's sort does in practice.
 pub fn sorted(mut projects: Vec<VaultProject>) -> Vec<VaultProject> {
     projects.sort_by(|a, b| {
         if a.is_active() != b.is_active() {
