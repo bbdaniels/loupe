@@ -131,10 +131,9 @@ pub fn load(store: &dyn NoteStore, path: Option<&Path>) -> Option<String> {
 /// read as `currentProjects()` reads them. The service's when it has
 /// published some; when it has none but knows its vault, it is scanned and
 /// the result published (`refresh()`), with the lock not held across the
-/// scan ([`rescan`]); when it knows no vault yet, the app's launch scan is
-/// still running on a service of its own that will be swapped in, so the
-/// vault is scanned here, in place of Swift's wait for that scan. Returns
-/// the note written and how many projects it listed.
+/// scan ([`rescan`]); when it knows no vault, or another scan took over,
+/// the vault is scanned here, in place of Swift's wait for that scan.
+/// Returns the note written and how many projects it listed.
 pub fn ensure(vault: &Path, date: f64, now: f64, service: &Mutex<VaultProjectService>) -> Option<(PathBuf, usize)> {
     let mut count = 0;
     let path = crate::vault::manager::ensure_daily_note(vault, date, now, || {
@@ -146,8 +145,9 @@ pub fn ensure(vault: &Path, date: f64, now: f64, service: &Mutex<VaultProjectSer
         let projects = if !published.is_empty() {
             published
         } else if has_vault {
-            rescan(service);
-            lock().projects().to_vec()
+            // The launch's own scan may begin meanwhile and take over: this
+            // one publishes nothing then, and reads for itself.
+            if rescan(service) { lock().projects().to_vec() } else { VaultProject::scan(vault) }
         } else {
             VaultProject::scan(vault)
         };

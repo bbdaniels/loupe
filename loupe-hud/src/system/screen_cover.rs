@@ -23,9 +23,12 @@
 //! [`ScreenCover::session_lost`]; the tap thread's notifications call
 //! [`ScreenCover::cover_input`] and [`ScreenCover::panic`]; a fired timer
 //! calls [`ScreenCover::wake`]; the authentication answer calls
-//! [`ScreenCover::evaluated`]. The os.Logger lines are not ported.
+//! [`ScreenCover::evaluated`]. The log lines are in Swift's category, ScreenCover.
 
+use crate::log;
 use crate::vault::access::Defaults;
+
+const LOG_CATEGORY: &str = "ScreenCover";
 
 /// The cover's timings, in seconds unless named otherwise.
 pub mod timing {
@@ -312,8 +315,10 @@ impl ScreenCover {
         let trusted = sys.check_accessibility(false);
         if !trusted {
             sys.check_accessibility(true);
+            log::warning(LOG_CATEGORY, "Accessibility not granted — covering without input blocking");
         }
         if sys.screen_count() == 0 {
+            log::error(LOG_CATEGORY, "No screens — refusing to cover");
             return;
         }
         self.fail_count = 0;
@@ -327,6 +332,7 @@ impl ScreenCover {
         if !self.has_windows {
             self.stop_activity_timer(sys);
             sys.release_sleep();
+            log::error(LOG_CATEGORY, "Failed to build cover windows — rolled back");
             return;
         }
 
@@ -470,6 +476,7 @@ impl ScreenCover {
             return false;
         }
         if is_panic {
+            log::critical(LOG_CATEGORY, "Cover panic chord (local monitor), force uncovering");
             self.force_uncover(sys);
             return true;
         }
@@ -490,6 +497,7 @@ impl ScreenCover {
     /// dialog) has the keyboard.
     pub fn global_key_down(&mut self, sys: &mut dyn CoverSystem, key_code: i64, flags: u64) {
         if key_code == ESCAPE_KEY_CODE && is_panic_chord(flags) {
+            log::critical(LOG_CATEGORY, "Cover panic chord (global monitor), force uncovering");
             self.force_uncover(sys);
         }
     }
@@ -497,6 +505,7 @@ impl ScreenCover {
     /// The tap's panic notification. The observer lives for the life of the
     /// service, so it always works.
     pub fn panic(&mut self, sys: &mut dyn CoverSystem) {
+        log::critical(LOG_CATEGORY, "Cover panic chord — force uncovering");
         self.force_uncover(sys);
     }
 
@@ -573,6 +582,7 @@ impl ScreenCover {
         if !self.is_covered || !self.auth_in_progress {
             return;
         }
+        log::error(LOG_CATEGORY, &format!("Authentication abandoned: {message}"));
         if let Some(c) = self.active_context.take() {
             sys.invalidate_context(c);
         }
@@ -652,6 +662,7 @@ impl ScreenCover {
                 if !self.is_covered || !self.wants_input_blocking || sys.is_trusted() {
                     return;
                 }
+                log::critical(LOG_CATEGORY, "Accessibility revoked while covered — force uncovering");
                 self.last_error = Some("Accessibility permission revoked".into());
                 self.stop_accessibility_monitoring(sys);
                 sys.schedule(timing::ERROR_BEFORE_FORCE_UNCOVER, false, CoverWake::ForceUncover);
@@ -697,6 +708,7 @@ impl ScreenCover {
     /// A sleeping machine runs no agents, and a cover kept up declares user
     /// activity that wakes a closed MacBook again and again.
     pub fn will_sleep(&mut self, sys: &mut dyn CoverSystem) {
+        log::notice(LOG_CATEGORY, "System going to sleep, uncovering");
         self.force_uncover(sys);
     }
 }

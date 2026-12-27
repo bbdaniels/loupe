@@ -11,8 +11,8 @@
 //! that calls it (up to about 12 s), so the app shell calls it off the main
 //! thread. Swift logs "Closing orphan …" and a nonzero `claude stop` exit to
 //! os.Logger (subsystem com.bbdaniels.loupe.hud, category
-//! ClaudeProcessMonitor); [`close`] returns those lines instead, for the
-//! shell's logger, which is not part of this slice.
+//! ClaudeProcessMonitor); [`close`] returns those lines, and the shell logs
+//! them there.
 
 use super::classifier::{ClassifiedWorker, ClaudeProcessReport, ProcRow, ProcessTable};
 use super::snapshot::{self, run};

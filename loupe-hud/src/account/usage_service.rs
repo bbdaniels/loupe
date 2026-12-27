@@ -16,15 +16,18 @@
 //! thread and writes back only what it changed. The repeating 300 s timer
 //! that calls it (plus once at start, which Swift does from `init`) is the
 //! panel's, `platform::usage`; [`POLL_INTERVAL`] is the period it uses.
-//! Swift's `os.Logger` lines are not ported.
+//! The log lines are in Swift's category, UsageService.
 
 use super::arc_cookie::ArcCookieSource;
 use super::claude_web::ClaudeWebError;
 use super::secrets_vault::{Key, SecretsVault};
-use super::usage_models::{input, object, required, string, CachedUsage, DecodeError, UsageResponse};
+use super::usage_models::{input, object, required, string, CachedUsage, DecodeError, UsageResponse, UsageWindow};
+use crate::log::{self, Level};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
+
+const LOG_CATEGORY: &str = "UsageService";
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(300);
 /// About six missed polls.
@@ -104,6 +107,25 @@ impl From<DecodeError> for FetchError {
 
 /// The message a failed refresh leaves for the panel (the catch clauses
 /// after the auth retry).
+/// The log line of a failed fetch. A 401 or 403 and any other failure name
+/// the error, which Swift leaves private.
+fn log_failure(e: &FetchError) {
+    match e {
+        e if e.is_auth_failure() => log::private(LOG_CATEGORY, Level::Error, &format!("Auth failed: {}", e.localized_description())),
+        FetchError::Web(ClaudeWebError::CloudflareChallenge) => log::error(LOG_CATEGORY, "Cloudflare challenge unresolved"),
+        FetchError::Web(ClaudeWebError::Timeout) => log::error(LOG_CATEGORY, "Fetch timed out"),
+        e => log::private(LOG_CATEGORY, Level::Error, &format!("Fetch failed: {}", e.localized_description())),
+    }
+}
+
+/// The first 700 bytes of a reply, as the log shows them.
+fn head(data: &[u8]) -> String {
+    match std::str::from_utf8(&data[..data.len().min(700)]) {
+        Ok(s) => s.to_string(),
+        Err(_) => format!("<non-utf8 {}B>", data.len()),
+    }
+}
+
 pub fn error_message(e: &FetchError) -> String {
     match e {
         e if e.is_auth_failure() => SESSION_EXPIRED.into(),
@@ -124,8 +146,11 @@ pub fn first_org_uuid(data: &[u8]) -> Result<String, FetchError> {
 
 /// The usage payload, decoded, with the drift guard.
 pub fn usage_from(data: &[u8]) -> Result<UsageResponse, FetchError> {
-    let decoded = UsageResponse::decode(data)?;
+    let decoded = UsageResponse::decode(data).inspect_err(|e| {
+        log::error(LOG_CATEGORY, &format!("Usage decode failed: {e:?} payload: {}", head(data)));
+    })?;
     if decoded.is_schema_drift() {
+        log::error(LOG_CATEGORY, &format!("Usage decoded to all-nil windows (schema drift?) payload: {}", head(data)));
         return Err(UsageError::SchemaDrift.into());
     }
     Ok(decoded)
@@ -166,11 +191,13 @@ impl CookieVault for SecretsVault {
 pub fn save_cookie(vault: &dyn CookieVault, cookie: &str) {
     let trimmed = cookie.trim();
     vault.set_cookie((!trimmed.is_empty()).then(|| trimmed.to_string()));
+    log::info(LOG_CATEGORY, "claude.ai cookie saved to vault");
 }
 
 /// `deleteCookie`.
 pub fn delete_cookie(vault: &dyn CookieVault) {
     vault.set_cookie(None);
+    log::info(LOG_CATEGORY, "claude.ai cookie deleted from vault");
 }
 
 /// `adoptArcCookie(replacing:)`: Arc's `sessionKey` when it differs from
@@ -189,6 +216,7 @@ pub fn adopt_arc_cookie(vault: &dyn CookieVault, arc: &dyn ArcCookieSource, curr
         return None;
     }
     save_cookie(vault, &fresh);
+    log::info(LOG_CATEGORY, "claude.ai cookie imported from Arc");
     Some(fresh)
 }
 
@@ -303,6 +331,7 @@ impl UsageService {
                         }
                     }
                     self.error_message = Some(error_message(&e));
+                    log_failure(&e);
                     break;
                 }
             }
@@ -345,6 +374,8 @@ impl UsageService {
         let uuid = self.org_uuid.clone().ok_or(UsageError::NoOrganization)?;
         let fetched = usage_from(&fx.fetcher.json(&format!("/api/organizations/{uuid}/usage"), cookie)?)?;
         self.usage = Some(fetched.clone());
+        let percent = |w: &Option<UsageWindow>| w.as_ref().map_or(-1.0, |w| w.utilization);
+        log::info(LOG_CATEGORY, &format!("Usage refreshed: 5h={}% 7d={}%", percent(&fetched.five_hour), percent(&fetched.seven_day)));
         let now = (fx.now)();
         self.last_fetched = Some(now);
         // Swift calls `Date()` twice; one clock reading serves both here.

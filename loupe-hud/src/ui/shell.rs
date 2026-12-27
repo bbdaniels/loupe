@@ -1108,7 +1108,7 @@ fn close_orphan(mtm: MainThreadMarker, w: ClassifiedWorker) {
     }
     std::thread::spawn(move || {
         for line in monitor::close(&SystemControl::new(), &w) {
-            eprintln!("loupe-hud: close: {line}");
+            crate::log::notice("ClaudeProcessMonitor", &line);
         }
     });
 }
@@ -1346,6 +1346,9 @@ impl launch::SetupSteps for AppSetup {
         let path = crate::vault::access::current_vault_path(&crate::platform::defaults::UserDefaults::standard(), |p| {
             Path::new(p).is_dir()
         });
+        if path.is_none() {
+            crate::vault::access::log_missing_vault(&crate::platform::defaults::UserDefaults::standard());
+        }
         if let Some(mtm) = MainThreadMarker::new() {
             start_ingest(mtm, path.clone());
         }

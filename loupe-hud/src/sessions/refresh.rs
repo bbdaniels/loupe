@@ -321,12 +321,12 @@ impl SessionHistory {
         let live = (self.hooks.live_session_ids)();
         let scan = (self.scanner)(&heads, &live);
         let imac = scan.sessions.iter().filter(|s| s.host == SessionHost::IMac).count();
-        eprintln!(
+        crate::log::info("SessionHistory", &format!(
             "session scan: {} sessions ({imac} from the iMac), {} heads classified, in {} ms",
             scan.sessions.len(),
             scan.changed_heads.len(),
             started.elapsed().as_millis()
-        );
+        ));
         self.publish(|s| s.sessions = scan.sessions);
         self.index.save_heads(&scan.changed_heads, &scan.removed_paths);
         self.update_index();
@@ -346,10 +346,10 @@ impl SessionHistory {
             let (outcome, changed) = mirror_pass(&|| me.mirror.signature(), &|| me.mirror.run());
             let ms = started.elapsed().as_millis();
             match outcome {
-                MirrorOutcome::Synced => eprintln!("iMac mirror: synced in {ms} ms, changed: {changed}"),
+                MirrorOutcome::Synced => crate::log::info("SessionHistory", &format!("iMac mirror: synced in {ms} ms, changed: {changed}")),
                 MirrorOutcome::Busy => {}
                 MirrorOutcome::Failed(reason) => {
-                    eprintln!("iMac mirror: {reason} (after {ms} ms, changed: {changed})")
+                    crate::log::error("SessionHistory", &format!("iMac mirror: {reason} (after {ms} ms, changed: {changed})"))
                 }
             }
             me.mirror_running.store(false, Ordering::SeqCst);

@@ -224,7 +224,7 @@ impl MenuBarHiding {
         if self.held.is_none() || self.restrictor.enforcer() == self.held_by {
             return;
         }
-        eprintln!("MenuBarHiding: MenuBarAgent restarted, so its allow-list is gone; asking again");
+        crate::log::notice("MenuBarHiding", "MenuBarHiding: MenuBarAgent restarted, so its allow-list is gone; asking again");
         self.drop_hold();
         self.changed();
         if self.is_remembered() {
@@ -265,7 +265,7 @@ impl MenuBarHiding {
                 // Fail open: the bar stays as it was and the checkmark agrees.
                 // The setting stays, so the menu item or the next launch asks
                 // again.
-                eprintln!("MenuBarHiding: macOS refused the allow-list: {error}");
+                crate::log::notice("MenuBarHiding", &format!("MenuBarHiding: macOS refused the allow-list: {error}"));
                 self.last_error = Some(error);
             }
         }

@@ -19,8 +19,8 @@
 //! is a blocking driver that runs them in order. The HUD's driver, with the
 //! 15 second poll (each tick calls `refresh()`) and the
 //! `UserDefaults.didChangeNotification` observer (each change calls
-//! `sync_with_permission_mode()`), is `ui/remote_server.rs`. The os.Logger
-//! lines are not ported.
+//! `sync_with_permission_mode()`), is `ui/remote_server.rs`. The log
+//! lines are in Swift's category, RemoteControlServer.
 
 use crate::procs::classifier::{ClaudeProcKind, ProcessTable};
 use crate::procs::parent_watch::is_swift_whitespace;
@@ -28,6 +28,8 @@ use crate::vault::access::Defaults;
 use std::path::{Path, PathBuf};
 
 // MARK: - RemoteControlReload
+
+const LOG_CATEGORY: &str = "RemoteControlServer";
 
 /// A change to the server that stops the running job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -733,6 +735,7 @@ impl RemoteControlServer {
         {
             return None;
         }
+        crate::log::info(LOG_CATEGORY, "Permission mode changed; reloading the Remote Control server");
         self.request(RemoteControlChange::Reload)
     }
 
@@ -760,6 +763,11 @@ impl RemoteControlServer {
             return self.apply_waiting();
         }
         if must_wait(seen.pid.is_some(), seen.live) {
+            let change = match change {
+                RemoteControlChange::Reload => "reload",
+                RemoteControlChange::TurnOff => "turnOff",
+            };
+            crate::log::info(LOG_CATEGORY, &format!("Remote Control {change} waits for {} sessions", seen.live));
             return None;
         }
         self.is_busy = true;
@@ -775,6 +783,9 @@ impl RemoteControlServer {
         sys: &dyn RemoteControlSystem,
     ) -> Vec<Job> {
         self.is_busy = false;
+        if let RemoteControlOutcome::Failed(why) = &outcome {
+            crate::log::error(LOG_CATEGORY, why);
+        }
         match outcome {
             RemoteControlOutcome::Applied | RemoteControlOutcome::Failed(_) => {
                 if self.waiting == Some(change) {

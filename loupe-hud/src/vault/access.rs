@@ -301,6 +301,16 @@ pub fn current_vault_path(defaults: &dyn Defaults, is_dir: impl Fn(&str) -> bool
     decide(&chosen.path, is_dir(&chosen.path), &Bookmark::None).path
 }
 
+/// The log line for a vault that is saved but whose folder is gone, when
+/// [`current_vault_path`] finds none at launch.
+pub fn log_missing_vault(defaults: &dyn Defaults) {
+    let saved = VaultSettings::load_from_defaults(defaults);
+    if let Some(v) = launch_choice(&saved, defaults.string(LAST_USED_VAULT_KEY).as_deref()) {
+        let line = format!("Vault folder does not exist: {} ({})", v.path, v.name);
+        crate::log::private("VaultManager", crate::log::Level::Error, &line);
+    }
+}
+
 /// After removing `removed` from the saved list (`removeVault`): the vault
 /// to switch to when the removed one was current, the first remaining one;
 /// None means there is no vault left, or nothing to switch.

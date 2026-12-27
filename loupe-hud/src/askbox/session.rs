@@ -164,7 +164,7 @@ impl AskSession {
         }
         self.listeners.notify();
         if let Outcome::Failed(reason) = &outcome {
-            eprintln!("AskSession: ask {id}: {reason}");
+            crate::log::error("AskSession", &format!("ask {id}: {reason}"));
         }
         if let Some(report) = report {
             report(outcome);
@@ -205,7 +205,7 @@ impl AskSession {
     }
 
     fn verdict_refused(&self, waiting: &[Entry], request_id: &str, reason: &str, refused: Option<&Refused>) {
-        eprintln!("AskSession: verdict on {request_id} not taken: {reason}");
+        crate::log::error("AskSession", &format!("verdict on {request_id} not taken: {reason}"));
         let said = format!("The verdict was not taken: {reason}");
         {
             let mut state = self.state.lock().unwrap();
@@ -227,7 +227,7 @@ impl AskSession {
     fn save(&self, log: &AskLog) {
         let Some(file) = &self.file else { return };
         if let Err(e) = crate::vault::write_atomically(file, &log.encoded()) {
-            eprintln!("AskSession: ask log not written: {e}");
+            crate::log::error("AskSession", &format!("ask log not written: {e}"));
         }
     }
 }
@@ -255,7 +255,7 @@ pub fn deliver(message: &str, gate: &dyn GateRunner, clock: &dyn Clock, report: 
     };
     let mut asked = ask();
     if asked == Asked::NoSession {
-        eprintln!("AskSession: no session, launching rc-{}", ask_box::SESSION);
+        crate::log::info("AskSession", &format!("no session, launching rc-{}", ask_box::SESSION));
         let launched = gate.run_gate(
             SessionHost::Mac,
             &ask_box::launch_arguments(),

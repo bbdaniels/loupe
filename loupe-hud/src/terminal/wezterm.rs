@@ -318,7 +318,7 @@ impl LightsPublisher {
                 true
             }
             Err(e) => {
-                eprintln!("WezTerm lights not written: {e}");
+                crate::log::error("WezTerm", &format!("WezTerm lights not written: {e}"));
                 false
             }
         }
@@ -414,7 +414,7 @@ pub fn send_text(cli: &dyn WezTermCli, text: &str, pane_id: i64) -> Option<Strin
         return Some(error);
     }
     if cli.run(&activate_pane_args(pane_id)).is_none() {
-        eprintln!("WezTerm did not activate pane {pane_id}");
+        crate::log::error("WezTerm", &format!("WezTerm did not activate pane {pane_id}"));
     }
     None
 }
@@ -444,7 +444,7 @@ pub fn open_imac(cli: &dyn WezTermCli, workspace: &dyn Workspace, session: &str,
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| crate::vault::write_atomically(&path, &line));
     if let Err(e) = written {
-        eprintln!("Loupe open request not written: {e}");
+        crate::log::error("WezTerm", &format!("Loupe open request not written: {e}"));
         return false;
     }
     workspace.activate_loupe()
@@ -490,7 +490,7 @@ pub fn open_now(
         listed = wait_for_panes(cli, |p| !p.is_empty(), sleep);
     }
     let Some(listed) = listed else {
-        eprintln!("WezTerm did not answer; no tab for {title}");
+        crate::log::error("WezTerm", &format!("WezTerm did not answer; no tab for {title}"));
         return;
     };
     match plan(find(&listed).as_ref(), &listed) {
@@ -505,7 +505,7 @@ pub fn open_now(
                 Some(id) => {
                     cli.run(&set_tab_title_args(id, title));
                 }
-                None => eprintln!("WezTerm did not spawn a tab for {title}"),
+                None => crate::log::error("WezTerm", &format!("WezTerm did not spawn a tab for {title}")),
             }
         }
     }

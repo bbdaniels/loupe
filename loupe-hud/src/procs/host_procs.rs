@@ -355,7 +355,7 @@ impl HostProcs {
         Some(std::thread::spawn(move || {
             for tree in &todo {
                 if let Some(why) = me.reap(tree) {
-                    eprintln!("{}", stop_failure_line(tree, &why));
+                    crate::log::notice("HostProcs", &stop_failure_line(tree, &why));
                 }
             }
             done();

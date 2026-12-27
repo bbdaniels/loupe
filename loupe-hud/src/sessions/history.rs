@@ -201,14 +201,14 @@ impl SessionTitler {
                     }
                 }
                 Err(why) => {
-                    eprintln!("session title: generation failed for {}: {why}", c.id);
+                    crate::log::error("SessionHistory", &format!("session title: generation failed for {}: {why}", c.id));
                     self.failed_at.insert(c.id.clone(), clock());
                     break; // the cause is usually shared: the next pass tries again
                 }
             }
         }
         if calls > 0 {
-            eprintln!("session titles: {calls} generated");
+            crate::log::info("SessionHistory", &format!("session titles: {calls} generated"));
         }
         calls
     }
@@ -367,7 +367,7 @@ impl TranscriptIndex {
         let db = match Connection::open(path) {
             Ok(c) => Some(c),
             Err(e) => {
-                eprintln!("transcript index: cannot open {path}: {e}");
+                crate::log::error("SessionHistory", &format!("transcript index: cannot open {path}: {e}"));
                 None
             }
         };
@@ -408,7 +408,7 @@ impl TranscriptIndex {
 
     fn exec(db: &Connection, sql: &str) {
         if let Err(e) = db.execute_batch(sql) {
-            eprintln!("transcript index: {e}");
+            crate::log::error("SessionHistory", &format!("transcript index: {e}"));
         }
     }
 
@@ -464,7 +464,7 @@ impl TranscriptIndex {
                 changed += 1;
             }
         }
-        eprintln!("transcript index: {changed}/{} files updated in {} ms", files.len(), started.elapsed().as_millis());
+        crate::log::info("SessionHistory", &format!("transcript index: {changed}/{} files updated in {} ms", files.len(), started.elapsed().as_millis()));
         changed
     }
 

@@ -24,15 +24,18 @@
 //! channel. Swift's `unlock()` is async; here it blocks its caller until the
 //! queue has run the unlock.
 //!
-//! Not ported: the NSLog and os.Logger lines (category SecretsVault). None
-//! carried a secret.
+//! The log lines (category SecretsVault) carry no secret.
 
 use super::security_tool::{self, Read, SecurityRunner, Write};
+use crate::log::{self, Level};
 use crate::vault::access::Defaults;
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const LOG_CATEGORY: &str = "SecretsVault";
+const STAYS_LOCKED: &str = "Vault stays locked: Keychain load failed";
 
 /// Kept through the renames to Loupe (2026-11-08) and LoupeHUD (2026-11-20):
 /// the item is read by this literal name, never by the bundle id.
@@ -177,7 +180,10 @@ impl SecretsVault {
     pub fn write(&self, key: Key, value: Option<String>) -> bool {
         let snapshot = {
             let mut cached = lock(&self.inner.cached);
-            let Some(s) = cached.as_mut() else { return false };
+            let Some(s) = cached.as_mut() else {
+                log::error(LOG_CATEGORY, "Write refused: vault is locked");
+                return false;
+            };
             s.set(key, value);
             s.clone()
         };
@@ -238,12 +244,19 @@ impl Inner {
         }
         let migrated = lock(&self.defaults).bool(MIGRATION_KEY);
         if !migrated {
+            log::notice(LOG_CATEGORY, "[SecretsVault] Running one-time migration from legacy keychain items");
             let (legacy, read_failed) = self.load_legacy_secrets();
             *lock(&self.cached) = Some(legacy.clone());
             let persisted = self.persist(&legacy);
             if persisted && !read_failed {
                 self.delete_legacy_items();
                 lock(&self.defaults).set_bool(MIGRATION_KEY, true);
+                log::notice(LOG_CATEGORY, "[SecretsVault] Migration complete — legacy items deleted");
+            } else {
+                log::notice(
+                    LOG_CATEGORY,
+                    &format!("[SecretsVault] Migration incomplete (persisted={persisted}, readFailed={read_failed}) — legacy items kept"),
+                );
             }
             return;
         }
@@ -251,19 +264,31 @@ impl Inner {
             Read::Found(data) => {
                 if let Some(secrets) = Secrets::decode(&data) {
                     *lock(&self.cached) = Some(secrets);
+                    return;
                 }
                 // An undecodable blob: stay locked so no write can replace it.
+                log::notice(LOG_CATEGORY, "[SecretsVault] Vault blob did not decode");
+                log::error(LOG_CATEGORY, STAYS_LOCKED);
             }
             Read::NotFound => *lock(&self.cached) = Some(Secrets::default()),
             // A refused or unanswered dialog or a keychain error: stay
             // locked so no write can replace the stored secrets.
-            Read::Failed(_) | Read::TimedOut | Read::Busy => {}
+            other @ (Read::Failed(_) | Read::TimedOut | Read::Busy) => {
+                log::notice(LOG_CATEGORY, &format!("[SecretsVault] Vault load failed: {other:?}"));
+                log::error(LOG_CATEGORY, STAYS_LOCKED);
+            }
         }
     }
 
     /// Saves the whole blob; true once the item holds it.
     fn persist(&self, secrets: &Secrets) -> bool {
-        self.keychain.save(SERVICE, ACCOUNT, &secrets.encoded(), WRITE_TIMEOUT) == Write::Saved
+        let result = self.keychain.save(SERVICE, ACCOUNT, &secrets.encoded(), WRITE_TIMEOUT);
+        if result != Write::Saved {
+            log::notice(LOG_CATEGORY, &format!("[SecretsVault] Vault item not saved: {result:?}"));
+            return false;
+        }
+        log::notice(LOG_CATEGORY, "[SecretsVault] Vault item saved successfully");
+        true
     }
 
     /// The legacy secrets, and whether any item that exists could not be
@@ -275,7 +300,8 @@ impl Inner {
         let mut read_legacy = |(service, account): (&str, &str)| match self.keychain.read(service, account, READ_TIMEOUT) {
             Read::NotFound => None,
             Read::Found(data) => String::from_utf8(data).ok(),
-            Read::Failed(_) | Read::TimedOut | Read::Busy => {
+            other @ (Read::Failed(_) | Read::TimedOut | Read::Busy) => {
+                log::private(LOG_CATEGORY, Level::Warning, &format!("Legacy item {service}/{account} unreadable: {other:?}"));
                 read_failed = true;
                 None
             }

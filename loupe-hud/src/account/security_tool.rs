@@ -25,14 +25,16 @@
 //! `/usr/bin/security`, so it reports that the tool could not start (which a
 //! read gives as `Failed(-1)`, as Swift does).
 //!
-//! Not ported: the os.Logger lines (category SecurityTool). None carried a
-//! secret; the outcomes they reported are the return values here.
+//! The log lines (category SecurityTool) carry no secret.
 
+use crate::log;
 use std::io::{Read as _, Write as _};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const LOG_CATEGORY: &str = "SecurityTool";
 
 pub const PATH: &str = "/usr/bin/security";
 /// `security`'s exit status when the item does not exist.
@@ -161,7 +163,13 @@ pub trait SecurityRunner: Send + Sync {
 /// Reads an item's secret.
 pub fn read(runner: &dyn SecurityRunner, service: &str, account: &str, timeout: Duration) -> Read {
     match runner.run(&find_arguments(service, account), None, timeout) {
-        Outcome::Exited(status, output) => read_result(status, &output),
+        Outcome::Exited(status, output) => {
+            let result = read_result(status, &output);
+            if let Read::Failed(s) = result {
+                log::error(LOG_CATEGORY, &format!("Reading {service}/{account} failed: exit {s}"));
+            }
+            result
+        }
         Outcome::TimedOut => Read::TimedOut,
         Outcome::Busy => Read::Busy,
         Outcome::NotStarted => Read::Failed(-1),
@@ -171,10 +179,16 @@ pub fn read(runner: &dyn SecurityRunner, service: &str, account: &str, timeout: 
 /// Adds the item or replaces its secret, then reads it back. The read back
 /// gets its own full timeout, as in Swift.
 pub fn save(runner: &dyn SecurityRunner, service: &str, account: &str, secret: &[u8], timeout: Duration) -> Write {
-    let Some(command) = add_command(service, account, secret) else { return Write::Refused };
+    let Some(command) = add_command(service, account, secret) else {
+        log::error(LOG_CATEGORY, &format!("Not saving {service}/{account}: names need quoting or the secret is too long"));
+        return Write::Refused;
+    };
     match runner.run(&["-i".to_string()], Some(command.as_bytes()), timeout) {
         Outcome::Exited(0, _) => {}
-        Outcome::Exited(status, _) => return Write::Failed(status),
+        Outcome::Exited(status, _) => {
+            log::error(LOG_CATEGORY, &format!("Saving {service}/{account} failed: exit {status}"));
+            return Write::Failed(status);
+        }
         Outcome::TimedOut => return Write::TimedOut,
         Outcome::Busy => return Write::Busy,
         Outcome::NotStarted => return Write::Failed(-1),
@@ -183,7 +197,10 @@ pub fn save(runner: &dyn SecurityRunner, service: &str, account: &str, secret: &
         Read::Found(stored) if stored == secret => Write::Saved,
         Read::TimedOut => Write::TimedOut,
         Read::Busy => Write::Busy,
-        _ => Write::Mismatch,
+        _ => {
+            log::error(LOG_CATEGORY, &format!("Saved {service}/{account}, but it reads back different"));
+            Write::Mismatch
+        }
     }
 }
 
@@ -244,6 +261,7 @@ impl SecurityRunner for SystemSecurity {
         {
             let mut busy = self.outstanding.lock().unwrap_or_else(|e| e.into_inner());
             if *busy {
+                log::warning(LOG_CATEGORY, "security is still waiting on an earlier call; not starting another");
                 return Outcome::Busy;
             }
             *busy = true;
@@ -260,8 +278,9 @@ impl SecurityRunner for SystemSecurity {
             .spawn();
         let mut child = match spawned {
             Ok(c) => c,
-            Err(_) => {
+            Err(e) => {
                 release();
+                log::error(LOG_CATEGORY, &format!("Could not start security: {e}"));
                 return Outcome::NotStarted;
             }
         };
@@ -293,7 +312,16 @@ impl SecurityRunner for SystemSecurity {
                 let output = out_rx.recv().unwrap_or_default();
                 Outcome::Exited(status, output)
             }
-            Err(_) => Outcome::TimedOut,
+            Err(_) => {
+                log::warning(
+                    LOG_CATEGORY,
+                    &format!(
+                        "security has not answered in {} s (a dialog may be waiting); stopped waiting, left it running",
+                        timeout.as_secs()
+                    ),
+                );
+                Outcome::TimedOut
+            }
         }
     }
 }

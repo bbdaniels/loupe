@@ -15,6 +15,7 @@
 //! dependency is added.
 
 use super::usage_models::{double, if_present, input, object, required, string, DecodeError, R};
+use crate::log;
 use crate::procs::json_int;
 use crate::vault::access::base64_opt;
 use serde_json::Value;
@@ -123,14 +124,23 @@ impl Default for DevTools {
 
 impl ArcCookieSource for DevTools {
     fn session_key(&self) -> Option<String> {
-        let body = http_get(&self.host, self.port, "/json/version", VERSION_TIMEOUT).ok()?;
-        let url = websocket_url(&body)?;
-        let mut socket = WebSocket::connect(&url, SOCKET_TIMEOUT).ok()?;
+        self.read_key().unwrap_or_else(|e| {
+            log::private("UsageService", log::Level::Info, &format!("Arc cookie read failed: {e}"));
+            None
+        })
+    }
+}
+
+impl DevTools {
+    fn read_key(&self) -> IoResult<Option<String>> {
+        let body = http_get(&self.host, self.port, "/json/version", VERSION_TIMEOUT)?;
+        let url = websocket_url(&body).ok_or_else(|| std::io::Error::other("no websocket URL in the version"))?;
+        let mut socket = WebSocket::connect(&url, SOCKET_TIMEOUT)?;
         let key = (|| {
-            socket.send_text(REQUEST.as_bytes()).ok()?;
+            socket.send_text(REQUEST.as_bytes())?;
             loop {
-                if let Verdict::Answer(key) = reply(&socket.receive().ok()?) {
-                    return key;
+                if let Verdict::Answer(key) = reply(&socket.receive()?) {
+                    return Ok(key);
                 }
             }
         })();

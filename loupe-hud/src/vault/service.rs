@@ -153,10 +153,7 @@ impl VaultProjectService {
             return false;
         }
         let active = out.iter().filter(|p| p.is_active()).count();
-        crate::log::public(
-            "VaultProjectService",
-            crate::log::Level::Info,
-            &format!("vault projects refreshed: {} total, {active} active", out.len()),
+        crate::log::info("VaultProjectService", &format!("vault projects refreshed: {} total, {active} active", out.len()),
         );
         self.publish(out);
         true

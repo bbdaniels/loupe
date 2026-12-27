@@ -12,8 +12,6 @@
 //! refresh. It is called from `AppState.setup()` only; the selftest builds
 //! the row from a made-up state and never starts the server, so no test or
 //! selftest loads or unloads a real launchd agent.
-//!
-//! The os.Logger lines are not ported (as in the ported service).
 
 use std::cell::RefCell;
 use std::ptr::NonNull;

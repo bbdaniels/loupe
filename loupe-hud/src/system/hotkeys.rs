@@ -11,7 +11,7 @@
 //! through objc2-app-kit, with `removeMonitor`) is deferred to the app shell
 //! (slice V1, "Global hotkeys hookup").
 //!
-//! Not ported: the os.Logger info lines (category Hotkey).
+//! The log lines are in Swift's category, Hotkey.
 
 /// `NSEvent.ModifierFlags`, by its raw value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +119,7 @@ impl<A: Clone> HotkeyService<A> {
             self.monitors.install();
             self.is_registered = true;
         }
+        crate::log::info("Hotkey", &format!("Global hotkey registered: {}", shortcut.name));
     }
 
     /// The action of the first binding that matches, if any. The global
@@ -134,6 +135,7 @@ impl<A: Clone> HotkeyService<A> {
         self.monitors.remove();
         self.bindings.clear();
         self.is_registered = false;
+        crate::log::info("Hotkey", "Global hotkeys unregistered");
     }
 }
 

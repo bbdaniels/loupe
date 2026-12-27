@@ -144,6 +144,7 @@ pub fn setup(s: &mut dyn SetupSteps) {
     s.refresh_session_history();
     s.start_periodic_history_refresh();
     s.unlock_secrets_then_reread_cookie();
+    crate::log::info("AppState", "AppState setup complete");
 }
 
 #[cfg(test)]

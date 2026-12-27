@@ -636,7 +636,7 @@ pub fn reap_stale_at_launch(home: String) -> std::thread::JoinHandle<()> {
         if doomed.is_empty() {
             return;
         }
-        eprintln!("Launch sweep: reaping {} stale agent sessions", doomed.len());
+        crate::log::info("AgentsService", &format!("Launch sweep: reaping {} stale agent sessions", doomed.len()));
         let claude = claude_path(&home);
         for id in doomed {
             let _ = claude_capture(&claude, &["rm".to_string(), id], None);
@@ -993,7 +993,7 @@ impl AgentsService {
         let _ = crate::vault::write_atomically(&file, &String::from_utf8_lossy(&data));
         for key in open {
             if let Some(a) = by_key.get(&key) {
-                eprintln!("Reopening the tab of {} for this Loupe run", a.name);
+                crate::log::info("AgentsService", &format!("Reopening the tab of {} for this Loupe run", a.name));
                 self.open(a);
             }
         }
@@ -1046,7 +1046,7 @@ impl AgentsService {
         if doomed.is_empty() {
             return 0;
         }
-        eprintln!("Reaping {} stale agent sessions (dead worker, non-terminal state, >7d)", doomed.len());
+        crate::log::info("AgentsService", &format!("Reaping {} stale agent sessions (dead worker, non-terminal state, >7d)", doomed.len()));
         self.state.lock().unwrap_or_else(|e| e.into_inner()).last_reap_at = Some(now());
         let claude = claude_path(&self.deps.home);
         let me = self.me.clone();

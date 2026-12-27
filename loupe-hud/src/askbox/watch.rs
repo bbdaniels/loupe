@@ -111,7 +111,7 @@ impl AskBoxWatch {
             (event, inner.context.clone())
         };
         if let Some(Event::Send { words, hold }) = event {
-            eprintln!("AskBox: session box: sending {} characters (hold {hold})", crate::sessions::char_count(&words));
+            crate::log::info("AskBox", &format!("session box: sending {} characters (hold {hold})", crate::sessions::char_count(&words)));
             let weak = Arc::downgrade(&self.inner);
             let report: super::session::Report = Arc::new(move |outcome| settle(&weak, hold, outcome));
             self.session.send(&words, context, false, Some(report));
@@ -158,7 +158,7 @@ fn settle(inner: &Weak<Mutex<Inner>>, hold: u64, outcome: Outcome) {
     let Some(inner) = inner.upgrade() else { return };
     let mut inner = inner.lock().unwrap();
     if let Outcome::Failed(reason) = &outcome {
-        eprintln!("AskBox: session box: {reason}");
+        crate::log::error("AskBox", &format!("session box: {reason}"));
     }
     inner.ask_box.settle(hold, outcome);
     inner.show();
