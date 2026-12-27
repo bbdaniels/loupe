@@ -21,8 +21,10 @@ pub const SEGMENT_RADIUS: f64 = 1.5;
 pub const SEGMENT_GAP: f64 = 2.0;
 /// An empty segment's fill: secondary at this opacity.
 pub const EMPTY_SEGMENT_OPACITY: f64 = 0.25;
-/// The popover's width.
+/// The popover's width, its padding included, and the padding.
 pub const POPOVER_WIDTH: f64 = 260.0;
+pub const POPOVER_PADDING: f64 = 14.0;
+pub const OVERAGE: &str = "Overage";
 
 /// What the meter and popover read from the usage service.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -130,10 +132,7 @@ impl UsageSnapshot {
             (Some(u), err) => PopoverBody::Usage {
                 warning: err.clone().filter(|_| self.is_stale),
                 rows: rows(u, now),
-                overage: u.extra_usage.as_ref().filter(|e| e.is_enabled).map(|e| match e.utilization {
-                    Some(p) => format!("{}%", p.round() as i64),
-                    None => "enabled".into(),
-                }),
+                overage: u.extra_usage.as_ref().filter(|e| e.is_enabled).map(|e| e.utilization.map(|p| format!("{}%", p.round() as i64))),
                 updated: self.last_fetched.map(|f| format!("Updated {}", abbreviated(f, now))),
             },
             (None, None) => PopoverBody::Loading,
@@ -158,7 +157,9 @@ pub const LOADING: &str = "Loading\u{2026}";
 pub enum PopoverBody {
     NoCookie,
     Error(String),
-    Usage { warning: Option<String>, rows: Vec<UsageRow>, overage: Option<String>, updated: Option<String> },
+    /// `overage` when extra usage is on: its percent, or none given
+    /// ("enabled").
+    Usage { warning: Option<String>, rows: Vec<UsageRow>, overage: Option<Option<String>>, updated: Option<String> },
     Loading,
 }
 
@@ -310,7 +311,7 @@ mod tests {
         assert_eq!(rows[1].percent, "0%");
         assert_eq!(rows[1].reset, "window reset");
         assert_eq!(rows[0].reset, "resets in 2 days");
-        assert_eq!(overage.as_deref(), Some("enabled"));
+        assert_eq!(overage, Some(None), "on, with no percent given");
         assert_eq!(updated.as_deref(), Some("Updated 2 min. ago"));
         assert_eq!(warning, None);
         u_legacy();

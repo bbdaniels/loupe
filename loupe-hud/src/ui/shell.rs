@@ -650,6 +650,7 @@ fn with_shell<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
 fn header_services(s: &Shell) -> Option<super::header::HeaderServices> {
     let gate_live = s.gate_live.clone()?;
     Some(super::header::HeaderServices {
+        read_only: false,
         launch: Arc::new(PlatformLaunch { gate_live: gate_live.clone() }),
         gate_live,
         usage: s.usage.clone(),

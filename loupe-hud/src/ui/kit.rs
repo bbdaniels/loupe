@@ -22,16 +22,17 @@ use std::cell::RefCell;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAppearance, NSBox, NSClipView, NSColor, NSColorSpace, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSLayoutAttribute,
     NSLayoutConstraintOrientation, NSLineBreakMode, NSLineBreakStrategy, NSMutableParagraphStyle, NSParagraphStyle, NSParagraphStyleAttributeName, NSScrollView, NSStackView, NSStackViewDistribution, NSTextField,
-    NSUserInterfaceLayoutOrientation, NSView,
+    NSEventMask, NSEventType, NSUserInterfaceLayoutOrientation, NSView, NSWindowOrderingMode,
 };
 use objc2_foundation::{
-    NSAttributedString, NSMutableAttributedString, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSString,
+    NSAttributedString, NSMutableAttributedString, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
+use objc2_quartz_core::{kCAMediaTimingFunctionEaseInEaseOut, CABasicAnimation, CAMediaTiming, CAMediaTimingFunction};
 
 use super::markdown::custom_box;
 use crate::markdown::layout::Tint;
@@ -112,6 +113,12 @@ pub(super) fn text_piece(text: &str, color: &NSColor, font: &NSFont, breaks: Opt
 /// The lines of a drawn paragraph as high as SwiftUI's when one of its runs
 /// is in a face AppKit draws higher ([`line_height`]).
 pub(super) fn natural_lines(s: &NSAttributedString) -> Retained<NSMutableAttributedString> {
+    lines_held(s, line_height)
+}
+
+/// The lines of a drawn paragraph as high as `line_height` says for the
+/// highest of its runs.
+pub(super) fn lines_held(s: &NSAttributedString, line_height: impl Fn(&NSFont) -> Option<f64>) -> Retained<NSMutableAttributedString> {
     let out = NSMutableAttributedString::from_attributed_nsstring(s);
     let mut height: Option<f64> = None;
     let mut at = 0;
@@ -344,6 +351,122 @@ pub(super) fn scroll_to(scroll: &NSScrollView, y: f64) {
     let most = scroll.documentView().map_or(0.0, |d| d.frame().size.height) - clip.bounds().size.height;
     clip.scrollToPoint(NSPoint::new(0.0, y.min(most).max(0.0)));
     scroll.reflectScrolledClipView(&clip);
+}
+
+// MARK: - Pressing
+
+/// How a plain button looks while the pointer holds it down.
+pub(super) const PRESSED_OPACITY: f64 = 0.7;
+
+/// The pointer went down on `view`: drawn at `opacity` while it is held
+/// there, and whether it was let go on it.
+pub(super) fn held(view: &NSView, opacity: f64) -> bool {
+    let Some(window) = view.window() else { return false };
+    let view = view.retain();
+    let shown = view.alphaValue();
+    let mut inside = true;
+    view.setAlphaValue(shown * opacity);
+    while let Some(e) = window.nextEventMatchingMask(NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp) {
+        let p = view.convertPoint_fromView(e.locationInWindow(), None);
+        inside = view.mouse_inRect(p, view.bounds());
+        view.setAlphaValue(if inside { shown * opacity } else { shown });
+        if e.r#type() == NSEventType::LeftMouseUp {
+            break;
+        }
+    }
+    view.setAlphaValue(shown);
+    inside
+}
+
+// MARK: - Rows that move
+
+/// One of a list's views, top to bottom, under a name it keeps from one
+/// drawing to the next.
+#[derive(Clone)]
+pub(super) struct Placed {
+    pub key: String,
+    pub view: Retained<NSView>,
+}
+
+/// A view where it stood before a list was drawn again.
+pub(super) struct Stood {
+    key: String,
+    pub(super) view: Retained<NSView>,
+    top: f64,
+    left: f64,
+    size: NSSize,
+}
+
+/// Where each of the list's views stands now.
+pub(super) fn standing(list: &NSStackView, placed: &[Placed]) -> Vec<Stood> {
+    list.layoutSubtreeIfNeeded();
+    placed
+        .iter()
+        .map(|p| {
+            let f = p.view.frame();
+            Stood { key: p.key.clone(), view: p.view.clone(), top: from_top(list, &p.view), left: f.origin.x, size: f.size }
+        })
+        .collect()
+}
+
+/// `withAnimation(.easeInOut(duration:))` once `list` is drawn again: each
+/// row that stays slides from where it stood, each new one fades in, and
+/// each one gone fades out where it stood.
+pub(super) fn slide(mtm: MainThreadMarker, list: &NSStackView, before: Vec<Stood>, after: &[Placed], seconds: f64) {
+    list.layoutSubtreeIfNeeded();
+    for p in after {
+        match before.iter().find(|b| b.key == p.key) {
+            // A layer's y runs up the screen, or down it in a flipped view.
+            Some(b) => {
+                let down = b.top - from_top(list, &p.view);
+                ease(&p.view, "transform.translation.y", if list.isFlipped() { down } else { -down }, 0.0, seconds);
+            }
+            None => ease(&p.view, "opacity", 0.0, 1.0, seconds),
+        }
+    }
+    for b in before.into_iter().filter(|b| !after.iter().any(|a| a.key == b.key)) {
+        let y = if list.isFlipped() { b.top } else { list.bounds().size.height - b.top - b.size.height };
+        b.view.setTranslatesAutoresizingMaskIntoConstraints(true);
+        b.view.setFrame(NSRect::new(NSPoint::new(b.left, y), b.size));
+        list.addSubview_positioned_relativeTo(&b.view, NSWindowOrderingMode::Below, None);
+        ease(&b.view, "opacity", 1.0, 0.0, seconds);
+        b.view.setAlphaValue(0.0);
+        let gone = Weak::from_retained(&b.view);
+        crate::platform::main_thread::post_after_local(mtm, seconds, move || {
+            if let Some(v) = gone.load() {
+                v.removeFromSuperview();
+            }
+        });
+    }
+}
+
+/// How far below the list's top `view` starts.
+pub(super) fn from_top(list: &NSView, view: &NSView) -> f64 {
+    let (l, f) = (list.bounds(), view.frame());
+    if list.isFlipped() {
+        f.origin.y
+    } else {
+        l.size.height - f.origin.y - f.size.height
+    }
+}
+
+/// `view`'s layer eased from one value of `key` to another over `seconds`;
+/// the view itself is where it ends.
+fn ease(view: &NSView, key: &str, from: f64, to: f64, seconds: f64) {
+    if from == to {
+        return;
+    }
+    view.setWantsLayer(true);
+    let Some(layer) = view.layer() else { return };
+    let key = NSString::from_str(key);
+    let a = CABasicAnimation::animationWithKeyPath(Some(&key));
+    unsafe {
+        a.setFromValue(Some(NSNumber::new_f64(from).as_ref()));
+        a.setToValue(Some(NSNumber::new_f64(to).as_ref()));
+        a.setDuration(seconds);
+        a.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+    }
+    layer.addAnimation_forKey(&a, Some(&key));
 }
 
 // MARK: - A view made again

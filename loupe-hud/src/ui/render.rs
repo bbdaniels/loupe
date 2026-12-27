@@ -253,6 +253,7 @@ impl Services {
             ),
         };
         let services = HeaderServices {
+            read_only: true,
             launch: Arc::new(PlatformLaunch { gate_live: self.gate_live.clone() }),
             gate_live: self.gate_live.clone(),
             usage: Some(self.usage.clone()),

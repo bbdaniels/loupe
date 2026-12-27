@@ -9,16 +9,15 @@
 pub struct HitView {
     /// A control (a button, a field) takes its own presses.
     pub is_control: bool,
-    /// A view with a click recognizer (the usage meter) takes them too.
-    pub has_gestures: bool,
-    /// A tab's press view takes them for its tap and its reorder drag.
-    pub is_tab_press: bool,
+    /// A view of the header's own that is pressed: a tab, for its tap and its
+    /// reorder drag, the meter, `>_`, the info and lock buttons.
+    pub is_pressed: bool,
 }
 
 /// Whether a press on `chain` (the view hit first, then its superviews up
 /// to the row) falls through to the drag area.
 pub fn moves_window(chain: &[HitView]) -> bool {
-    !chain.iter().any(|v| v.is_control || v.has_gestures || v.is_tab_press)
+    !chain.iter().any(|v| v.is_control || v.is_pressed)
 }
 
 /// What the drag area does with a press.
@@ -44,16 +43,15 @@ pub fn press(click_count: isize) -> Press {
 mod tests {
     use super::*;
 
-    const PLAIN: HitView = HitView { is_control: false, has_gestures: false, is_tab_press: false };
+    const PLAIN: HitView = HitView { is_control: false, is_pressed: false };
 
     #[test]
     fn empty_space_and_labels_move_the_window_but_controls_keep_their_presses() {
         assert!(moves_window(&[]));
         assert!(moves_window(&[PLAIN, PLAIN]));
         assert!(!moves_window(&[HitView { is_control: true, ..PLAIN }]));
-        // A segment of the meter: its stack has the click recognizer.
-        assert!(!moves_window(&[PLAIN, HitView { has_gestures: true, ..PLAIN }]));
-        assert!(!moves_window(&[HitView { is_tab_press: true, ..PLAIN }, PLAIN]));
+        // A segment of the meter, in its pressed stack.
+        assert!(!moves_window(&[PLAIN, HitView { is_pressed: true, ..PLAIN }]));
     }
 
     #[test]

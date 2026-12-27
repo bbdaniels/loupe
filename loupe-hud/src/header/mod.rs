@@ -12,10 +12,12 @@
 //! - [`sessions_tab`]: the Sessions tab's rows, sections and resume checks.
 //! - [`launch`]: the launch path and the failure alert.
 //! - [`info`]: the info popover's checks and text.
+//! - [`popover`]: what a click on the meter or the info button does to them.
 
 pub mod drag_area;
 pub mod info;
 pub mod launch;
+pub mod popover;
 pub mod relative;
 pub mod scale;
 pub mod sessions_tab;

@@ -15,40 +15,46 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSBox, NSButton, NSClickGestureRecognizer, NSColor, NSControlSize, NSControlTextEditingDelegate,
-    NSFont, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
-    NSLayoutAttribute, NSMenu, NSMenuItem, NSPopUpButton, NSPopover, NSPopoverBehavior,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSStackView, NSStackViewDistribution,
-    NSTextField, NSTextFieldDelegate, NSUserInterfaceItemIdentification, NSView, NSViewController,
+    NSAccessibility, NSAccessibilityButtonRole, NSBox, NSButton, NSColor, NSControlSize, NSControlTextEditingDelegate,
+    NSFont, NSFontWeight, NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage, NSImageScaling, NSImageView,
+    NSLayoutAttribute, NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSPopUpButton, NSPopover, NSPopoverBehavior,
+    NSPopoverDelegate, NSProgressIndicator, NSProgressIndicatorStyle, NSStackView, NSStackViewDistribution, NSSwitch,
+    NSTextField, NSTextFieldBezelStyle, NSTextFieldDelegate, NSUserInterfaceLayoutOrientation, NSView, NSViewController,
 };
-use objc2_app_kit::{NSAnimationContext, NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventType};
-use objc2_foundation::{NSEdgeInsets, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString};
+use objc2_app_kit::{NSAnimationContext, NSAttributedStringNSStringDrawing, NSWindowButton, NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventType};
+use objc2_foundation::{
+    NSEdgeInsets, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSRectEdge, NSSize, NSString,
+};
 use objc2_quartz_core::{kCAMediaTimingFunctionEaseInEaseOut, CAMediaTimingFunction};
 
 pub(super) use super::kit::{add, chip, label, line, scrolling, spacer, wrapping};
-use super::kit::{filled, rule, Faded, Place};
-use super::markdown::{custom_box, divider, family_font, highlighted_text, pin_size, stack, symbol_image};
+use super::kit::{
+    filled, held, natural_lines, padded, rule, scroll_to, slide, standing, text_piece, Faded, Place, Placed, PRESSED_OPACITY,
+};
+use super::markdown::{custom_box, family_font, inline_markdown, pin_size, pin_width, stack, symbol_image};
+use super::projects::{symbol, symbol_view};
 use crate::header::info::{self, CookieRow};
 use crate::header::launch::{self, LaunchEffects, LaunchRequest};
-use crate::header::relative::abbreviated;
+use crate::header::popover::{self, Press, Which};
 use crate::header::scale::{AppFont, Weight};
-use crate::header::sessions_tab::{self as st, Body, HistoryRow, RecencyBucket, ResumeCheck};
+use crate::header::sessions_tab::{self as st, Body, HistoryRow, Item, RecencyBucket, ResumeCheck, RowItem};
 use crate::header::tabs::{self, FixedTab, SLOT_HEIGHT, SLOT_WIDTH};
 use crate::header::usage::{Band, PopoverBody, UsageSnapshot, SEGMENT_COUNT};
 use crate::header::{DIVIDER_OPACITY, ITEM_SPACING};
+use crate::markdown::inline::LinkLook;
 use crate::markdown::layout::Tint;
 use crate::platform::defaults::UserDefaults;
 use crate::platform::main_thread;
 use crate::platform::usage::PlatformUsage;
 use crate::procs::gate::SessionHost;
 use crate::sessions::filing::ClaudeSessionRecords;
-use crate::sessions::history::SessionSearchResult;
 use crate::sessions::host::GateLive;
 use crate::sessions::refresh::SessionHistory;
 use crate::sessions::scan::SessionInfo;
@@ -79,6 +85,10 @@ pub(super) fn sans(size: f64, w: Weight) -> Retained<NSFont> {
 
 pub(super) fn code(size: f64, w: Weight) -> Retained<NSFont> {
     family_font(AppFont::Code.family(), size, weight(w))
+}
+
+fn bold_sans(size: f64) -> Retained<NSFont> {
+    family_font(AppFont::Body.family(), size, unsafe { NSFontWeightBold })
 }
 
 fn band_color(b: Band) -> Retained<NSColor> {
@@ -147,8 +157,13 @@ pub(super) fn clear(stack: &NSStackView) {
     }
 }
 
+/// How long after a redraw a control in use held back it is tried again.
+const HELD_RETRY_SECONDS: f64 = 0.1;
+
 /// What the header reads from the services; the selftest gives samples.
 pub struct HeaderServices {
+    /// Nothing is scanned when a tab is shown (`--render`).
+    pub read_only: bool,
     pub launch: Arc<dyn LaunchEffects>,
     pub gate_live: Arc<GateLive>,
     pub usage: Option<Arc<PlatformUsage>>,
@@ -167,8 +182,35 @@ struct SessionsUi {
     show_all: HashSet<RecencyBucket>,
     /// Session id → the row's feedback text ("Opened!", "Still running").
     feedback: HashMap<String, String>,
-    /// What the last list's resume and delete tags index.
-    rows: Vec<SessionInfo>,
+}
+
+/// What the Sessions tab's body holds now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Loading,
+    Empty,
+    NoMatches,
+    List,
+}
+
+/// The Sessions tab's views, kept from one redraw to the next.
+#[derive(Default)]
+struct SessionsViews {
+    shown: Option<Shown>,
+    /// Under the search bar: "No matches", or the scroll view.
+    list: Option<Retained<NSStackView>>,
+    /// The scrolled column, and what each of its views shows.
+    column: Option<Retained<NSStackView>>,
+    drawn: Vec<(Item, Placed)>,
+    /// Whether the search bar has its spinner and its clear button.
+    extras: Option<(bool, bool)>,
+}
+
+/// `.task(id: filingSignature)`: what the sessions were last filed against.
+#[derive(Default)]
+struct Filing {
+    signature: Option<[f64; 4]>,
+    running: bool,
 }
 
 pub struct Ivars {
@@ -179,13 +221,19 @@ pub struct Ivars {
     body: RefCell<Option<Retained<NSStackView>>>,
     bodies: RefCell<Option<TabBodies>>,
     sessions_view: RefCell<Option<Retained<NSStackView>>>,
-    sessions_list: RefCell<Option<Retained<NSStackView>>>,
+    sessions: RefCell<SessionsViews>,
+    filing: RefCell<Filing>,
+    /// A redraw of the list waits for the pointer or a menu.
+    held: Cell<bool>,
     search_field: RefCell<Option<Retained<NSTextField>>>,
     search_extras: RefCell<Option<Retained<NSStackView>>>,
     cookie_field: RefCell<Option<Retained<NSTextField>>>,
-    popover: RefCell<Option<Retained<NSPopover>>>,
-    /// The open info popover's Remote Control row, which follows the server.
-    server_row: RefCell<Option<ServerRow>>,
+    popover: RefCell<Option<(Which, Retained<NSPopover>)>>,
+    /// The last popover closed, and when ([`popover::press`]).
+    closed: Cell<Option<(Which, f64)>>,
+    /// The usage popover's column, and the info popover's views that change.
+    usage_column: RefCell<Option<Retained<NSStackView>>>,
+    info_views: RefCell<Option<InfoViews>>,
     ui: RefCell<SessionsUi>,
     scale: Cell<f64>,
     /// TabBar's `draggingTab`, with where its slot sat when the drag began.
@@ -222,6 +270,19 @@ define_class!(
 
     unsafe impl NSTextFieldDelegate for HeaderTarget {}
 
+    unsafe impl NSPopoverDelegate for HeaderTarget {
+        #[unsafe(method(popoverWillClose:))]
+        fn popover_will_close(&self, n: &NSNotification) {
+            let which = n.object();
+            let is_open = self.ivars().popover.borrow().as_ref().is_some_and(|(_, p)| {
+                which.as_ref().is_some_and(|w| std::ptr::eq(Retained::as_ptr(w).cast::<NSPopover>(), &**p))
+            });
+            if is_open {
+                self.popover_closes();
+            }
+        }
+    }
+
     impl HeaderTarget {
         /// The slot's button action: reached only by an accessibility
         /// press, since [`TabPressView`] takes the pointer's.
@@ -232,88 +293,20 @@ define_class!(
             }
         }
 
-        /// `>_`: `terminalService.launchClaudeInProjects()`.
-        #[unsafe(method(launchClicked:))]
-        fn launch_clicked(&self, _sender: Option<&AnyObject>) {
-            self.launch_in_projects(false);
-        }
-
         /// The right-click menu: tag 0 the iMac, 1 this MacBook.
         #[unsafe(method(launchOn:))]
         fn launch_on(&self, sender: &NSMenuItem) {
             self.launch_in_projects(sender.tag() == 1);
         }
 
-        #[unsafe(method(usageClicked:))]
-        fn usage_clicked(&self, sender: &NSClickGestureRecognizer) {
-            let Some(view) = sender.view() else { return };
-            let mtm = self.mtm();
-            let content = usage_popover_content(mtm, self, &self.snapshot());
-            self.show_popover(&content, &view);
-        }
-
-        #[unsafe(method(usageRefresh:))]
-        fn usage_refresh(&self, _sender: Option<&AnyObject>) {
-            if let Some(Some(usage)) = self.ivars().services.borrow().as_ref().map(|s| s.usage.clone()) {
-                usage.refresh_now();
-            }
-        }
-
-        #[unsafe(method(infoClicked:))]
-        fn info_clicked(&self, sender: &NSButton) {
-            let mtm = self.mtm();
-            let content = info_popover_content(mtm, self, &InfoInputs::read(&self.snapshot()));
-            self.show_popover(&content, sender);
-        }
-
-        /// `screenCoverService.cover()`.
-        #[unsafe(method(coverClicked:))]
-        fn cover_clicked(&self, _sender: Option<&AnyObject>) {
-            super::cover::cover();
-        }
-
-        #[unsafe(method(resumeClicked:))]
-        fn resume_clicked(&self, sender: &NSButton) {
-            let session = self.ivars().ui.borrow().rows.get(sender.tag() as usize).cloned();
-            if let Some(s) = session {
-                self.resume(s);
-            }
-        }
-
+        /// Delete Session: the menu item carries the session's id.
         #[unsafe(method(deleteClicked:))]
         fn delete_clicked(&self, sender: &NSMenuItem) {
-            let session = self.ivars().ui.borrow().rows.get(sender.tag() as usize).cloned();
+            let id = sender.representedObject().and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string());
             let history = self.ivars().services.borrow().as_ref().and_then(|s| s.history.clone());
-            if let (Some(s), Some(h)) = (session, history) {
-                std::thread::spawn(move || h.delete_session(&s.id));
+            if let (Some(id), Some(h)) = (id, history) {
+                std::thread::spawn(move || h.delete_session(&id));
             }
-        }
-
-        /// A press anywhere on a section header; the header's identifier
-        /// is its bucket's index.
-        #[unsafe(method(sectionToggled:))]
-        fn section_toggled(&self, sender: &NSClickGestureRecognizer) {
-            let Some(index) = sender.view().map(|v| v.identifier().map(|i| i.to_string()).unwrap_or_default()) else { return };
-            let Some(b) = index.parse::<usize>().ok().and_then(|i| RecencyBucket::ALL.get(i)).copied() else { return };
-            {
-                let mut ui = self.ivars().ui.borrow_mut();
-                if !ui.collapsed.remove(&b) {
-                    ui.collapsed.insert(b);
-                }
-            }
-            self.rebuild_sessions();
-        }
-
-        #[unsafe(method(showAllToggled:))]
-        fn show_all_toggled(&self, sender: &NSButton) {
-            let Some(b) = RecencyBucket::ALL.get(sender.tag() as usize).copied() else { return };
-            {
-                let mut ui = self.ivars().ui.borrow_mut();
-                if !ui.show_all.remove(&b) {
-                    ui.show_all.insert(b);
-                }
-            }
-            self.rebuild_sessions();
         }
 
         #[unsafe(method(clearSearch:))]
@@ -326,10 +319,14 @@ define_class!(
 
         /// The Tabs section's switches: tag is the tab's index in ALL.
         #[unsafe(method(tabToggled:))]
-        fn tab_toggled(&self, sender: &objc2_app_kit::NSSwitch) {
+        fn tab_toggled(&self, sender: &NSSwitch) {
             let Some(tab) = FixedTab::ALL.get(sender.tag() as usize).copied() else { return };
             let mut d = UserDefaults::standard();
-            tabs::set_hidden(&mut d, tab, sender.state() == 0);
+            let hidden = sender.state() == 0;
+            tabs::set_hidden(&mut d, tab, hidden);
+            if let Some(v) = self.ivars().info_views.borrow().as_ref() {
+                v.tabs.iter().filter(|r| r.tab == tab).for_each(|r| r.dress(hidden));
+            }
             self.rebuild_tab_strip();
         }
 
@@ -340,11 +337,14 @@ define_class!(
             let Some(mode) = LaunchPermissionMode::ALL.get(item.tag() as usize) else { return };
             use crate::vault::access::Defaults;
             UserDefaults::standard().set_string(LaunchPermissionMode::DEFAULTS_KEY, mode.raw_value());
+            if let Some(v) = self.ivars().info_views.borrow().as_ref() {
+                dress_mode(&v.mode, *mode);
+            }
         }
 
         /// The Remote Control switch: `server.setEnabled($0)`.
         #[unsafe(method(remoteControlToggled:))]
-        fn remote_control_toggled(&self, sender: &objc2_app_kit::NSSwitch) {
+        fn remote_control_toggled(&self, sender: &NSSwitch) {
             super::remote_server::set_enabled(sender.state() == 1);
         }
 
@@ -353,25 +353,15 @@ define_class!(
         fn cookie_save(&self, _sender: Option<&AnyObject>) {
             let typed = self.ivars().cookie_field.borrow().as_ref().map(|f| f.stringValue().to_string()).unwrap_or_default();
             let Some(typed) = info::cookie_to_save(&typed) else { return };
-            if let Some(Some(usage)) = self.ivars().services.borrow().as_ref().map(|s| s.usage.clone()) {
+            if let Some(usage) = self.usage() {
                 usage.set_cookie(typed);
             }
-            self.close_popover();
-        }
-
-        /// Remove: `deleteCookie()` then `cookieDidChange()`.
-        #[unsafe(method(cookieRemove:))]
-        fn cookie_remove(&self, _sender: Option<&AnyObject>) {
-            if let Some(Some(usage)) = self.ivars().services.borrow().as_ref().map(|s| s.usage.clone()) {
-                usage.set_cookie("");
+            // `cookieText = ""`; the row turns to "Cookie configured" when
+            // the service has it ([`Self::refresh_popover`]).
+            if let Some(f) = self.ivars().cookie_field.borrow().as_ref() {
+                f.setStringValue(&NSString::from_str(""));
             }
-            self.close_popover();
-        }
-
-        #[unsafe(method(openGitHub:))]
-        fn open_github(&self, _sender: Option<&AnyObject>) {
-            use crate::terminal::Workspace;
-            crate::platform::workspace::AppKitWorkspace.open(info::GITHUB_URL);
+            self.refresh_popover_controls();
         }
     }
 );
@@ -386,12 +376,16 @@ impl HeaderTarget {
             body: RefCell::new(None),
             bodies: RefCell::new(None),
             sessions_view: RefCell::new(None),
-            sessions_list: RefCell::new(None),
+            sessions: RefCell::default(),
+            filing: RefCell::default(),
+            held: Cell::new(false),
             search_field: RefCell::new(None),
             search_extras: RefCell::new(None),
             cookie_field: RefCell::new(None),
             popover: RefCell::new(None),
-            server_row: RefCell::new(None),
+            closed: Cell::new(None),
+            usage_column: RefCell::new(None),
+            info_views: RefCell::new(None),
             ui: RefCell::new(SessionsUi::default()),
             scale: Cell::new(1.0),
             dragging: Cell::new(None),
@@ -404,7 +398,7 @@ impl HeaderTarget {
     }
 
     fn snapshot(&self) -> UsageSnapshot {
-        match self.ivars().services.borrow().as_ref().and_then(|s| s.usage.clone()) {
+        match self.usage() {
             Some(u) => u.snapshot(),
             None => UsageSnapshot {
                 has_cookie: false,
@@ -415,6 +409,53 @@ impl HeaderTarget {
                 is_loading: false,
             },
         }
+    }
+
+    /// A press let go on `view`; `down` is when it began.
+    fn clicked(&self, click: &Click, view: &NSView, down: f64) {
+        let mtm = self.mtm();
+        match click {
+            Click::Usage => self.toggle_popover(Which::Usage, view, down, || {
+                Retained::into_super(usage_popover_content(mtm, self, &self.snapshot()))
+            }),
+            Click::Info => self.toggle_popover(Which::Info, view, down, || {
+                Retained::into_super(info_popover_content(mtm, self, &InfoInputs::read(&self.snapshot())))
+            }),
+            // `terminalService.launchClaudeInProjects()`.
+            Click::Launch => self.launch_in_projects(false),
+            // `screenCoverService.cover()`.
+            Click::Cover => super::cover::cover(),
+            Click::Resume(s) => self.resume((**s).clone()),
+            Click::Section(b) => self.folded(|ui| {
+                if !ui.collapsed.remove(b) {
+                    ui.collapsed.insert(*b);
+                }
+            }),
+            Click::ShowAll(b) => self.folded(|ui| {
+                if !ui.show_all.remove(b) {
+                    ui.show_all.insert(*b);
+                }
+            }),
+            Click::RefreshUsage => {
+                if let Some(usage) = self.usage() {
+                    usage.refresh_now();
+                }
+            }
+            // `deleteCookie()` then `cookieDidChange()`.
+            Click::RemoveCookie => {
+                if let Some(usage) = self.usage() {
+                    usage.set_cookie("");
+                }
+            }
+            Click::GitHub => {
+                use crate::terminal::Workspace;
+                crate::platform::workspace::AppKitWorkspace.open(info::GITHUB_URL);
+            }
+        }
+    }
+
+    fn usage(&self) -> Option<Arc<PlatformUsage>> {
+        self.ivars().services.borrow().as_ref().and_then(|s| s.usage.clone())
     }
 
     fn launch_in_projects(&self, on_this_mac: bool) {
@@ -532,6 +573,9 @@ impl HeaderTarget {
     fn rescaled(&self, root: &NSStackView, scale: f64) {
         let mtm = self.mtm();
         self.ivars().scale.set(scale);
+        // Made again at the scale when it is next shown, from its own state.
+        *self.ivars().sessions_view.borrow_mut() = None;
+        *self.ivars().sessions.borrow_mut() = SessionsViews::default();
         if let Some(old) = root.arrangedSubviews().iter().next() {
             root.removeArrangedSubview(&old);
             old.removeFromSuperview();
@@ -566,13 +610,8 @@ impl HeaderTarget {
     fn rebuild_tab_strip(&self) {
         let Some(strip) = self.ivars().tab_slots.borrow().first().and_then(|(_, s, _)| unsafe { s.superview() }) else { return };
         let Some(strip) = strip.downcast::<NSStackView>().ok() else { return };
+        // Hiding the tab that is shown leaves it shown, as Swift does.
         fill_tab_strip(self.mtm(), self, &strip, &current_tabs());
-        let visible = current_tabs();
-        if !visible.contains(&self.ivars().active.get()) {
-            if let Some(first) = visible.first() {
-                self.select(*first);
-            }
-        }
     }
 
     /// The active tab's body in the body container, each time its tab is
@@ -600,6 +639,9 @@ impl HeaderTarget {
                 None => NSView::new(mtm),
             },
             FixedTab::History => {
+                if appears {
+                    self.sessions_appear();
+                }
                 let v = self.sessions_view();
                 Retained::into_super(v)
             }
@@ -642,7 +684,93 @@ impl HeaderTarget {
         self.ivars().services.borrow().as_ref().and_then(|s| s.history.as_ref().map(|h| h.state()))
     }
 
-    /// The tab body for the history's state now.
+    /// The Sessions tab is shown: Swift makes a new view, with no search,
+    /// every section open and at the top, whose `onAppear` scans the history.
+    fn sessions_appear(&self) {
+        let iv = self.ivars();
+        let searched = {
+            let mut ui = iv.ui.borrow_mut();
+            let searched = !ui.search_text.is_empty();
+            // A search still waiting out its debounce is overtaken.
+            let search_generation = ui.search_generation + 1;
+            *ui = SessionsUi { search_generation, ..SessionsUi::default() };
+            searched
+        };
+        if let Some(f) = iv.search_field.borrow().as_ref() {
+            f.setStringValue(&NSString::from_str(""));
+        }
+        let scroll = iv.sessions.borrow().column.as_ref().and_then(|c| c.enclosingScrollView());
+        if let Some(s) = scroll {
+            scroll_to(&s, 0.0);
+        }
+        iv.filing.borrow_mut().signature = None;
+        let history = iv.services.borrow().as_ref().filter(|s| !s.read_only).and_then(|s| s.history.clone());
+        if let Some(h) = history {
+            std::thread::spawn(move || {
+                if searched {
+                    h.search("");
+                }
+                h.refresh();
+            });
+        }
+    }
+
+    /// `.task(id: filingSignature)`: every session filed (its claim, then the
+    /// index's directories, then its start directory) when an input changed,
+    /// off the main thread, and the list drawn again with the projects' names.
+    fn file_sessions(&self, state: &crate::sessions::refresh::HistoryState, projects: &Arc<Mutex<VaultProjectService>>, home: &str) {
+        let mut filing = self.ivars().filing.borrow_mut();
+        if filing.running {
+            return;
+        }
+        let signature = st::filing_signature(
+            state.sessions.len(),
+            state.tallies.generation,
+            crate::sessions::filing::claims_signature(home),
+            projects.lock().unwrap_or_else(|e| e.into_inner()).filing_generation(),
+        );
+        if filing.signature == Some(signature) {
+            return;
+        }
+        *filing = Filing { signature: Some(signature), running: true };
+        let sessions = crate::projects::filing::history_to_file(&state.sessions);
+        let (projects, counts, home) = (projects.clone(), state.tallies.counts.clone(), home.to_string());
+        std::thread::spawn(move || {
+            VaultProjectService::prime_filing_shared(&projects, sessions, counts, &home);
+            main_thread::post(Box::new(|| {
+                with_header(|t| {
+                    t.ivars().filing.borrow_mut().running = false;
+                    t.sessions_changed();
+                });
+            }));
+        });
+    }
+
+    /// The Sessions tab follows a change of what it shows, when it is the one
+    /// shown; while a control is pressed or a menu open, the redraw waits.
+    fn sessions_changed(&self) {
+        if self.ivars().active.get() != FixedTab::History {
+            return;
+        }
+        let window = self.ivars().sessions_view.borrow().as_ref().and_then(|v| v.window());
+        if !window.is_some_and(|w| super::projects::control_in_use(&w)) {
+            return self.rebuild_sessions();
+        }
+        if !self.ivars().held.replace(true) {
+            main_thread::post_after(
+                HELD_RETRY_SECONDS,
+                Box::new(|| {
+                    with_header(|t| {
+                        t.ivars().held.set(false);
+                        t.sessions_changed();
+                    });
+                }),
+            );
+        }
+    }
+
+    /// The tab body for the history's state now. Views that show what they
+    /// showed stay where they are, and the scroll with them.
     fn rebuild_sessions(&self) {
         let Some(view) = self.ivars().sessions_view.borrow().clone() else { return };
         let mtm = self.mtm();
@@ -651,58 +779,168 @@ impl HeaderTarget {
         let home = crate::procs::home_dir();
         let projects = self.ivars().services.borrow().as_ref().map(|s| s.projects.clone());
         let search_text = self.ivars().ui.borrow().search_text.clone();
+        if let Some(p) = &projects {
+            self.file_sessions(&state, p, &home);
+        }
         let rows = {
             let guard = projects.as_ref().map(|p| p.lock().unwrap_or_else(|e| e.into_inner()));
-            let folder_for = |id: &str, cwd: &str| guard.as_ref().and_then(|g| g.folder_for_session(Some(id), cwd));
-            // The filing is primed when the history's refresh files them.
-            st::history_rows(&state.sessions, &search_text, &state.search_results, guard.is_some(), &home, &folder_for)
+            // None while the session is not filed yet.
+            let folder_for = |id: &str, cwd: &str| {
+                let g = guard.as_ref()?;
+                g.tab_project(Some(id), cwd).map(|_| g.folder_for_session(Some(id), cwd))
+            };
+            st::history_rows(&state.sessions, &search_text, &state.search_results, &home, &folder_for)
         };
-        let secs = st::sections(rows, crate::vault::now(), Zone::Local);
-        match st::body(state.is_loading, state.sessions.len(), secs.len()) {
+        let now = crate::vault::now();
+        let secs = st::sections(rows, now, Zone::Local);
+        let no_matches = match st::body(state.is_loading, state.sessions.len(), secs.len()) {
             b @ (Body::Loading | Body::Empty) => {
-                // The search bar goes with the list.
-                *self.ivars().sessions_list.borrow_mut() = None;
-                clear(&view);
-                add(&view, &empty_body(mtm, b == Body::Loading, scale));
-            }
-            Body::List { no_matches } => {
-                if self.ivars().sessions_list.borrow().is_none() {
+                let shown = if b == Body::Loading { Shown::Loading } else { Shown::Empty };
+                if self.ivars().sessions.borrow().shown != Some(shown) {
+                    // The search bar goes with the list.
+                    *self.ivars().sessions.borrow_mut() = SessionsViews { shown: Some(shown), ..Default::default() };
                     clear(&view);
-                    let (bar, field, extras) = search_bar(mtm, self, scale);
-                    field.setStringValue(&NSString::from_str(&search_text));
-                    *self.ivars().search_field.borrow_mut() = Some(field);
-                    *self.ivars().search_extras.borrow_mut() = Some(extras);
-                    add(&view, &bar);
-                    add(&view, &rule(mtm, 0.3));
-                    let list = stack(mtm, true, 0.0);
-                    list.setAlignment(NSLayoutAttribute::Width);
-                    *self.ivars().sessions_list.borrow_mut() = Some(list.clone());
-                    add(&view, &list);
+                    add(&view, &empty_body(mtm, b == Body::Loading, scale));
                 }
-                self.refresh_search_extras(state.is_searching, !search_text.is_empty());
-                let list = self.ivars().sessions_list.borrow().clone().expect("made above");
-                clear(&list);
-                if no_matches {
-                    add(&list, &centered(mtm, &label(mtm, st::NO_MATCHES_TEXT, &app_font(AppFont::Small, scale), &NSColor::secondaryLabelColor())));
-                } else {
-                    let (content, ids) = {
-                        let ui = self.ivars().ui.borrow();
-                        sections_view(mtm, self, &secs, &state.search_results, &ui.collapsed, &ui.show_all, &ui.feedback, scale)
-                    };
-                    self.ivars().ui.borrow_mut().rows = ids;
-                    add(&list, &scrolling(mtm, &content));
-                }
+                return;
             }
+            Body::List { no_matches } => no_matches,
+        };
+        let list = self.ivars().sessions.borrow().list.clone();
+        let list = list.unwrap_or_else(|| {
+            clear(&view);
+            let (bar, field, extras) = search_bar(mtm, self, scale);
+            field.setStringValue(&NSString::from_str(&search_text));
+            *self.ivars().search_field.borrow_mut() = Some(field);
+            *self.ivars().search_extras.borrow_mut() = Some(extras);
+            add(&view, &bar);
+            add(&view, &rule(mtm, 0.3));
+            let list = stack(mtm, true, 0.0);
+            list.setAlignment(NSLayoutAttribute::Width);
+            add(&view, &list);
+            *self.ivars().sessions.borrow_mut() = SessionsViews { list: Some(list.clone()), ..Default::default() };
+            list
+        });
+        self.refresh_search_extras(state.is_searching, !search_text.is_empty());
+        if no_matches {
+            if self.ivars().sessions.borrow().shown != Some(Shown::NoMatches) {
+                {
+                    let mut s = self.ivars().sessions.borrow_mut();
+                    s.shown = Some(Shown::NoMatches);
+                    s.column = None;
+                    s.drawn.clear();
+                }
+                clear(&list);
+                add(&list, &centered(mtm, &label(mtm, st::NO_MATCHES_TEXT, &app_font(AppFont::Small, scale), &NSColor::secondaryLabelColor())));
+            }
+            return;
         }
+        let items = {
+            let ui = self.ivars().ui.borrow();
+            st::items(&secs, &state.search_results, &ui.collapsed, &ui.show_all, &ui.feedback, now, snippet_width(scale))
+        };
+        if self.ivars().sessions.borrow().column.is_none() {
+            let column = sessions_column(mtm);
+            clear(&list);
+            add(&list, &scrolling(mtm, &column));
+            let mut s = self.ivars().sessions.borrow_mut();
+            s.shown = Some(Shown::List);
+            s.column = Some(column);
+        }
+        self.fill_column(items);
+    }
+
+    /// The column's views for `items`, top to bottom: each that shows what it
+    /// showed is kept, the others are made, and the list stays where it was
+    /// scrolled to.
+    fn fill_column(&self, items: Vec<Item>) {
+        let (column, old) = {
+            let mut s = self.ivars().sessions.borrow_mut();
+            let Some(column) = s.column.clone() else { return };
+            if s.drawn.len() == items.len() && s.drawn.iter().zip(&items).all(|(d, i)| d.0 == *i) {
+                return;
+            }
+            (column, std::mem::take(&mut s.drawn))
+        };
+        let (mtm, scale) = (self.mtm(), self.ivars().scale.get());
+        let scroll = column.enclosingScrollView();
+        let at = scroll.as_ref().map_or(0.0, |s| s.contentView().bounds().origin.y);
+        let mut old: HashMap<String, (Item, Placed)> = old.into_iter().map(|d| (d.1.key.clone(), d)).collect();
+        let drawn: Vec<(Item, Placed)> = items
+            .into_iter()
+            .map(|item| {
+                let key = item.key();
+                match old.remove(&key) {
+                    Some(d) if d.0 == item => d,
+                    gone => {
+                        if let Some((_, p)) = gone {
+                            take_out(&column, &p.view);
+                        }
+                        let view = item_view(mtm, self, &item, scale);
+                        add(&column, &view);
+                        (item, Placed { key, view })
+                    }
+                }
+            })
+            .collect();
+        for (_, p) in old.into_values() {
+            take_out(&column, &p.view);
+        }
+        // A view made now was put at the end; each goes to its place.
+        let mut order = column.arrangedSubviews().to_vec();
+        for (i, (_, p)) in drawn.iter().enumerate() {
+            let is_it = |v: &Retained<NSView>| std::ptr::eq(&**v, &*p.view);
+            if order.get(i).is_some_and(is_it) {
+                continue;
+            }
+            if let Some(from) = order.iter().position(is_it) {
+                let v = order.remove(from);
+                order.insert(i, v);
+            }
+            column.removeArrangedSubview(&p.view);
+            column.insertArrangedSubview_atIndex(&p.view, i as isize);
+        }
+        self.ivars().sessions.borrow_mut().drawn = drawn;
+        if let Some(s) = scroll.filter(|_| at > 0.0) {
+            s.layoutSubtreeIfNeeded();
+            scroll_to(&s, at);
+        }
+    }
+
+    /// `withAnimation(.easeInOut(duration: 0.15))` around a section folded or
+    /// shown whole.
+    fn folded(&self, change: impl FnOnce(&mut SessionsUi)) {
+        change(&mut self.ivars().ui.borrow_mut());
+        self.slid(|| self.rebuild_sessions());
+    }
+
+    /// `redraw`, then the rows moved from where they stood.
+    fn slid(&self, redraw: impl FnOnce()) {
+        let placed = || self.ivars().sessions.borrow().drawn.iter().map(|d| d.1.clone()).collect::<Vec<_>>();
+        let Some(column) = self.ivars().sessions.borrow().column.clone() else { return redraw() };
+        let before = standing(&column, &placed());
+        redraw();
+        slide(self.mtm(), &column, before, &placed(), st::SECTION_ANIMATION);
     }
 
     /// The spinner while searching and the clear button while there is text.
     fn refresh_search_extras(&self, searching: bool, has_text: bool) {
         let Some(extras) = self.ivars().search_extras.borrow().clone() else { return };
+        if self.ivars().sessions.borrow_mut().extras.replace((searching, has_text)) == Some((searching, has_text)) {
+            return;
+        }
         let mtm = self.mtm();
         clear(&extras);
+        // An empty one would hold the field off the edge by its spacing.
+        extras.setHidden(!searching && !has_text);
         if searching {
-            add(&extras, &spinner(mtm));
+            // `.scaleEffect(0.5).frame(width: 12, height: 12)`.
+            let frame = NSView::new(mtm);
+            pin_size(&frame, NSSize::new(12.0, 12.0));
+            let s = spinner(mtm);
+            s.setFrame(NSRect::new(NSPoint::new(-2.0, -2.0), NSSize::new(16.0, 16.0)));
+            frame.addSubview(&s);
+            add(&extras, &frame);
         }
         if has_text {
             let b = symbol_button(mtm, "xmark.circle.fill", 11.0 * self.ivars().scale.get(), &NSColor::secondaryLabelColor(), self.any(), sel!(clearSearch:));
@@ -758,7 +996,8 @@ impl HeaderTarget {
                 }
             }
             SessionHost::IMac => {
-                self.feedback(&session.id, st::CHECKING_IMAC);
+                // It stays until the gate answers.
+                self.say(&session.id, st::CHECKING_IMAC);
                 std::thread::spawn(move || {
                     let live = gate_live.fetch(SessionHost::IMac);
                     main_thread::post(Box::new(move || {
@@ -780,10 +1019,15 @@ impl HeaderTarget {
         self.feedback(&session.id, st::launch_feedback(opened));
     }
 
+    /// The row's feedback, until another.
+    fn say(&self, id: &str, text: &str) {
+        self.ivars().ui.borrow_mut().feedback.insert(id.to_string(), text.to_string());
+        self.sessions_changed();
+    }
+
     /// The row's feedback for three seconds.
     fn feedback(&self, id: &str, text: &str) {
-        self.ivars().ui.borrow_mut().feedback.insert(id.to_string(), text.to_string());
-        self.rebuild_sessions();
+        self.say(id, text);
         let id = id.to_string();
         let shown = text.to_string();
         main_thread::post_after(
@@ -801,7 +1045,7 @@ impl HeaderTarget {
                         }
                     };
                     if gone {
-                        t.rebuild_sessions();
+                        t.sessions_changed();
                     }
                 });
             }),
@@ -813,38 +1057,80 @@ impl HeaderTarget {
         fill_meter(self.mtm(), &meter, &self.snapshot(), self.ivars().scale.get());
     }
 
-    fn show_popover(&self, content: &NSView, anchor: &NSView) {
+    /// `showPopover.toggle()`: the popover under `anchor` shown, or closed.
+    fn toggle_popover(&self, which: Which, anchor: &NSView, down: f64, content: impl FnOnce() -> Retained<NSView>) {
+        let open = self.ivars().popover.borrow().as_ref().filter(|(_, p)| p.isShown()).map(|(w, _)| *w);
+        match popover::press(which, open, self.ivars().closed.get(), down) {
+            Press::Stay => return,
+            Press::Close => return self.close_popover(),
+            Press::Open => self.close_popover(),
+        }
+        let content = content();
         let mtm = self.mtm();
-        self.close_popover();
         let vc = NSViewController::new(mtm);
-        vc.setView(content);
+        vc.setView(&content);
         let p = NSPopover::new(mtm);
         p.setBehavior(NSPopoverBehavior::Transient);
         p.setContentViewController(Some(&vc));
         p.setContentSize(content.fittingSize());
-        p.showRelativeToRect_ofView_preferredEdge(anchor.bounds(), anchor, NSRectEdge::MaxY);
-        *self.ivars().popover.borrow_mut() = Some(p);
+        p.setDelegate(Some(ProtocolObject::from_ref(self)));
+        // Below its button, whichever way up the button's view is.
+        let below = if anchor.isFlipped() { NSRectEdge::MaxY } else { NSRectEdge::MinY };
+        p.showRelativeToRect_ofView_preferredEdge(anchor.bounds(), anchor, below);
+        *self.ivars().popover.borrow_mut() = Some((which, p));
     }
 
     fn close_popover(&self) {
-        if let Some(p) = self.ivars().popover.borrow_mut().take() {
+        let open = self.ivars().popover.borrow().as_ref().map(|(_, p)| p.clone());
+        if let Some(p) = open {
             unsafe { p.performClose(None) };
         }
-        *self.ivars().cookie_field.borrow_mut() = None;
-        *self.ivars().server_row.borrow_mut() = None;
+    }
+
+    /// The open popover closes, by its button or by a click elsewhere.
+    fn popover_closes(&self) {
+        let iv = self.ivars();
+        let Some((which, _)) = iv.popover.borrow_mut().take() else { return };
+        iv.closed.set(Some((which, uptime())));
+        *iv.cookie_field.borrow_mut() = None;
+        *iv.usage_column.borrow_mut() = None;
+        *iv.info_views.borrow_mut() = None;
+    }
+
+    /// The open popover as large as what it says now.
+    fn fit_popover(&self) {
+        let open = self.ivars().popover.borrow().as_ref().map(|(_, p)| p.clone());
+        let Some(p) = open else { return };
+        if let Some(view) = p.contentViewController().map(|vc| vc.view()) {
+            view.layoutSubtreeIfNeeded();
+            p.setContentSize(view.fittingSize());
+        }
     }
 
     /// `@EnvironmentObject server`: the open popover's row redrawn from the
     /// server's state now, and the popover resized to fit its status line.
     fn refresh_server_row(&self) {
-        let Some(row) = self.ivars().server_row.borrow().clone() else { return };
-        let server = super::remote_server::state();
-        fill_server_row(&row, &server);
-        if let Some(p) = self.ivars().popover.borrow().as_ref() {
-            if let Some(view) = p.contentViewController().map(|vc| vc.view()) {
-                view.layoutSubtreeIfNeeded();
-                p.setContentSize(view.fittingSize());
-            }
+        let Some(views) = self.ivars().info_views.borrow().clone() else { return };
+        fill_server_row(&views.server, &super::remote_server::state());
+        self.fit_popover();
+    }
+
+    /// `@EnvironmentObject usageService`: the open popover follows the
+    /// service, the usage popover whole and the info popover's cookie row when
+    /// a cookie came or went (else what is being typed there stays).
+    fn refresh_popover(&self) {
+        let mtm = self.mtm();
+        let snapshot = self.snapshot();
+        let column = self.ivars().usage_column.borrow().clone();
+        if let Some(column) = column {
+            fill_usage_popover(mtm, &column, &snapshot);
+            self.fit_popover();
+        }
+        let info = self.ivars().info_views.borrow().clone();
+        if let Some(v) = info.filter(|v| v.has_cookie != snapshot.has_cookie) {
+            fill_cookie_section(mtm, self, &v.cookie, snapshot.has_cookie);
+            *self.ivars().info_views.borrow_mut() = Some(InfoViews { has_cookie: snapshot.has_cookie, ..v });
+            self.fit_popover();
         }
     }
 
@@ -854,13 +1140,24 @@ impl HeaderTarget {
         let enabled = matches!(info::cookie_row(false, &field.stringValue().to_string()), CookieRow::Entry { save_enabled: true });
         if let Some(save) = unsafe { field.superview() }.and_then(|s| s.viewWithTag(COOKIE_SAVE_TAG)) {
             if let Ok(b) = save.downcast::<NSButton>() {
-                b.setEnabled(enabled);
+                dress_save(&b, enabled);
             }
         }
     }
 }
 
 const COOKIE_SAVE_TAG: isize = 7001;
+
+/// Now, on the clock an event's time is read from.
+fn uptime() -> f64 {
+    NSProcessInfo::processInfo().systemUptime()
+}
+
+/// A view gone from a column, with what held it there.
+fn take_out(column: &NSStackView, view: &NSView) {
+    column.removeArrangedSubview(view);
+    view.removeFromSuperview();
+}
 
 thread_local! {
     static HEADER: RefCell<Option<Retained<HeaderTarget>>> = const { RefCell::new(None) };
@@ -940,21 +1237,27 @@ pub(super) fn popover_contents(mtm: MainThreadMarker) -> Option<(Retained<NSView
     })
 }
 
-/// The session history changed (any thread): the Sessions tab follows.
+/// The session history or the vault's projects changed (any thread): the
+/// Sessions tab follows, once for the changes of one turn.
 pub fn history_changed() {
+    static POSTED: AtomicBool = AtomicBool::new(false);
+    if POSTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
     main_thread::post(Box::new(|| {
-        with_header(|t| {
-            if t.ivars().active.get() == FixedTab::History {
-                t.rebuild_sessions();
-            }
-        });
+        POSTED.store(false, Ordering::SeqCst);
+        with_header(|t| t.sessions_changed());
     }));
 }
 
-/// The usage service changed (any thread): the meter follows.
+/// The usage service changed (any thread): the meter and an open popover
+/// follow.
 pub fn usage_changed() {
     main_thread::post(Box::new(|| {
-        with_header(|t| t.refresh_meter());
+        with_header(|t| {
+            t.refresh_meter();
+            t.refresh_popover();
+        });
     }));
 }
 
@@ -972,7 +1275,7 @@ define_class!(
     #[unsafe(super(NSStackView, NSView, objc2_app_kit::NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "LoupeHudHeaderRow"]
-    struct HeaderRow;
+    pub(super) struct HeaderRow;
 
     impl HeaderRow {
         #[unsafe(method(mouseDownCanMoveWindow))]
@@ -1011,8 +1314,7 @@ impl HeaderRow {
             }
             chain.push(crate::header::drag_area::HitView {
                 is_control: v.isKindOfClass(objc2_app_kit::NSControl::class()),
-                has_gestures: !v.gestureRecognizers().is_empty(),
-                is_tab_press: v.isKindOfClass(TabPressView::class()),
+                is_pressed: v.isKindOfClass(TabPressView::class()) || v.isKindOfClass(PressRow::class()),
             });
             at = unsafe { v.superview() };
         }
@@ -1024,12 +1326,89 @@ impl HeaderRow {
     }
 
     /// A horizontal stack, as [`stack`] makes one.
-    fn new(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
+    pub(super) fn new(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
         let this: Retained<Self> = unsafe { msg_send![Self::alloc(mtm), initWithFrame: NSRect::ZERO] };
         let s: Retained<NSStackView> = Retained::into_super(this);
         s.setOrientation(objc2_app_kit::NSUserInterfaceLayoutOrientation::Horizontal);
         s.setAlignment(NSLayoutAttribute::CenterY);
         s.setSpacing(spacing);
+        s
+    }
+}
+
+/// What a click on a [`PressRow`] does.
+#[derive(Clone)]
+enum Click {
+    Usage,
+    Info,
+    Launch,
+    Cover,
+    Section(RecencyBucket),
+    ShowAll(RecencyBucket),
+    Resume(Box<SessionInfo>),
+    RefreshUsage,
+    RemoveCookie,
+    GitHub,
+}
+
+define_class!(
+    // A SwiftUI button of the header, the Sessions tab or a popover: a row
+    // whose views only draw. A click is a press let go on it, the first one
+    // too, and VoiceOver's press does the same.
+    #[unsafe(super(NSStackView, NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudHeaderPressRow"]
+    #[ivars = Click]
+    struct PressRow;
+
+    impl PressRow {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+            let me: &NSView = self.as_ref();
+            hit.map(|_| me.retain())
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            // A section's header has a tap, not a button's look.
+            let opacity = if matches!(self.ivars(), Click::Section(_)) { 1.0 } else { PRESSED_OPACITY };
+            let (click, down) = (self.ivars().clone(), event.timestamp());
+            let me: Retained<NSView> = AsRef::<NSView>::as_ref(self).retain();
+            if held(&me, opacity) {
+                with_header(|t| t.clicked(&click, &me, down));
+            }
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn perform_press(&self) -> bool {
+            let click = self.ivars().clone();
+            let me: Retained<NSView> = AsRef::<NSView>::as_ref(self).retain();
+            main_thread::post_local(self.mtm(), move || {
+                with_header(|t| t.clicked(&click, &me, uptime()));
+            });
+            true
+        }
+    }
+);
+
+impl PressRow {
+    fn new(mtm: MainThreadMarker, click: Click, spacing: f64, name: &str) -> Retained<NSStackView> {
+        let this = Self::alloc(mtm).set_ivars(click);
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        let s: Retained<NSStackView> = Retained::into_super(this);
+        s.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+        s.setAlignment(NSLayoutAttribute::CenterY);
+        s.setSpacing(spacing);
+        s.setDistribution(NSStackViewDistribution::Fill);
+        s.setAccessibilityElement(true);
+        s.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
+        s.setAccessibilityLabel(Some(&NSString::from_str(name)));
         s
     }
 }
@@ -1188,17 +1567,14 @@ fn header_bar(mtm: MainThreadMarker, target: &HeaderTarget, visible: &[FixedTab]
     add(&row, &strip);
     add(&row, &spacer(mtm));
 
-    let meter = stack(mtm, false, 5.0);
+    let meter = PressRow::new(mtm, Click::Usage, 5.0, "Usage");
     meter.setEdgeInsets(NSEdgeInsets { top: 3.0, left: 4.0, bottom: 3.0, right: 4.0 });
     fill_meter(mtm, &meter, snapshot, scale);
-    let click = unsafe {
-        NSClickGestureRecognizer::initWithTarget_action(NSClickGestureRecognizer::alloc(mtm), Some(target.any()), Some(sel!(usageClicked:)))
-    };
-    meter.addGestureRecognizer(&click);
     *target.ivars().meter.borrow_mut() = Some(meter.clone());
     add(&row, &meter);
 
-    let term = text_button(mtm, ">_", &app_font(AppFont::Code, scale), &NSColor::secondaryLabelColor(), target.any(), sel!(launchClicked:));
+    let term = PressRow::new(mtm, Click::Launch, 0.0, "New Claude session");
+    add(&term, &label(mtm, ">_", &app_font(AppFont::Code, scale), &NSColor::secondaryLabelColor()));
     super::hud_tip::hud_tip(mtm, &term, launch::NEW_SESSION_TIP);
     let menu = NSMenu::new(mtm);
     for (i, title) in [launch::NEW_ON_IMAC, launch::NEW_ON_MACBOOK].iter().enumerate() {
@@ -1217,13 +1593,12 @@ fn header_bar(mtm: MainThreadMarker, target: &HeaderTarget, visible: &[FixedTab]
     unsafe { term.setMenu(Some(&menu)) };
     add(&row, &term);
 
-    let small = AppFont::Small.size(scale);
-    let info_b = symbol_button(mtm, "info.circle", small, &NSColor::secondaryLabelColor(), target.any(), sel!(infoClicked:));
-    super::hud_tip::hud_tip(mtm, &info_b, launch::INFO_TIP);
-    add(&row, &info_b);
-    let lock = symbol_button(mtm, "lock.fill", small, &NSColor::secondaryLabelColor(), target.any(), sel!(coverClicked:));
-    super::hud_tip::hud_tip(mtm, &lock, launch::COVER_TIP);
-    add(&row, &lock);
+    for (symbol, click, tip) in [("info.circle", Click::Info, launch::INFO_TIP), ("lock.fill", Click::Cover, launch::COVER_TIP)] {
+        let b = PressRow::new(mtm, click, 0.0, tip);
+        add(&b, &symbol_view(mtm, symbol, AppFont::Small.size(scale), unsafe { NSFontWeightRegular }, &NSColor::secondaryLabelColor()));
+        super::hud_tip::hud_tip(mtm, &b, tip);
+        add(&row, &b);
+    }
     row
 }
 
@@ -1286,136 +1661,177 @@ fn search_bar(mtm: MainThreadMarker, target: &HeaderTarget, scale: f64) -> (Reta
     (bar, field, extras)
 }
 
-/// The sections in a vertical stack padded 10 sideways, and the sessions
-/// in tag order.
-#[allow(clippy::too_many_arguments)]
-fn sections_view(
-    mtm: MainThreadMarker,
-    target: &HeaderTarget,
-    secs: &[(RecencyBucket, Vec<HistoryRow>)],
-    results: &HashMap<String, SessionSearchResult>,
-    collapsed: &HashSet<RecencyBucket>,
-    show_all: &HashSet<RecencyBucket>,
-    feedback: &HashMap<String, String>,
-    scale: f64,
-) -> (Retained<NSStackView>, Vec<SessionInfo>) {
-    let content = stack(mtm, true, 0.0);
-    content.setAlignment(NSLayoutAttribute::Width);
-    content.setEdgeInsets(NSEdgeInsets { top: 0.0, left: 10.0, bottom: 0.0, right: 10.0 });
-    let mut ids = vec![];
-    let now = crate::vault::now();
-    for (bucket, rows) in secs {
-        let bi = RecencyBucket::ALL.iter().position(|b| b == bucket).unwrap_or(0) as isize;
-        let is_collapsed = collapsed.contains(bucket);
-        let (title, count, chevron, tip) = st::section_header(bucket.title(), rows.len(), is_collapsed);
-        // The header: chevron, the uppercase title, the count when
-        // collapsed; padded 4 sideways, 10 above and 4 below. Swift's
-        // `.contentShape(Rectangle())`, `.onTapGesture` and `.hudTip` sit
-        // on the whole row, so the row is the one control: a press or a
-        // hover anywhere on it, its empty width included, toggles or tips.
-        let head = stack(mtm, false, 4.0);
-        head.setEdgeInsets(NSEdgeInsets { top: 10.0, left: 4.0, bottom: 4.0, right: 4.0 });
-        let chev_image = symbol_image(chevron, Some(9.0 * scale)).unwrap_or_else(NSImage::new);
-        let chev = objc2_app_kit::NSImageView::imageViewWithImage(&chev_image, mtm);
-        // Swift tints: chevron `.secondary.opacity(0.5)`, title 0.7, count 0.6.
-        chev.setContentTintColor(Some(&NSColor::secondaryLabelColor().faded(0.5)));
-        add(&head, &chev);
-        add(&head, &label(mtm, &title, &sans(AppFont::Caption.size(scale), Weight::Semibold), &NSColor::secondaryLabelColor().faded(0.7)));
-        if let Some(c) = count {
-            add(&head, &chip(mtm, &c, &code(10.0 * scale, Weight::Regular), &NSColor::secondaryLabelColor().faded(0.6), &NSColor::secondaryLabelColor().faded(0.1)));
-        }
-        add(&head, &spacer(mtm));
-        head.setIdentifier(Some(&NSString::from_str(&bi.to_string())));
-        let click = unsafe {
-            NSClickGestureRecognizer::initWithTarget_action(NSClickGestureRecognizer::alloc(mtm), Some(target.any()), Some(sel!(sectionToggled:)))
-        };
-        head.addGestureRecognizer(&click);
-        super::hud_tip::hud_tip(mtm, &head, tip);
-        add(&content, &head);
-        if is_collapsed {
-            continue;
-        }
-        let shown = st::visible_count(rows.len(), show_all.contains(bucket));
-        for r in rows.iter().take(shown) {
-            let tag = ids.len() as isize;
-            ids.push(r.session.clone());
-            let row = detail_row(mtm, target, r, results.get(&r.session.id), feedback.get(&r.session.id), tag, now, scale);
-            add(&content, &row);
-            add(&content, &rule(mtm, 0.3));
-        }
-        if let Some(title) = st::show_all_title(rows.len(), show_all.contains(bucket)) {
-            let b = text_button(mtm, &title, &sans(11.0 * scale, Weight::Regular), &NSColor::controlAccentColor(), target.any(), sel!(showAllToggled:));
-            b.setTag(bi);
-            add(&content, &b);
+/// `.fixedSize` across: the view is as wide as what it shows.
+fn as_wide_as_shown(view: &NSView) {
+    let across = NSLayoutConstraintOrientation::Horizontal;
+    if let Some(s) = view.downcast_ref::<NSStackView>() {
+        s.setHuggingPriority_forOrientation(751.0, across);
+        s.arrangedSubviews().iter().for_each(|v| v.setContentHuggingPriority_forOrientation(751.0, across));
+    }
+    view.setContentHuggingPriority_forOrientation(751.0, across);
+    view.setContentCompressionResistancePriority_forOrientation(751.0, across);
+}
+
+/// `chip`, cut at its end where the row is too narrow for it.
+fn cut_short(chip: &NSBox) {
+    for v in chip.subviews().iter() {
+        if let Some(l) = v.downcast_ref::<NSTextField>() {
+            l.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
+            l.setContentCompressionResistancePriority_forOrientation(490.0, NSLayoutConstraintOrientation::Horizontal);
         }
     }
-    (content, ids)
+}
+
+/// The list's column, padded 10 sideways.
+fn sessions_column(mtm: MainThreadMarker) -> Retained<NSStackView> {
+    let column = stack(mtm, true, 0.0);
+    column.setAlignment(NSLayoutAttribute::Width);
+    column.setEdgeInsets(NSEdgeInsets { top: 0.0, left: 10.0, bottom: 0.0, right: 10.0 });
+    column
+}
+
+/// Between a row's texts and its button: the `HStack`'s spacing of 6 on each
+/// side of a `Spacer()` at its least, 8.
+const ROW_GAP: f64 = 20.0;
+
+fn resume_font(scale: f64) -> Retained<NSFont> {
+    code(9.0 * scale, Weight::Semibold)
+}
+
+/// The width a search snippet wraps at: the panel's, less the column's and
+/// the row's padding, the gap and the button.
+fn snippet_width(scale: f64) -> f64 {
+    beside(">_", &resume_font(scale))
+}
+
+/// The width a row's texts have beside `end`.
+fn beside(end: &str, font: &NSFont) -> f64 {
+    let end = text_piece(end, &NSColor::whiteColor(), font, None).size().width.ceil();
+    panel_width() - 2.0 * (10.0 + 4.0) - ROW_GAP - end
+}
+
+/// One view of the list.
+fn item_view(mtm: MainThreadMarker, target: &HeaderTarget, item: &Item, scale: f64) -> Retained<NSView> {
+    match item {
+        Item::Header { bucket, title, count, chevron, tip } => {
+            Retained::into_super(section_header(mtm, *bucket, title, count.as_deref(), chevron, tip, scale))
+        }
+        Item::Row(r) => Retained::into_super(detail_row(mtm, target, r, scale)),
+        Item::Rule(_) => Retained::into_super(rule(mtm, 0.3)),
+        Item::ShowAll { bucket, title } => {
+            let b = PressRow::new(mtm, Click::ShowAll(*bucket), 0.0, title);
+            add(&b, &label(mtm, title, &sans(11.0 * scale, Weight::Regular), &NSColor::controlAccentColor()));
+            as_wide_as_shown(&b);
+            let s = stack(mtm, true, 0.0);
+            s.setAlignment(NSLayoutAttribute::CenterX);
+            s.setEdgeInsets(NSEdgeInsets { top: 4.0, left: 0.0, bottom: 4.0, right: 0.0 });
+            add(&s, &b);
+            Retained::into_super(s)
+        }
+    }
+}
+
+/// A section's header: chevron, the uppercase title, the count when folded;
+/// padded 4 sideways, 10 above and 4 below. Swift's
+/// `.contentShape(Rectangle())`, `.onTapGesture` and `.hudTip` sit on the
+/// whole row, so the row is the one control: a press or a hover anywhere on
+/// it, its empty width included, toggles or tips.
+fn section_header(
+    mtm: MainThreadMarker,
+    bucket: RecencyBucket,
+    title: &str,
+    count: Option<&str>,
+    chevron: &str,
+    tip: &str,
+    scale: f64,
+) -> Retained<NSStackView> {
+    let secondary = NSColor::secondaryLabelColor();
+    let head = PressRow::new(mtm, Click::Section(bucket), 4.0, bucket.title());
+    head.setEdgeInsets(NSEdgeInsets { top: 10.0, left: 4.0, bottom: 4.0, right: 4.0 });
+    // Swift tints: chevron `.secondary.opacity(0.5)`, title 0.7, count 0.6.
+    add(&head, &symbol_view(mtm, chevron, 9.0 * scale, unsafe { NSFontWeightSemibold }, &secondary.faded(0.5)));
+    add(&head, &label(mtm, title, &sans(AppFont::Caption.size(scale), Weight::Semibold), &secondary.faded(0.7)));
+    if let Some(c) = count {
+        add(&head, &chip(mtm, c, &code(10.0 * scale, Weight::Regular), &secondary.faded(0.6), &secondary.faded(0.1)));
+    }
+    add(&head, &spacer(mtm));
+    super::hud_tip::hud_tip(mtm, &head, tip);
+    head
 }
 
 /// SessionDetailRow: the worktree chip and preview; the search snippet;
-/// the short id, project chip, iMac chip and the time; then the feedback
+/// the short id, project chip, iMac chip and the age; then the feedback
 /// or `>_`. Mac rows have Delete Session on right-click.
-#[allow(clippy::too_many_arguments)]
-fn detail_row(
-    mtm: MainThreadMarker,
-    target: &HeaderTarget,
-    r: &HistoryRow,
-    result: Option<&SessionSearchResult>,
-    feedback: Option<&String>,
-    tag: isize,
-    now: f64,
-    scale: f64,
-) -> Retained<NSStackView> {
-    let s = &r.session;
+///
+/// Swift asks for an italic unclaimed chip, which Fira Code has no face for:
+/// it draws upright, only dimmer (seen in its pictures, 2026-12-27).
+fn detail_row(mtm: MainThreadMarker, target: &HeaderTarget, r: &RowItem, scale: f64) -> Retained<NSStackView> {
+    let s = &r.row.session;
+    let secondary = NSColor::secondaryLabelColor();
     let row = stack(mtm, false, 6.0);
-    row.setEdgeInsets(NSEdgeInsets { top: 5.0, left: 0.0, bottom: 5.0, right: 0.0 });
+    row.setEdgeInsets(NSEdgeInsets { top: 5.0, left: 4.0, bottom: 5.0, right: 4.0 });
+    row.setDistribution(NSStackViewDistribution::Fill);
     let col = stack(mtm, true, 2.0);
+    col.setAlignment(NSLayoutAttribute::Width);
+    // It takes what the button leaves.
+    col.setHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
     let top = stack(mtm, false, 4.0);
+    top.setDistribution(NSStackViewDistribution::Fill);
     let tiny_code = code(10.0 * scale, Weight::Regular);
     if let Some(wt) = s.worktree_name() {
         let c = chip(mtm, &wt, &tiny_code, &NSColor::systemPurpleColor(), &NSColor::systemPurpleColor().faded(0.15));
+        cut_short(&c);
         super::hud_tip::hud_tip(mtm, &c, &st::worktree_tip(&wt));
         add(&top, &c);
     }
-    add(&top, &line(mtm, &s.preview, &sans(12.5 * scale, Weight::Regular), &NSColor::secondaryLabelColor()));
+    add(&top, &line(mtm, &s.preview, &sans(12.5 * scale, Weight::Regular), &secondary));
     add(&col, &top);
-    if let Some(snippet) = result.map(|r| r.snippet.as_str()).filter(|t| !t.is_empty()) {
-        let f = line(mtm, snippet, &sans(11.0 * scale, Weight::Regular), &NSColor::controlAccentColor().faded(0.8));
+    let said = sans(10.0 * scale, Weight::Regular);
+    if let Some((text, width)) = &r.snippet {
+        let width = r.feedback.as_ref().map_or(*width, |f| beside(f, &said));
+        let f = wrapping(mtm, text, &sans(11.0 * scale, Weight::Regular), &NSColor::controlAccentColor().faded(0.8), width);
         f.setMaximumNumberOfLines(2);
-        f.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
         if let Some(cell) = f.cell() {
             cell.setTruncatesLastVisibleLine(true);
         }
+        f.setContentCompressionResistancePriority_forOrientation(250.0, NSLayoutConstraintOrientation::Horizontal);
         add(&col, &f);
     }
     let meta = stack(mtm, false, 4.0);
-    add(&meta, &label(mtm, &st::short_id(&s.id), &tiny_code, &NSColor::secondaryLabelColor().faded(0.5)));
-    {
-        let op = st::project_chip_opacity(r.is_unclaimed);
-        let c = chip(mtm, &r.project, &tiny_code, &NSColor::secondaryLabelColor().faded(op), &NSColor::secondaryLabelColor().faded(0.1));
-        super::hud_tip::hud_tip(mtm, &c, &st::project_tip(&r.project, r.is_unclaimed));
-        add(&meta, &c);
-    }
+    add(&meta, &label(mtm, &st::short_id(&s.id), &tiny_code, &secondary.faded(0.5)));
+    let project = {
+        let op = st::project_chip_opacity(r.row.is_unclaimed);
+        chip(mtm, &r.row.project, &tiny_code, &secondary.faded(op), &secondary.faded(0.1))
+    };
+    cut_short(&project);
+    super::hud_tip::hud_tip(mtm, &project, &st::project_tip(&r.row.project, r.row.is_unclaimed));
+    add(&meta, &project);
     if s.host == SessionHost::IMac {
-        let c = chip(mtm, st::IMAC_CHIP, &tiny_code, &NSColor::secondaryLabelColor().faded(0.6), &NSColor::secondaryLabelColor().faded(0.1));
+        let c = chip(mtm, st::IMAC_CHIP, &tiny_code, &secondary.faded(0.6), &secondary.faded(0.1));
         super::hud_tip::hud_tip(mtm, &c, st::IMAC_CHIP_TIP);
         add(&meta, &c);
     }
-    add(&meta, &spacer(mtm));
-    add(&meta, &label(mtm, &abbreviated(s.timestamp, now), &tiny_code, &NSColor::secondaryLabelColor().faded(0.5)));
+    let gap = spacer(mtm);
+    gap.widthAnchor().constraintGreaterThanOrEqualToConstant(8.0).setActive(true);
+    add(&meta, &gap);
+    let age = label(mtm, &r.age, &tiny_code, &secondary.faded(0.5));
+    as_wide_as_shown(&age);
+    add(&meta, &age);
     add(&col, &meta);
     add(&row, &col);
-    add(&row, &spacer(mtm));
-    match feedback {
-        Some(text) => add(&row, &label(mtm, text, &sans(10.0 * scale, Weight::Regular), &NSColor::systemGreenColor())),
+    row.setCustomSpacing_afterView(ROW_GAP, &col);
+    let end: Retained<NSView> = match &r.feedback {
+        Some(text) => Retained::into_super(Retained::into_super(label(mtm, text, &said, &NSColor::systemGreenColor()))),
         None => {
             // Swift's white `>_` on a borderless button.
-            let b = text_button(mtm, ">_", &code(9.0 * scale, Weight::Semibold), &NSColor::whiteColor(), target.any(), sel!(resumeClicked:));
-            b.setTag(tag);
+            let b = PressRow::new(mtm, Click::Resume(Box::new(s.clone())), 0.0, "Resume");
+            add(&b, &label(mtm, ">_", &resume_font(scale), &NSColor::whiteColor()));
             super::hud_tip::hud_tip(mtm, &b, st::RESUME_TIP);
-            add(&row, &b);
+            Retained::into_super(b)
         }
-    }
+    };
+    as_wide_as_shown(&end);
+    add(&row, &end);
     if st::can_delete(s.host) {
         let menu = NSMenu::new(mtm);
         let item = unsafe {
@@ -1426,8 +1842,11 @@ fn detail_row(
                 &NSString::from_str(""),
             )
         };
-        unsafe { item.setTarget(Some(target.any())) };
-        item.setTag(tag);
+        item.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str("trash"), None).as_deref());
+        unsafe {
+            item.setTarget(Some(target.any()));
+            item.setRepresentedObject(Some(&NSString::from_str(&s.id)));
+        }
         menu.addItem(&item);
         unsafe { row.setMenu(Some(&menu)) };
     }
@@ -1436,63 +1855,132 @@ fn detail_row(
 
 // MARK: - The popovers
 
+/// A popover's column: `width` wide, its padding included.
+fn popover_column(mtm: MainThreadMarker, width: f64, padding: f64, spacing: f64) -> Retained<NSStackView> {
+    let v = stack(mtm, true, spacing);
+    v.setAlignment(NSLayoutAttribute::Width);
+    v.setEdgeInsets(NSEdgeInsets { top: padding, left: padding, bottom: padding, right: padding });
+    pin_width(&v, width);
+    v
+}
+
+/// Laid out once, so that `fittingSize` counts wrapped text at the width it
+/// is given.
+fn settled(v: &NSStackView) {
+    v.setFrameSize(v.fittingSize());
+    v.layoutSubtreeIfNeeded();
+}
+
+/// An `HStack` whose `Spacer()` pushes what follows it to the end.
+fn across(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
+    let s = stack(mtm, false, spacing);
+    s.setDistribution(NSStackViewDistribution::Fill);
+    s
+}
+
 /// UsagePopover, 260 wide: "Usage" and the refresh button, then the body.
+/// It follows the service while it is open.
 fn usage_popover_content(mtm: MainThreadMarker, target: &HeaderTarget, s: &UsageSnapshot) -> Retained<NSStackView> {
-    let width = crate::header::usage::POPOVER_WIDTH;
-    let v = stack(mtm, true, 12.0);
-    v.setEdgeInsets(NSEdgeInsets { top: 14.0, left: 14.0, bottom: 14.0, right: 14.0 });
-    let head = stack(mtm, false, 8.0);
+    use crate::header::usage::{POPOVER_PADDING, POPOVER_WIDTH};
+    let v = popover_column(mtm, POPOVER_WIDTH, POPOVER_PADDING, 12.0);
+    fill_usage_popover(mtm, &v, s);
+    settled(&v);
+    *target.ivars().usage_column.borrow_mut() = Some(v.clone());
+    v
+}
+
+fn fill_usage_popover(mtm: MainThreadMarker, v: &NSStackView, s: &UsageSnapshot) {
+    use crate::header::usage::{self, POPOVER_PADDING, POPOVER_WIDTH};
+    clear(v);
+    let width = POPOVER_WIDTH - 2.0 * POPOVER_PADDING;
+    let secondary = NSColor::secondaryLabelColor();
+    let head = across(mtm, 8.0);
     add(&head, &label(mtm, "Usage", &sans(13.0, Weight::Semibold), &NSColor::labelColor()));
     add(&head, &spacer(mtm));
     if s.is_loading {
+        // Swift's button is disabled and shows this.
         add(&head, &spinner(mtm));
     } else {
-        let b = symbol_button(mtm, "arrow.clockwise", 11.0, &NSColor::labelColor(), target.any(), sel!(usageRefresh:));
+        // A borderless button's own color is the secondary one.
+        let b = PressRow::new(mtm, Click::RefreshUsage, 0.0, "Refresh now");
+        let arrow = symbol_view(mtm, "arrow.clockwise", 11.0, unsafe { NSFontWeightRegular }, &secondary);
+        // No higher than the title, whose line sets the row's height.
+        arrow.setImageScaling(NSImageScaling::ScaleNone);
+        arrow.heightAnchor().constraintEqualToConstant(14.0).setActive(true);
+        add(&b, &arrow);
         b.setToolTip(Some(&NSString::from_str("Refresh now")));
         add(&head, &b);
     }
-    add(&v, &head);
-    head.widthAnchor().constraintEqualToConstant(width).setActive(true);
+    add(v, &head);
     let caption = sans(11.0, Weight::Regular);
-    match s.popover(crate::vault::now()) {
+    let (warning, rows, overage, updated) = match s.popover(crate::vault::now()) {
         PopoverBody::NoCookie => {
-            add(&v, &label(mtm, crate::header::usage::NO_COOKIE_TITLE, &sans(12.0, Weight::Medium), &NSColor::labelColor()));
-            add(&v, &wrapping(mtm, crate::header::usage::NO_COOKIE_TEXT, &caption, &NSColor::secondaryLabelColor(), width));
+            let none = stack(mtm, true, 6.0);
+            add(&none, &label(mtm, usage::NO_COOKIE_TITLE, &caption, &secondary));
+            add(&none, &wrapping(mtm, usage::NO_COOKIE_TEXT, &caption, &secondary, width));
+            return add(v, &none);
         }
-        PopoverBody::Error(e) => add(&v, &wrapping(mtm, &e, &caption, &NSColor::systemOrangeColor(), width)),
-        PopoverBody::Loading => add(&v, &label(mtm, crate::header::usage::LOADING, &caption, &NSColor::secondaryLabelColor())),
-        PopoverBody::Usage { warning, rows, overage, updated } => {
-            if let Some(w) = warning {
-                add(&v, &wrapping(mtm, &w, &caption, &NSColor::systemOrangeColor(), width));
-            }
-            for r in rows {
-                let block = stack(mtm, true, 3.0);
-                let top = stack(mtm, false, 6.0);
-                add(&top, &label(mtm, &r.label, &sans(12.0, Weight::Medium), &NSColor::labelColor()));
-                add(&top, &spacer(mtm));
-                add(&top, &label(mtm, &r.percent, &code(11.0, Weight::Regular), &band_color(r.tint)));
-                add(&block, &top);
-                top.widthAnchor().constraintEqualToConstant(width).setActive(true);
-                // The bar: the band's color over the secondary color at 0.2.
-                let track = custom_box(mtm, Tint::Secondary(0.2), None, 0.0, 2.0);
-                pin_size(&track, NSSize::new(width, 4.0));
-                let fill = custom_box(mtm, Tint::Clear, None, 0.0, 2.0);
-                fill.setFillColor(&band_color(r.tint));
-                fill.setFrame(NSRect::new(objc2_foundation::NSPoint::new(0.0, 0.0), NSSize::new(width * r.fraction, 4.0)));
-                track.addSubview(&fill);
-                add(&block, &track);
-                add(&block, &label(mtm, &r.reset, &sans(10.0, Weight::Regular), &NSColor::secondaryLabelColor()));
-                add(&v, &block);
-            }
-            if let Some(o) = overage {
-                add(&v, &label(mtm, &o, &caption, &NSColor::secondaryLabelColor()));
-            }
-            if let Some(u) = updated {
-                add(&v, &label(mtm, &u, &sans(10.0, Weight::Regular), &NSColor::tertiaryLabelColor()));
-            }
-        }
+        PopoverBody::Error(e) => return add(v, &wrapping(mtm, &e, &caption, &NSColor::systemRedColor(), width)),
+        PopoverBody::Loading => return add(v, &label(mtm, usage::LOADING, &caption, &secondary)),
+        PopoverBody::Usage { warning, rows, overage, updated } => (warning, rows, overage, updated),
+    };
+    let body = stack(mtm, true, 10.0);
+    body.setAlignment(NSLayoutAttribute::Width);
+    if let Some(w) = warning {
+        // The triangle and the text, padded 8 on orange at 0.12.
+        let orange = NSColor::systemOrangeColor();
+        let said = across(mtm, 5.0);
+        said.setAlignment(NSLayoutAttribute::Top);
+        let sign = symbol_view(mtm, "exclamationmark.triangle.fill", 10.0, unsafe { NSFontWeightRegular }, &orange);
+        as_wide_as_shown(&sign);
+        // As high as SwiftUI lays the symbol out.
+        sign.setImageScaling(NSImageScaling::ScaleNone);
+        sign.heightAnchor().constraintEqualToConstant(13.0).setActive(true);
+        let room = width - 2.0 * 8.0 - 5.0 - sign.fittingSize().width;
+        add(&said, &sign);
+        add(&said, &wrapping(mtm, &w, &sans(10.0, Weight::Regular), &orange, room));
+        let banner = custom_box(mtm, Tint::Clear, None, 0.0, 5.0);
+        banner.setFillColor(&orange.faded(0.12));
+        padded(&banner, &said, 8.0, 8.0);
+        add(&body, &banner);
     }
-    v
+    for r in rows {
+        let block = stack(mtm, true, 3.0);
+        block.setAlignment(NSLayoutAttribute::Width);
+        let top = across(mtm, 8.0);
+        add(&top, &label(mtm, &r.label, &caption, &NSColor::labelColor()));
+        add(&top, &spacer(mtm));
+        add(&top, &label(mtm, &r.percent, &code(11.0, Weight::Medium), &band_color(r.tint)));
+        add(&block, &top);
+        // The bar: the band's color over the secondary color at 0.2.
+        let track = custom_box(mtm, Tint::Secondary(0.2), None, 0.0, 2.0);
+        track.heightAnchor().constraintEqualToConstant(4.0).setActive(true);
+        let fill = custom_box(mtm, Tint::Clear, None, 0.0, 2.0);
+        fill.setFillColor(&band_color(r.tint));
+        fill.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width * r.fraction, 4.0)));
+        track.addSubview(&fill);
+        add(&block, &track);
+        add(&block, &label(mtm, &r.reset, &sans(9.0, Weight::Regular), &secondary));
+        add(&body, &block);
+    }
+    if let Some(percent) = overage {
+        add(&body, &rule(mtm, 1.0));
+        let row = across(mtm, 8.0);
+        add(&row, &label(mtm, usage::OVERAGE, &caption, &secondary));
+        add(&row, &spacer(mtm));
+        match percent {
+            Some(p) => add(&row, &label(mtm, &p, &code(11.0, Weight::Regular), &NSColor::labelColor())),
+            None => add(&row, &label(mtm, "enabled", &caption, &secondary)),
+        }
+        add(&body, &row);
+    }
+    if let Some(u) = updated {
+        if let Some(last) = body.arrangedSubviews().lastObject() {
+            body.setCustomSpacing_afterView(10.0 + 4.0, &last);
+        }
+        add(&body, &label(mtm, &u, &sans(10.0, Weight::Regular), &secondary));
+    }
+    add(v, &body);
 }
 
 /// What InfoPopover reads when it opens.
@@ -1509,9 +1997,45 @@ pub struct InfoInputs {
 /// The Remote Control row's views that follow the server.
 #[derive(Clone)]
 struct ServerRow {
-    glyph: Retained<objc2_app_kit::NSImageView>,
+    glyph: Retained<NSImageView>,
     status: Retained<NSTextField>,
-    switch: Retained<objc2_app_kit::NSSwitch>,
+    switch: Retained<NSSwitch>,
+}
+
+/// The open info popover's views that change under it.
+#[derive(Clone)]
+struct InfoViews {
+    server: ServerRow,
+    /// The permission mode's symbol.
+    mode: Retained<NSImageView>,
+    tabs: Vec<TabRow>,
+    /// The Claude.ai Usage section, and whether it was filled for a cookie.
+    cookie: Retained<NSStackView>,
+    has_cookie: bool,
+}
+
+/// A Tabs row's icon and label, dimmed while the tab is hidden.
+#[derive(Clone)]
+struct TabRow {
+    tab: FixedTab,
+    icon: Retained<NSImageView>,
+    label: Retained<NSTextField>,
+}
+
+impl TabRow {
+    fn dress(&self, hidden: bool) {
+        let (icon, text) = info::tab_row_opacities(hidden);
+        self.icon.setContentTintColor(Some(&NSColor::secondaryLabelColor().faded(icon)));
+        // `.secondary` hidden, `.primary` shown.
+        let color = if hidden { NSColor::secondaryLabelColor().faded(text) } else { NSColor::labelColor() };
+        self.label.setAttributedStringValue(&text_piece(&info::tab_row(self.tab).0, &color, &bold_sans(12.0), None));
+    }
+}
+
+/// The mode's symbol, 11 semibold in the mode's color.
+fn dress_mode(glyph: &NSImageView, mode: LaunchPermissionMode) {
+    glyph.setImage(Some(&symbol(mode.symbol(), 11.0, unsafe { NSFontWeightSemibold })));
+    glyph.setContentTintColor(Some(&named_color(mode.color_name())));
 }
 
 /// The glyph's color, the status line and the switch (`isOn`, disabled
@@ -1553,179 +2077,239 @@ impl InfoInputs {
 /// LaunchSection's Remote Control row: the glyph (11 semibold, 14 wide),
 /// the name over the status line (Fira 12 and 10, spacing 1, the status
 /// wrapping), a spacer and a mini switch.
-fn server_row(mtm: MainThreadMarker, target: &HeaderTarget, server: &RemoteControlServer, width: f64) -> Retained<NSStackView> {
-    let row = stack(mtm, false, 8.0);
-    let img = symbol_image(info::REMOTE_CONTROL_SYMBOL, Some(11.0));
-    let glyph = match img {
-        Some(img) => objc2_app_kit::NSImageView::imageViewWithImage(&img, mtm),
-        None => objc2_app_kit::NSImageView::new(mtm),
-    };
-    pin_size(&glyph, NSSize::new(14.0, 14.0));
+fn server_row(mtm: MainThreadMarker, target: &HeaderTarget, server: &RemoteControlServer, width: f64) -> (Retained<NSStackView>, ServerRow) {
+    let row = across(mtm, 8.0);
+    let glyph = in_its_frame(symbol_view(mtm, info::REMOTE_CONTROL_SYMBOL, 11.0, unsafe { NSFontWeightSemibold }, &NSColor::secondaryLabelColor()));
     add(&row, &glyph);
     let text = stack(mtm, true, 1.0);
     add(&text, &label(mtm, info::REMOTE_CONTROL, &sans(12.0, Weight::Regular), &NSColor::labelColor()));
-    let status = wrapping(mtm, &server.status(), &sans(10.0, Weight::Regular), &NSColor::secondaryLabelColor(), width - 80.0);
+    let status = wrapping(mtm, &server.status(), &sans(10.0, Weight::Regular), &NSColor::secondaryLabelColor(), width - 82.0);
     add(&text, &status);
     add(&row, &text);
     add(&row, &spacer(mtm));
-    let sw = objc2_app_kit::NSSwitch::new(mtm);
+    let switch = mini_switch(mtm, target, sel!(remoteControlToggled:));
+    add(&row, &switch);
+    let views = ServerRow { glyph, status, switch };
+    fill_server_row(&views, server);
+    (row, views)
+}
+
+fn mini_switch(mtm: MainThreadMarker, target: &HeaderTarget, action: objc2::runtime::Sel) -> Retained<NSSwitch> {
+    let sw = NSSwitch::new(mtm);
     sw.setControlSize(NSControlSize::Mini);
     unsafe {
         sw.setTarget(Some(target.any()));
-        sw.setAction(Some(sel!(remoteControlToggled:)));
+        sw.setAction(Some(action));
     }
-    add(&row, &sw);
-    let views = ServerRow { glyph, status, switch: sw };
-    fill_server_row(&views, server);
-    *target.ivars().server_row.borrow_mut() = Some(views);
-    row
+    as_wide_as_shown(&sw);
+    sw
 }
 
-fn section_title(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
-    label(mtm, text, &sans(12.0, Weight::Semibold), &NSColor::labelColor())
+/// A section of the info popover under its title.
+fn info_section(mtm: MainThreadMarker, title: &str, spacing: f64) -> Retained<NSStackView> {
+    let s = stack(mtm, true, spacing);
+    s.setAlignment(NSLayoutAttribute::Width);
+    add(&s, &label(mtm, title, &sans(12.0, Weight::Semibold), &NSColor::secondaryLabelColor()));
+    s
+}
+
+/// `.frame(width: 14)`: a symbol centered in it at its own size, past its
+/// edges if it is wider.
+fn in_its_frame(iv: Retained<NSImageView>) -> Retained<NSImageView> {
+    iv.setImageScaling(NSImageScaling::ScaleNone);
+    pin_width(&iv, 14.0);
+    iv
+}
+
+fn row_symbol(mtm: MainThreadMarker, name: &str, size: f64, color: &NSColor) -> Retained<NSImageView> {
+    in_its_frame(symbol_view(mtm, name, size, unsafe { NSFontWeightRegular }, color))
 }
 
 /// InfoPopover, 320 wide, padded 14: the title, Requirements, Tabs,
 /// Launch, Claude.ai Usage, Features and the GitHub link, divided.
 fn info_popover_content(mtm: MainThreadMarker, target: &HeaderTarget, inp: &InfoInputs) -> Retained<NSStackView> {
     let width = info::WIDTH - 2.0 * info::PADDING;
-    let v = stack(mtm, true, 12.0);
-    v.setEdgeInsets(NSEdgeInsets { top: info::PADDING, left: info::PADDING, bottom: info::PADDING, right: info::PADDING });
+    let secondary = NSColor::secondaryLabelColor();
+    let v = popover_column(mtm, info::WIDTH, info::PADDING, info::SECTION_SPACING);
+    let section = |s: &NSStackView| {
+        add(&v, &rule(mtm, 1.0));
+        add(&v, s);
+    };
     add(&v, &label(mtm, info::TITLE, &sans(15.0, Weight::Semibold), &NSColor::labelColor()));
-    add(&v, &divider(mtm, 1.0, width));
 
-    let req = stack(mtm, true, 6.0);
-    add(&req, &section_title(mtm, info::REQUIREMENTS));
+    let req = info_section(mtm, info::REQUIREMENTS, info::ROW_SPACING);
     for r in info::status_rows(inp.cli, inp.fira) {
-        let row = stack(mtm, false, 8.0);
-        if let Some(img) = symbol_image(r.symbol, Some(12.0)) {
-            let iv = objc2_app_kit::NSImageView::imageViewWithImage(&img, mtm);
-            iv.setContentTintColor(Some(&named_color(r.color)));
-            pin_size(&iv, NSSize::new(14.0, 14.0));
-            add(&row, &iv);
-        }
+        let row = across(mtm, 8.0);
+        add(&row, &row_symbol(mtm, r.symbol, 12.0, &named_color(r.color)));
         let l = label(mtm, r.label, &sans(12.0, Weight::Medium), &NSColor::labelColor());
-        l.widthAnchor().constraintEqualToConstant(90.0).setActive(true);
+        pin_width(&l, 90.0);
         add(&row, &l);
-        add(&row, &label(mtm, r.detail, &sans(11.0, Weight::Regular), &NSColor::secondaryLabelColor()));
+        add(&row, &label(mtm, r.detail, &sans(11.0, Weight::Regular), &secondary));
         add(&req, &row);
     }
-    add(&v, &req);
-    add(&v, &divider(mtm, 1.0, width));
+    section(&req);
 
-    let tabs_s = stack(mtm, true, 6.0);
-    add(&tabs_s, &section_title(mtm, info::TABS));
+    let tabs_s = info_section(mtm, info::TABS, info::TAB_ROW_SPACING);
+    let mut tab_rows = vec![];
     for (i, tab) in FixedTab::ALL.iter().enumerate() {
-        let (md, has_switch) = info::tab_row(*tab);
-        let row = stack(mtm, false, 8.0);
-        let text = format!("{md} {}", tab.detail());
-        add(&row, &highlighted_text(mtm, &text, &sans(11.0, Weight::Regular), &NSColor::labelColor(), width - 50.0));
-        add(&row, &spacer(mtm));
-        if has_switch {
-            let sw = objc2_app_kit::NSSwitch::new(mtm);
-            sw.setControlSize(NSControlSize::Mini);
-            sw.setState(if inp.hidden.contains(tab.raw_value()) { 0 } else { 1 });
-            sw.setTag(i as isize);
-            unsafe {
-                sw.setTarget(Some(target.any()));
-                sw.setAction(Some(sel!(tabToggled:)));
+        let hidden = inp.hidden.contains(tab.raw_value());
+        let row = across(mtm, 8.0);
+        let icon = match tab.asset_icon().and_then(crate::assets::asset).and_then(super::bundle_image) {
+            // The gem's shape alone (`.renderingMode(.template)`).
+            Some(image) => {
+                image.setTemplate(true);
+                image.setSize(NSSize::new(14.0, 14.0));
+                NSImageView::imageViewWithImage(&image, mtm)
             }
+            None => symbol_view(mtm, tab.icon(), 11.0, unsafe { NSFontWeightRegular }, &secondary),
+        };
+        let icon = in_its_frame(icon);
+        icon.heightAnchor().constraintEqualToConstant(14.0).setActive(true);
+        add(&row, &icon);
+        let (name, has_switch) = info::tab_row(*tab);
+        let name = label(mtm, &name, &bold_sans(12.0), &NSColor::labelColor());
+        as_wide_as_shown(&name);
+        add(&row, &name);
+        add(&row, &line(mtm, tab.detail(), &sans(11.0, Weight::Regular), &secondary.faded(0.7)));
+        let gap = spacer(mtm);
+        gap.widthAnchor().constraintGreaterThanOrEqualToConstant(8.0).setActive(true);
+        add(&row, &gap);
+        if has_switch {
+            let sw = mini_switch(mtm, target, sel!(tabToggled:));
+            sw.setState(if hidden { 0 } else { 1 });
+            sw.setTag(i as isize);
             add(&row, &sw);
         }
         add(&tabs_s, &row);
+        let shown = TabRow { tab: *tab, icon, label: name };
+        shown.dress(hidden);
+        tab_rows.push(shown);
     }
-    add(&v, &tabs_s);
-    add(&v, &divider(mtm, 1.0, width));
+    section(&tabs_s);
 
-    // Launch: the permission mode picker and the Remote Control server's
-    // row, whose glyph color carries its state.
-    let launch_s = stack(mtm, true, 6.0);
-    add(&launch_s, &section_title(mtm, info::LAUNCH));
-    let row = stack(mtm, false, 8.0);
-    add(&row, &label(mtm, info::PERMISSION_MODE, &sans(11.0, Weight::Regular), &NSColor::labelColor()));
+    // Launch: the permission mode, whose symbol's color is its cue, and the
+    // Remote Control server's row, whose glyph's color carries its state.
+    let launch_s = info_section(mtm, info::LAUNCH, info::ROW_SPACING);
+    let row = across(mtm, 8.0);
+    let mode = in_its_frame(NSImageView::new(mtm));
+    dress_mode(&mode, inp.mode);
+    add(&row, &mode);
+    let name = label(mtm, info::PERMISSION_MODE, &sans(12.0, Weight::Regular), &NSColor::labelColor());
+    as_wide_as_shown(&name);
+    add(&row, &name);
+    add(&row, &spacer(mtm));
     let picker = NSPopUpButton::new(mtm);
     picker.setPullsDown(false);
     for (i, m) in LaunchPermissionMode::ALL.iter().enumerate() {
         picker.addItemWithTitle(&NSString::from_str(m.title()));
         if let Some(item) = picker.lastItem() {
             item.setTag(i as isize);
-            if let Some(img) = symbol_image(m.symbol(), Some(11.0)) {
-                item.setImage(Some(&img));
-            }
         }
     }
     picker.selectItemWithTag(LaunchPermissionMode::ALL.iter().position(|m| *m == inp.mode).unwrap_or(0) as isize);
-    picker.setControlSize(NSControlSize::Small);
     unsafe {
         picker.setTarget(Some(target.any()));
         picker.setAction(Some(sel!(permissionPicked:)));
     }
     add(&row, &picker);
     add(&launch_s, &row);
-    add(&launch_s, &server_row(mtm, target, &inp.server, width));
-    add(&v, &launch_s);
-    add(&v, &divider(mtm, 1.0, width));
+    let (row, server) = server_row(mtm, target, &inp.server, width);
+    add(&launch_s, &row);
+    section(&launch_s);
 
-    let usage_s = stack(mtm, true, 6.0);
-    add(&usage_s, &section_title(mtm, info::USAGE));
-    match info::cookie_row(inp.has_cookie, "") {
-        CookieRow::Configured => {
-            let row = stack(mtm, false, 8.0);
-            if let Some(img) = symbol_image("checkmark.circle.fill", Some(12.0)) {
-                let iv = objc2_app_kit::NSImageView::imageViewWithImage(&img, mtm);
-                iv.setContentTintColor(Some(&NSColor::systemGreenColor()));
-                add(&row, &iv);
-            }
-            add(&row, &label(mtm, info::COOKIE_CONFIGURED, &sans(11.0, Weight::Regular), &NSColor::labelColor()));
-            add(&row, &spacer(mtm));
-            add(&row, &text_button(mtm, info::COOKIE_REMOVE, &sans(11.0, Weight::Regular), &NSColor::systemRedColor(), target.any(), sel!(cookieRemove:)));
-            add(&usage_s, &row);
-        }
-        CookieRow::Entry { save_enabled } => {
-            add(&usage_s, &wrapping(mtm, info::COOKIE_EXPLANATION, &sans(11.0, Weight::Regular), &NSColor::secondaryLabelColor(), width));
-            let row = stack(mtm, false, 8.0);
-            // A secure field: what is typed is never shown or read back.
-            let field = objc2_app_kit::NSSecureTextField::new(mtm);
-            field.setPlaceholderString(Some(&NSString::from_str(info::COOKIE_PLACEHOLDER)));
-            field.setFont(Some(&code(11.0, Weight::Regular)));
-            unsafe { field.setDelegate(Some(ProtocolObject::from_ref(target))) };
-            add(&row, &field);
-            let save = unsafe {
-                NSButton::buttonWithTitle_target_action(&NSString::from_str(info::COOKIE_SAVE), Some(target.any()), Some(sel!(cookieSave:)), mtm)
-            };
-            save.setControlSize(NSControlSize::Small);
-            save.setEnabled(save_enabled);
-            save.setTag(COOKIE_SAVE_TAG);
-            add(&row, &save);
-            add(&usage_s, &row);
-            *target.ivars().cookie_field.borrow_mut() = Some(Retained::into_super(field));
-        }
-    }
-    add(&v, &usage_s);
-    add(&v, &divider(mtm, 1.0, width));
+    let cookie = stack(mtm, true, info::ROW_SPACING);
+    cookie.setAlignment(NSLayoutAttribute::Width);
+    fill_cookie_section(mtm, target, &cookie, inp.has_cookie);
+    section(&cookie);
 
-    let feats = stack(mtm, true, 6.0);
-    add(&feats, &section_title(mtm, info::FEATURES));
+    let feats = info_section(mtm, info::FEATURES, info::ROW_SPACING);
     for (symbol, md) in info::FEATURE_ROWS {
-        let row = stack(mtm, false, 8.0);
-        if let Some(img) = symbol_image(symbol, Some(11.0)) {
-            let iv = objc2_app_kit::NSImageView::imageViewWithImage(&img, mtm);
-            iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-            pin_size(&iv, NSSize::new(14.0, 14.0));
-            add(&row, &iv);
-        }
-        add(&row, &highlighted_text(mtm, md, &sans(11.0, Weight::Regular), &NSColor::labelColor(), width - 22.0));
+        let row = across(mtm, 8.0);
+        row.setAlignment(NSLayoutAttribute::Top);
+        // `.padding(.top, 2)`.
+        let icon = custom_box(mtm, Tint::Clear, None, 0.0, 0.0);
+        let glyph = row_symbol(mtm, symbol, 11.0, &secondary);
+        glyph.heightAnchor().constraintEqualToConstant(14.0).setActive(true);
+        icon.addSubview(&glyph);
+        glyph.setTranslatesAutoresizingMaskIntoConstraints(false);
+        glyph.topAnchor().constraintEqualToAnchor_constant(&icon.topAnchor(), 2.0).setActive(true);
+        glyph.leadingAnchor().constraintEqualToAnchor(&icon.leadingAnchor()).setActive(true);
+        pin_size(&icon, NSSize::new(14.0, 16.0));
+        add(&row, &icon);
+        let (font, ink) = (sans(12.0, Weight::Regular), NSColor::labelColor());
+        let text = wrapping(mtm, "", &font, &ink, width - 22.0);
+        text.setAttributedStringValue(&natural_lines(&inline_markdown(md, &font, &ink, LinkLook::Accent)));
+        add(&row, &text);
         add(&feats, &row);
     }
-    let toggle = super::dancing_text::dancing_text_toggle(mtm, &UserDefaults::standard());
-    add(&feats, &toggle);
-    add(&v, &feats);
-    add(&v, &divider(mtm, 1.0, width));
+    add(&feats, &super::dancing_text::dancing_text_toggle(mtm, &UserDefaults::standard()));
+    section(&feats);
 
-    let links = stack(mtm, false, 12.0);
-    add(&links, &text_button(mtm, "GitHub", &sans(11.0, Weight::Regular), &NSColor::linkColor(), target.any(), sel!(openGitHub:)));
-    add(&v, &links);
+    let links = across(mtm, 12.0);
+    let link = PressRow::new(mtm, Click::GitHub, 8.0, info::GITHUB);
+    add(&link, &symbol_view(mtm, "link", 11.0, unsafe { NSFontWeightRegular }, &NSColor::linkColor()));
+    add(&link, &label(mtm, info::GITHUB, &sans(11.0, Weight::Regular), &NSColor::linkColor()));
+    add(&links, &link);
+    add(&links, &spacer(mtm));
+    section(&links);
+
+    *target.ivars().info_views.borrow_mut() =
+        Some(InfoViews { server, mode, tabs: tab_rows, cookie, has_cookie: inp.has_cookie });
+    settled(&v);
     v
+}
+
+/// ClaudeAICookieSection: "Cookie configured" and Remove, or the
+/// explanation, a field and Save.
+fn fill_cookie_section(mtm: MainThreadMarker, target: &HeaderTarget, s: &NSStackView, has_cookie: bool) {
+    clear(s);
+    *target.ivars().cookie_field.borrow_mut() = None;
+    let secondary = NSColor::secondaryLabelColor();
+    add(s, &label(mtm, info::USAGE, &sans(12.0, Weight::Semibold), &secondary));
+    let small = sans(11.0, Weight::Regular);
+    match info::cookie_row(has_cookie, "") {
+        CookieRow::Configured => {
+            let row = across(mtm, 8.0);
+            add(&row, &row_symbol(mtm, "checkmark.circle.fill", 12.0, &NSColor::systemGreenColor()));
+            add(&row, &label(mtm, info::COOKIE_CONFIGURED, &sans(12.0, Weight::Regular), &NSColor::labelColor()));
+            add(&row, &spacer(mtm));
+            let remove = PressRow::new(mtm, Click::RemoveCookie, 0.0, info::COOKIE_REMOVE);
+            add(&remove, &label(mtm, info::COOKIE_REMOVE, &small, &NSColor::systemRedColor()));
+            add(&row, &remove);
+            add(s, &row);
+        }
+        CookieRow::Entry { save_enabled } => {
+            let width = info::WIDTH - 2.0 * info::PADDING;
+            add(s, &wrapping(mtm, info::COOKIE_EXPLANATION, &small, &secondary, width));
+            let row = across(mtm, 6.0);
+            // `.roundedBorder`, and what is typed can be read, as in Swift.
+            let field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+            field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+            field.setPlaceholderString(Some(&NSString::from_str(info::COOKIE_PLACEHOLDER)));
+            field.setFont(Some(&code(10.0, Weight::Regular)));
+            field.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+            if let Some(cell) = field.cell() {
+                cell.setScrollable(true);
+                cell.setWraps(false);
+            }
+            unsafe { field.setDelegate(Some(ProtocolObject::from_ref(target))) };
+            add(&row, &field);
+            let save = text_button(mtm, info::COOKIE_SAVE, &small, &secondary, target.any(), sel!(cookieSave:));
+            save.setTag(COOKIE_SAVE_TAG);
+            as_wide_as_shown(&save);
+            dress_save(&save, save_enabled);
+            add(&row, &save);
+            add(s, &row);
+            *target.ivars().cookie_field.borrow_mut() = Some(field);
+        }
+    }
+}
+
+/// Save, faded while there is nothing to save.
+fn dress_save(save: &NSButton, enabled: bool) {
+    save.setEnabled(enabled);
+    let color = NSColor::secondaryLabelColor().faded(if enabled { 1.0 } else { 0.5 });
+    save.setAttributedTitle(&super::piece(info::COOKIE_SAVE, &color, &sans(11.0, Weight::Regular)));
 }
 
 // MARK: - The panel's content
@@ -1769,11 +2353,6 @@ pub struct TabBodies {
 fn build_root(mtm: MainThreadMarker, target: &HeaderTarget, bodies: Option<TabBodies>, visible: &[FixedTab]) -> Retained<NSView> {
     target.ivars().scale.set(panel_scale());
     *target.ivars().bodies.borrow_mut() = bodies;
-    if let Some(first) = visible.first() {
-        if !visible.contains(&target.ivars().active.get()) {
-            target.ivars().active.set(*first);
-        }
-    }
     let root = stack(mtm, true, 0.0);
     root.setAlignment(NSLayoutAttribute::Width);
     // The header sits in the title bar strip (.fullSizeContentView).
@@ -1843,6 +2422,12 @@ fn sample_rows(now: f64) -> Vec<(RecencyBucket, Vec<HistoryRow>)> {
 fn header_strip_probe(mtm: MainThreadMarker, target: &HeaderTarget, sample: &UsageSnapshot) -> String {
     use crate::shell::panel::{self as spec, StripHit};
     let panel = super::shell::strip_panel(mtm);
+    // As the HUD's panel has them; shown, they lie over the tabs.
+    for kind in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+        if let Some(b) = panel.standardWindowButton(kind) {
+            b.setHidden(true);
+        }
+    }
     let Some(content) = panel.contentView() else { return "header in title-bar strip: no content view".into() };
     let Some(frame_view) = (unsafe { content.superview() }) else { return "header in title-bar strip: no frame view".into() };
     let size = content.bounds().size;
@@ -1893,21 +2478,65 @@ fn header_strip_probe(mtm: MainThreadMarker, target: &HeaderTarget, sample: &Usa
     )
 }
 
+/// The Sessions tab's column, drawn from `secs` with nothing said.
+fn sample_list(mtm: MainThreadMarker, target: &HeaderTarget, secs: &[(RecencyBucket, Vec<HistoryRow>)], collapsed: &HashSet<RecencyBucket>) -> Retained<NSStackView> {
+    let column = sessions_column(mtm);
+    *target.ivars().sessions.borrow_mut() = SessionsViews { column: Some(column.clone()), ..Default::default() };
+    let none = HashMap::new();
+    target.fill_column(st::items(secs, &HashMap::new(), collapsed, &HashSet::new(), &none, crate::vault::now(), 300.0));
+    column
+}
+
+/// The list in a window that is never shown, scrolled 40 points: a redraw in
+/// which one row says something new and a section folds keeps the scroll and
+/// every other view, and each view is where a list drawn anew has it.
+fn kept_rows_probe(mtm: MainThreadMarker, target: &HeaderTarget, now: f64) -> String {
+    let secs = sample_rows(now);
+    let column = sample_list(mtm, target, &secs, &HashSet::new());
+    let scroll = scrolling(mtm, &column);
+    let panel = super::shell::strip_panel(mtm);
+    panel.setContentView(Some(&scroll));
+    panel.setContentSize(NSSize::new(380.0, 100.0));
+    scroll.layoutSubtreeIfNeeded();
+    scroll_to(&scroll, 40.0);
+    let views = || column.arrangedSubviews().to_vec();
+    let before = views();
+    let older: HashSet<_> = [RecencyBucket::Older].into();
+    let said = HashMap::from([("aaaaaaaa-1111".to_string(), "Opened!".to_string())]);
+    target.slid(|| target.fill_column(st::items(&secs, &HashMap::new(), &older, &HashSet::new(), &said, now, 300.0)));
+    let kept = views().iter().filter(|v| before.iter().any(|b| std::ptr::eq(&**b, &***v))).count();
+    let at = scroll.contentView().bounds().origin.y;
+    let tops = |c: &NSStackView| {
+        c.layoutSubtreeIfNeeded();
+        c.arrangedSubviews().iter().map(|v| super::kit::from_top(c, &v).round()).collect::<Vec<_>>()
+    };
+    let (now_at, drawn) = (tops(&column), target.ivars().sessions.borrow().drawn.len());
+    let anew = sessions_column(mtm);
+    target.ivars().sessions.borrow_mut().column = Some(anew.clone());
+    target.ivars().sessions.borrow_mut().drawn.clear();
+    target.fill_column(st::items(&secs, &HashMap::new(), &older, &HashSet::new(), &said, now, 300.0));
+    let plain = scrolling(mtm, &anew);
+    panel.setContentView(Some(&plain));
+    plain.layoutSubtreeIfNeeded();
+    let same = tops(&anew) == now_at;
+    panel.close();
+    format!("sessions list redrawn: views={drawn} kept={kept} scrolled to={at} in place={same}")
+}
+
 /// HUDContentView's section header (`.contentShape(Rectangle())`,
 /// `.onTapGesture`, `.hudTip` on the whole HStack): the first section
 /// collapsed, so its count shows, laid out 380 wide; then the header hit
 /// at the middle of each of its parts (chevron, title, count, the empty
-/// width). Each press must land in the header and on no control of its
-/// own, so the header's recognizer takes it; the header carries the one
+/// width). Each press must land on the header itself; the header carries the one
 /// tip's tracking area.
 fn section_header_probe(mtm: MainThreadMarker, target: &HeaderTarget, now: f64) -> String {
     let secs = sample_rows(now);
     let Some((first, _)) = secs.first() else { return "sessions section header: no sections".into() };
     let collapsed: HashSet<RecencyBucket> = [*first].into();
-    let (list, _) = sections_view(mtm, target, &secs, &HashMap::new(), &collapsed, &HashSet::new(), &HashMap::new(), 1.0);
+    let list = sample_list(mtm, target, &secs, &collapsed);
     list.setFrameSize(NSSize::new(380.0, 600.0));
     list.layoutSubtreeIfNeeded();
-    let Some(head) = list.arrangedSubviews().iter().find(|v| v.identifier().is_some()) else {
+    let Some(head) = list.arrangedSubviews().iter().find(|v| v.isKindOfClass(PressRow::class())) else {
         return "sessions section header: no header".into();
     };
     let me: &NSView = &head;
@@ -1923,11 +2552,11 @@ fn section_header_probe(mtm: MainThreadMarker, target: &HeaderTarget, now: f64) 
             ((in_head && !control) as u8).to_string()
         })
         .collect();
-    let holds = parts.len() == 4 && parts.iter().all(|p| p == "1") && head.gestureRecognizers().count() == 1 && head.trackingAreas().count() == 1;
+    let holds = parts.len() == 4 && parts.iter().all(|p| p == "1") && head.acceptsFirstMouse(None) && head.trackingAreas().count() == 1;
     format!(
-        "sessions section header: parts toggle the section=[{}] recognizers={} tip areas={} holds={holds}",
+        "sessions section header: parts toggle the section=[{}] first click={} tip areas={} holds={holds}",
         parts.join(","),
-        head.gestureRecognizers().count(),
+        head.acceptsFirstMouse(None),
         head.trackingAreas().count()
     )
 }
@@ -1984,8 +2613,9 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         .collect();
     lines.push(format!("header drag area: moves the window by item=[{}]", moves.join(",")));
     lines.push(header_strip_probe(mtm, &target, &sample));
-    let (list, ids) = sections_view(mtm, &target, &sample_rows(now), &HashMap::new(), &HashSet::new(), &HashSet::new(), &HashMap::new(), 1.0);
-    lines.push(format!("sessions tab: rows={} text=\"{}\"", ids.len(), summary(&list)));
+    let list = sample_list(mtm, &target, &sample_rows(now), &HashSet::new());
+    lines.push(format!("sessions tab: views={} text=\"{}\"", list.arrangedSubviews().count(), summary(&list)));
+    lines.push(kept_rows_probe(mtm, &target, now));
     lines.push(section_header_probe(mtm, &target, now));
     let (search, _, _) = search_bar(mtm, &target, 1.0);
     lines.push(format!("sessions search bar: placeholder=\"{}\" views={}", st::SEARCH_PLACEHOLDER, search.subviews().count()));
@@ -2003,7 +2633,7 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     server.live_sessions = 1;
     let inp = InfoInputs { cli: true, fira: false, hidden: Default::default(), mode: LaunchPermissionMode::Inherit, has_cookie: false, server };
     let info_v = info_popover_content(mtm, &target, &inp);
-    if let Some(row) = target.ivars().server_row.borrow().as_ref() {
+    if let Some(row) = target.ivars().info_views.borrow().as_ref().map(|v| &v.server) {
         lines.push(format!(
             "remote control row: status=\"{}\" switch on={} enabled={}",
             row.status.stringValue(),

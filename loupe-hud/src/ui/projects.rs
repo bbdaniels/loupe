@@ -44,19 +44,18 @@ use objc2_app_kit::{
     NSFont, NSFontWeight, NSFontWeightBold, NSFontWeightRegular, NSFontWeightSemibold,
     NSImage, NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute,
     NSLayoutConstraintOrientation, NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton, NSStackView, NSStackViewDistribution,
-    NSAttributedStringNSStringDrawing, NSEvent, NSEventMask, NSEventType, NSMenuDidBeginTrackingNotification,
-    NSMenuDidEndTrackingNotification, NSStrikethroughStyleAttributeName, NSTextFieldBezelStyle, NSWindowOrderingMode,
+    NSAttributedStringNSStringDrawing, NSEvent, NSMenuDidBeginTrackingNotification,
+    NSMenuDidEndTrackingNotification, NSStrikethroughStyleAttributeName, NSTextFieldBezelStyle,
     NSTextField, NSTextFieldDelegate, NSTrackingArea,
     NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
-use objc2_quartz_core::{kCAMediaTimingFunctionEaseInEaseOut, CABasicAnimation, CAMediaTiming, CAMediaTimingFunction};
 use objc2_foundation::{
     NSAttributedString, NSEdgeInsets, NSNotification, NSNotificationCenter, NSNumber, NSObject,
     NSObjectProtocol, NSOperationQueue, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
 use super::header::{add, app_font, chip, clear, code, label, line, scrolling, spacer, summary, wrapping};
-use super::kit::{filled, rule, scroll_to, text_piece, Faded};
+use super::kit::{filled, held, rule, scroll_to, slide, standing, text_piece, Faded, Placed, PRESSED_OPACITY};
 use super::markdown::{custom_box, pin_size, stack};
 use crate::header::scale::AppFont;
 use crate::lights::Light;
@@ -138,7 +137,7 @@ fn scale() -> f64 {
 
 /// An SF Symbol at a point size and weight (`Image(systemName:)` under
 /// `.font(.system(size:weight:))`).
-fn symbol(name: &str, size: f64, weight: NSFontWeight) -> Retained<NSImage> {
+pub(super) fn symbol(name: &str, size: f64, weight: NSFontWeight) -> Retained<NSImage> {
     let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
     else {
         return NSImage::new();
@@ -147,7 +146,7 @@ fn symbol(name: &str, size: f64, weight: NSFontWeight) -> Retained<NSImage> {
     image.imageWithSymbolConfiguration(&config).unwrap_or(image)
 }
 
-fn symbol_view(mtm: MainThreadMarker, name: &str, size: f64, weight: NSFontWeight, color: &NSColor) -> Retained<NSImageView> {
+pub(super) fn symbol_view(mtm: MainThreadMarker, name: &str, size: f64, weight: NSFontWeight, color: &NSColor) -> Retained<NSImageView> {
     let iv = NSImageView::imageViewWithImage(&symbol(name, size, weight), mtm);
     iv.setContentTintColor(Some(color));
     iv
@@ -310,30 +309,14 @@ impl PressView {
     }
 }
 
-/// How a plain button looks while the pointer holds it down.
-const PRESSED_OPACITY: f64 = 0.7;
-
 /// The pointer went down on `view`: dimmed while it is held there, and let
 /// go on it, clicked.
 fn track_press(view: &NSView) {
-    let Some(window) = view.window() else { return };
     if with_projects(|t| t.click_on(view).is_none()).unwrap_or(true) {
         return;
     }
     let view = view.retain();
-    let shown = view.alphaValue();
-    let mut inside = true;
-    view.setAlphaValue(shown * PRESSED_OPACITY);
-    while let Some(e) = window.nextEventMatchingMask(NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp) {
-        let p = view.convertPoint_fromView(e.locationInWindow(), None);
-        inside = view.mouse_inRect(p, view.bounds());
-        view.setAlphaValue(if inside { shown * PRESSED_OPACITY } else { shown });
-        if e.r#type() == NSEventType::LeftMouseUp {
-            break;
-        }
-    }
-    view.setAlphaValue(shown);
-    if inside {
+    if held(&view, PRESSED_OPACITY) {
         with_projects(|t| t.press(&view));
     }
 }
@@ -406,13 +389,6 @@ enum Hover {
 /// A drawn row: its sessions' folders, None for General.
 struct RowEntry {
     folders: Option<Vec<String>>,
-}
-
-/// One of the list's views, top to bottom, under a name it keeps from one
-/// drawing to the next.
-struct Placed {
-    key: String,
-    view: Retained<NSView>,
 }
 
 /// What the last rebuild's clicks index.
@@ -646,13 +622,17 @@ impl ProjectsTarget {
     /// menu is open: SwiftUI keeps a button through a republish, while a
     /// rebuild here would take it away mid-click.
     fn in_use(&self) -> bool {
+        let window = self.ivars().list.borrow().as_ref().and_then(|l| l.window());
+        self.in_use_in(window.as_deref())
+    }
+
+    fn in_use_in(&self, window: Option<&NSWindow>) -> bool {
         if self.ivars().menu_open.get() {
             return true;
         }
         if NSEvent::pressedMouseButtons() == 0 {
             return false;
         }
-        let window = self.ivars().list.borrow().as_ref().and_then(|l| l.window());
         window.is_some_and(|w| {
             let (p, f) = (NSEvent::mouseLocation(), w.frame());
             w.isVisible()
@@ -1010,47 +990,14 @@ impl ProjectsTarget {
     /// one fades in, and each one gone fades out where it stood.
     fn animated(&self, change: impl FnOnce()) {
         let Some(list) = self.ivars().list.borrow().clone() else { return change() };
-        list.layoutSubtreeIfNeeded();
-        let before: Vec<(String, Retained<NSView>, f64, NSSize)> = self
-            .ivars()
-            .tables
-            .borrow()
-            .placed
-            .iter()
-            .map(|p| (p.key.clone(), p.view.clone(), from_top(&list, &p.view), p.view.frame().size))
-            .collect();
+        let before = standing(&list, &self.ivars().tables.borrow().placed);
         change();
-        list.layoutSubtreeIfNeeded();
-        let after: Vec<(String, Retained<NSView>)> =
-            self.ivars().tables.borrow().placed.iter().map(|p| (p.key.clone(), p.view.clone())).collect();
-        if after.iter().zip(&before).any(|(a, b)| std::ptr::eq(&*a.1, &*b.1)) {
+        let after = self.ivars().tables.borrow().placed.clone();
+        if after.iter().zip(&before).any(|(a, b)| std::ptr::eq(&*a.view, &*b.view)) {
             // Held back: nothing was redrawn.
             return;
         }
-        for (key, view) in &after {
-            match before.iter().find(|b| b.0 == *key) {
-                // A layer's y runs up the screen, or down it in a flipped view.
-                Some(b) => {
-                    let down = b.2 - from_top(&list, view);
-                    ease(view, "transform.translation.y", if list.isFlipped() { down } else { -down }, 0.0);
-                }
-                None => ease(view, "opacity", 0.0, 1.0),
-            }
-        }
-        for (_, view, top, size) in before.into_iter().filter(|b| !after.iter().any(|a| a.0 == b.0)) {
-            let y = if list.isFlipped() { top } else { list.bounds().size.height - top - size.height };
-            view.setTranslatesAutoresizingMaskIntoConstraints(true);
-            view.setFrame(NSRect::new(NSPoint::new(LIST_PAD_H, y), size));
-            list.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, None);
-            ease(&view, "opacity", 1.0, 0.0);
-            view.setAlphaValue(0.0);
-            let gone = Weak::from_retained(&view);
-            main_thread::post_after_local(self.mtm(), FOLD_SECONDS, move || {
-                if let Some(v) = gone.load() {
-                    v.removeFromSuperview();
-                }
-            });
-        }
+        slide(self.mtm(), &list, before, &after, FOLD_SECONDS);
     }
 
     /// The looks of the views the pointer is already on, which their new
@@ -1733,9 +1680,11 @@ pub fn projects_view(mtm: MainThreadMarker, deps: ProjectsDeps) -> Retained<NSVi
 }
 
 /// The vault's projects or the history changed (any thread): the live
-/// sessions are filed again if need be, and the tab reads again.
+/// sessions are filed again if need be, and the tab reads again, as the
+/// Sessions tab does, whose tags are the projects' names.
 pub fn changed() {
     super::shell::file_tabs();
+    super::header::history_changed();
     redraw();
 }
 
@@ -1761,41 +1710,18 @@ pub(super) fn rescaled(mtm: MainThreadMarker) -> Option<Retained<NSView>> {
     })
 }
 
+/// Whether a control of `window` may be under a pressed pointer, or a menu
+/// is open ([`ProjectsTarget::in_use`]), for the header's Sessions tab.
+pub(super) fn control_in_use(window: &NSWindow) -> bool {
+    with_projects(|t| t.in_use_in(Some(window))).unwrap_or(false)
+}
+
 /// The redraw a pressed pointer or an open menu held back.
 fn redraw_held() {
     with_projects(|t| {
         t.ivars().held.set(false);
         t.refresh(true);
     });
-}
-
-/// How far below the list's top `view` starts.
-fn from_top(list: &NSView, view: &NSView) -> f64 {
-    let (l, f) = (list.bounds(), view.frame());
-    if list.isFlipped() {
-        f.origin.y
-    } else {
-        l.size.height - f.origin.y - f.size.height
-    }
-}
-
-/// `view`'s layer eased from one value of `key` to another over
-/// [`FOLD_SECONDS`]; the view itself is where it ends.
-fn ease(view: &NSView, key: &str, from: f64, to: f64) {
-    if from == to {
-        return;
-    }
-    view.setWantsLayer(true);
-    let Some(layer) = view.layer() else { return };
-    let key = NSString::from_str(key);
-    let a = CABasicAnimation::animationWithKeyPath(Some(&key));
-    unsafe {
-        a.setFromValue(Some(NSNumber::new_f64(from).as_ref()));
-        a.setToValue(Some(NSNumber::new_f64(to).as_ref()));
-        a.setDuration(FOLD_SECONDS);
-        a.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
-    }
-    layer.addAnimation_forKey(&a, Some(&key));
 }
 
 /// The sessions the tab shows are filed and drawn: nothing is being filed
@@ -2036,7 +1962,7 @@ fn fold_lines(mtm: MainThreadMarker, target: &ProjectsTarget, m: &TabModel) -> V
     let tops = || -> Vec<(String, f64)> {
         let list = target.ivars().list.borrow().clone().expect("the list");
         list.layoutSubtreeIfNeeded();
-        target.ivars().tables.borrow().placed.iter().map(|p| (p.key.clone(), from_top(&list, &p.view))).collect()
+        target.ivars().tables.borrow().placed.iter().map(|p| (p.key.clone(), super::kit::from_top(&list, &p.view))).collect()
     };
     target.rebuild(&folded);
     let plain = tops();

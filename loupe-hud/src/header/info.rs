@@ -18,6 +18,12 @@ pub const TABS: &str = "Tabs";
 pub const LAUNCH: &str = "Launch";
 pub const USAGE: &str = "Claude.ai Usage";
 pub const FEATURES: &str = "Features";
+/// Between the sections, and between a section's rows (the Tabs section's
+/// are closer).
+pub const SECTION_SPACING: f64 = 14.0;
+pub const ROW_SPACING: f64 = 8.0;
+pub const TAB_ROW_SPACING: f64 = 6.0;
+pub const GITHUB: &str = "GitHub";
 pub const GITHUB_URL: &str = "https://github.com/bbdaniels/ClaudeHUD";
 
 /// Where `claude` may be installed.
@@ -93,9 +99,19 @@ pub const PERMISSION_MODE: &str = "Permission mode";
 pub const REMOTE_CONTROL: &str = "Remote Control";
 pub const REMOTE_CONTROL_SYMBOL: &str = "dot.radiowaves.left.and.right";
 
-/// The tab row's label (`**Label:**`) and whether it has a switch.
+/// The tab row's label (bold in Swift) and whether it has a switch.
 pub fn tab_row(tab: super::tabs::FixedTab) -> (String, bool) {
-    (format!("**{}:**", tab.label()), !tab.is_required())
+    (format!("{}:", tab.label()), !tab.is_required())
+}
+
+/// The opacities of a tab row's icon and label (secondary, primary), shown
+/// and hidden.
+pub fn tab_row_opacities(hidden: bool) -> (f64, f64) {
+    if hidden {
+        (0.3, 0.4)
+    } else {
+        (1.0, 1.0)
+    }
 }
 
 /// The cookie row.
@@ -164,7 +180,7 @@ mod tests {
         assert_eq!(cookie_row(false, ""), CookieRow::Entry { save_enabled: false });
         assert_eq!(cookie_to_save(""), None);
         assert_eq!(cookie_to_save("made-up"), Some("made-up"));
-        assert_eq!(tab_row(FixedTab::Vault), ("**Projects:**".into(), false));
+        assert_eq!(tab_row(FixedTab::Vault), ("Projects:".into(), false));
         assert_eq!(tab_row(FixedTab::Ask).1, true);
     }
 }

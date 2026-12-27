@@ -17,11 +17,11 @@ use crate::markdown::deleting_last_path_component;
 use crate::procs::gate::SessionHost;
 use crate::procs::{last_path_component, swift_contains};
 use crate::sessions::filing::{repo_cwd, ClaudeSessionRecord, ClaudeSessionRecords};
-use crate::sessions::history::SessionSearchResult;
+use crate::sessions::history::{relative_string, SessionSearchResult};
 use crate::sessions::scan::SessionInfo;
 use crate::terminal::imac_launcher::resume_name;
 use crate::vault::{instant_of_wall, utc_offset, Zone};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A section shows this many rows until "Show all".
 pub const ROW_CAP: usize = 40;
@@ -108,15 +108,17 @@ pub struct HistoryRow {
 }
 
 /// `SessionHistoryView.historyRows`. `folder_for` is the vault's filing
-/// (`VaultProjectService.folder(forSession:cwd:)`), consulted only once the
-/// filing is primed.
+/// (`VaultProjectService.folder(forSession:cwd:)`), None while the session is
+/// not filed yet: such a row shows its folder's name and is not marked
+/// unclaimed. (Swift keeps one flag for the whole tab, `resolvePrimed`; by the
+/// session, a vault edit that empties the filing marks nothing until each is
+/// filed again.)
 pub fn history_rows(
     sessions: &[SessionInfo],
     search_text: &str,
     search_results: &HashMap<String, SessionSearchResult>,
-    resolve_primed: bool,
     home: &str,
-    folder_for: &dyn Fn(&str, &str) -> Option<String>,
+    folder_for: &dyn Fn(&str, &str) -> Option<Option<String>>,
 ) -> Vec<HistoryRow> {
     let q = search_text.to_lowercase();
     let has_search_results = !search_results.is_empty();
@@ -129,8 +131,9 @@ pub fn history_rows(
             if cwd == "/" || parent == "/" {
                 return None;
             }
-            let vault_name = if resolve_primed { folder_for(&session.id, cwd) } else { None };
-            let project = vault_name.clone().unwrap_or_else(|| last_path_component(cwd));
+            let filed = folder_for(&session.id, cwd);
+            let is_unclaimed = filed == Some(None);
+            let project = filed.flatten().unwrap_or_else(|| last_path_component(cwd));
             if !q.is_empty() {
                 // Swift's `contains` compares Characters up to canonical
                 // equivalence, not bytes.
@@ -143,7 +146,7 @@ pub fn history_rows(
                     return None;
                 }
             }
-            Some(HistoryRow { session: session.clone(), project, is_unclaimed: resolve_primed && vault_name.is_none() })
+            Some(HistoryRow { session: session.clone(), project, is_unclaimed })
         })
         .collect();
     // Swift's `sorted` is not stable; ties keep input order here.
@@ -223,6 +226,83 @@ pub fn section_header(title: &str, count: usize, collapsed: bool) -> (String, Op
 /// `filingSignature`: the inputs of `primeFiling`; a change re-files.
 pub fn filing_signature(session_count: usize, tallies_generation: u64, claims_signature: f64, vault_generation: u64) -> [f64; 4] {
     [session_count as f64, tallies_generation as f64, claims_signature, vault_generation as f64]
+}
+
+// MARK: The list's views
+
+/// One view of the list. A redraw makes again only those that changed, so
+/// the others stay under the pointer, in place and pressed, as SwiftUI's do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Header { bucket: RecencyBucket, title: String, count: Option<String>, chevron: &'static str, tip: &'static str },
+    Row(Box<RowItem>),
+    /// The divider under the row of this key.
+    Rule(String),
+    ShowAll { bucket: RecencyBucket, title: String },
+}
+
+/// What a `SessionDetailRow` shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowItem {
+    pub row: HistoryRow,
+    /// The search hit's text and the width it wraps at.
+    pub snippet: Option<(String, f64)>,
+    pub feedback: Option<String>,
+    pub age: String,
+}
+
+impl Item {
+    /// The view's name from one drawing to the next.
+    pub fn key(&self) -> String {
+        match self {
+            Item::Header { bucket, .. } => format!("section {}", bucket.title()),
+            Item::Row(r) => row_key(&r.row.session),
+            Item::Rule(of) => format!("rule {of}"),
+            Item::ShowAll { bucket, .. } => format!("show all {}", bucket.title()),
+        }
+    }
+}
+
+fn row_key(s: &SessionInfo) -> String {
+    format!("{:?} {}", s.host, s.id)
+}
+
+/// The list top to bottom: each section's header, then unless it is folded
+/// its rows, each over a divider, and the Show all button.
+pub fn items(
+    secs: &[(RecencyBucket, Vec<HistoryRow>)],
+    results: &HashMap<String, SessionSearchResult>,
+    collapsed: &HashSet<RecencyBucket>,
+    show_all: &HashSet<RecencyBucket>,
+    feedback: &HashMap<String, String>,
+    now: f64,
+    snippet_width: f64,
+) -> Vec<Item> {
+    let mut out = vec![];
+    for (bucket, rows) in secs {
+        let folded = collapsed.contains(bucket);
+        let (title, count, chevron, tip) = section_header(bucket.title(), rows.len(), folded);
+        out.push(Item::Header { bucket: *bucket, title, count, chevron, tip });
+        if folded {
+            continue;
+        }
+        let all = show_all.contains(bucket);
+        for r in rows.iter().take(visible_count(rows.len(), all)) {
+            let id = &r.session.id;
+            let snippet = results.get(id).map(|h| h.snippet.clone()).filter(|t| !t.is_empty());
+            out.push(Item::Row(Box::new(RowItem {
+                row: r.clone(),
+                snippet: snippet.map(|t| (t, snippet_width)),
+                feedback: feedback.get(id).cloned(),
+                age: relative_string(r.session.timestamp, now),
+            })));
+            out.push(Item::Rule(row_key(&r.session)));
+        }
+        if let Some(title) = show_all_title(rows.len(), all) {
+            out.push(Item::ShowAll { bucket: *bucket, title });
+        }
+    }
+    out
 }
 
 // MARK: The row
@@ -358,7 +438,7 @@ mod tests {
             session("d", HOME, "x", 4.0),
             session("e", "/Users/u/Projects/loupe/.claude/worktrees/w1", "x", 5.0),
         ];
-        let rows = history_rows(&s, "", &HashMap::new(), false, HOME, &|_, _| None);
+        let rows = history_rows(&s, "", &HashMap::new(), HOME, &|_, _| None);
         let ids: Vec<_> = rows.iter().map(|r| r.session.id.as_str()).collect();
         assert_eq!(ids, ["e", "d", "c"]);
         // A worktree is tagged with its repository's folder.
@@ -370,8 +450,8 @@ mod tests {
     #[test]
     fn once_primed_a_row_wears_its_vault_project_or_is_unclaimed() {
         let s = [session("a", "/Users/u/Projects/loupe", "x", 1.0), session("b", "/Users/u/Projects/misc", "x", 2.0)];
-        let folder = |id: &str, _: &str| (id == "a").then(|| "Loupe".to_string());
-        let rows = history_rows(&s, "", &HashMap::new(), true, HOME, &folder);
+        let folder = |id: &str, _: &str| Some((id == "a").then(|| "Loupe".to_string()));
+        let rows = history_rows(&s, "", &HashMap::new(), HOME, &folder);
         assert_eq!((rows[0].project.as_str(), rows[0].is_unclaimed), ("misc", true));
         assert_eq!((rows[1].project.as_str(), rows[1].is_unclaimed), ("Loupe", false));
     }
@@ -385,9 +465,9 @@ mod tests {
         ];
         let mut hits = HashMap::new();
         hits.insert("c".to_string(), SessionSearchResult { id: "c".into(), snippet: "hud inside".into() });
-        let rows = history_rows(&s, "HUD", &hits, false, HOME, &|_, _| None);
+        let rows = history_rows(&s, "HUD", &hits, HOME, &|_, _| None);
         assert_eq!(rows.iter().map(|r| r.session.id.as_str()).collect::<Vec<_>>(), ["c", "a"]);
-        assert!(history_rows(&s, "misc", &HashMap::new(), false, HOME, &|_, _| None).len() == 1);
+        assert!(history_rows(&s, "misc", &HashMap::new(), HOME, &|_, _| None).len() == 1);
     }
 
     #[test]
@@ -419,7 +499,7 @@ mod tests {
             session("b", "/Users/u/Projects/misc", "cafe", 2.0),
         ];
         let ids = |q: &str| {
-            history_rows(&s, q, &HashMap::new(), false, HOME, &|_, _| None)
+            history_rows(&s, q, &HashMap::new(), HOME, &|_, _| None)
                 .into_iter()
                 .map(|r| r.session.id)
                 .collect::<Vec<_>>()
@@ -440,7 +520,7 @@ mod tests {
     fn sections_keep_bucket_order_and_skip_empty_buckets() {
         let now = midnight(2026, 3, 10, Zone::Utc).unwrap() + 3600.0;
         let s = [session("old", "/Users/u/Projects/a", "x", 0.0), session("new", "/Users/u/Projects/a", "x", now)];
-        let rows = history_rows(&s, "", &HashMap::new(), false, HOME, &|_, _| None);
+        let rows = history_rows(&s, "", &HashMap::new(), HOME, &|_, _| None);
         let secs = sections(rows, now, Zone::Utc);
         assert_eq!(secs.iter().map(|(b, g)| (*b, g.len())).collect::<Vec<_>>(), [(RecencyBucket::Today, 1), (RecencyBucket::Older, 1)]);
     }
@@ -477,6 +557,44 @@ mod tests {
         assert_eq!(worktree_tip("w1"), "Git worktree: w1");
         assert_eq!(launch_feedback(false), "Not opened");
         assert_eq!(filing_signature(3, 2, 1.5, 7), [3.0, 2.0, 1.5, 7.0]);
+    }
+
+    #[test]
+    fn the_list_is_headers_rows_over_dividers_and_show_all_with_the_ages_in_words() {
+        let now = midnight(2026, 3, 10, Zone::Utc).unwrap() + 15.0 * 3600.0;
+        let mut s = vec![session("old", "/Users/u/Projects/a", "x", now - 60.0 * 86_400.0)];
+        s.extend((0..41).map(|i| session(&format!("s{i}"), "/Users/u/Projects/a", "x", now - 300.0 - i as f64)));
+        let secs = sections(history_rows(&s, "", &HashMap::new(), HOME, &|_, _| None), now, Zone::Utc);
+        let hits = HashMap::from([("s1".to_string(), SessionSearchResult { id: "s1".into(), snippet: "found".into() })]);
+        let draw = |folded: &HashSet<_>, all: &HashSet<_>, said: &HashMap<_, _>| items(&secs, &hits, folded, all, said, now, 300.0);
+        let none = HashSet::new();
+        let plain = draw(&none, &none, &HashMap::new());
+        // Two headers, 40 rows and one, a divider each, and Show all.
+        assert_eq!(plain.len(), 2 + 41 * 2 + 1);
+        let row = |i: &Item| match i {
+            Item::Row(r) => r.clone(),
+            other => panic!("not a row: {other:?}"),
+        };
+        assert_eq!((row(&plain[1]).age.as_str(), row(&plain[1]).snippet), ("5m ago", None));
+        assert_eq!(row(&plain[3]).snippet, Some(("found".into(), 300.0)));
+        // From a week on the date itself, not "2 mo. ago".
+        assert!(!row(&plain[83]).age.ends_with("ago"));
+        let today: HashSet<_> = [RecencyBucket::Today].into();
+        assert_eq!(draw(&none, &today, &HashMap::new()).len(), 2 + 42 * 2 + 1);
+        let folded = draw(&today, &none, &HashMap::new());
+        assert_eq!(folded.len(), 1 + 3);
+        assert!(matches!(&folded[0], Item::Header { count: Some(c), .. } if c == "41"));
+        // Only the row that says something new is made again, under its key.
+        let said = draw(&none, &none, &HashMap::from([("s1".to_string(), "Opened!".to_string())]));
+        let changed: Vec<_> = plain.iter().zip(&said).filter(|(a, b)| a != b).map(|(a, b)| (a.key(), b.key())).collect();
+        assert_eq!(changed, [("Mac s1".to_string(), "Mac s1".to_string())]);
+    }
+
+    #[test]
+    fn a_session_not_filed_yet_shows_its_folder_and_no_unclaimed_mark() {
+        let s = [session("a", "/Users/u/Projects/loupe", "x", 1.0)];
+        let rows = history_rows(&s, "", &HashMap::new(), HOME, &|_, _| None);
+        assert_eq!((rows[0].project.as_str(), rows[0].is_unclaimed), ("loupe", false));
     }
 
     #[test]
