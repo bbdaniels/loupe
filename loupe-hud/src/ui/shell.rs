@@ -61,7 +61,7 @@ use crate::platform::launch::PlatformLaunch;
 use crate::platform::usage::PlatformUsage;
 use crate::sessions::host::GateLive;
 use crate::sessions::refresh::{HistoryHooks, SessionHistory};
-use crate::terminal::agents::live_session_ids;
+use crate::terminal::agents::{live_session_ids, reap_stale_at_launch};
 use crate::vault::service::SessionToFile;
 use crate::shell::menu::{self, Action, Entry, Hiding, Inputs, Item};
 use crate::shell::panel::{self as spec, header, WindowSpec};
@@ -579,8 +579,8 @@ enum Hotkey {
 
 struct Shell {
     target: Retained<ShellTarget>,
-    /// The probe's lights list, the panel's body until the panel's tabs are
-    /// ported; it owns the panel.
+    /// The lights file's reader. It owns the panel, and its list is built
+    /// with it but not shown.
     lights: Option<Retained<super::Target>>,
     panel: Option<Retained<NSPanel>>,
     gem: Option<Retained<NSStatusItem>>,
@@ -827,7 +827,7 @@ fn toggle_panel(mtm: MainThreadMarker) {
         let ask_deps = super::ask::AskDeps { session: s.ask_session.clone(), agents: s.agents.clone() };
         Some(spec::panel_to_show(&mut s.panel, || {
             // HUDContentView: the header, then the active tab's body, the
-            // Projects tab first (VaultTabView). The probe's lights list is
+            // Projects tab first (VaultTabView). The lights list is
             // still built, and owns the panel, but is no longer shown.
             super::build_with(mtm, &lights, |body| match services {
                 Some(services) => {
@@ -1297,10 +1297,7 @@ impl LaunchSteps for Launch {
         });
     }
 
-    /// `AppState.setup()`, in its order (`system::launch::setup`). The
-    /// steps the Open Sessions menu needs run: the live roster and the
-    /// vault's projects. The others belong to the slices that own each
-    /// service and are not run here (see [`AppSetup`]).
+    /// `AppState.setup()`, in its order (`system::launch::setup`).
     fn start_app_state(&mut self) {
         launch::setup(&mut AppSetup);
     }
@@ -1310,9 +1307,11 @@ impl LaunchSteps for Launch {
 struct AppSetup;
 
 impl launch::SetupSteps for AppSetup {
-    /// `reapStaleAtLaunch` runs `claude rm` on stale jobs: the agents
-    /// slice's to wire, not run from the shell.
-    fn reap_stale_sessions(&mut self) {}
+    /// `AgentsService.reapStaleAtLaunch()`: `claude rm` for each stale job,
+    /// off the main thread.
+    fn reap_stale_sessions(&mut self) {
+        reap_stale_at_launch(crate::procs::home_dir());
+    }
 
     fn start_agents(&mut self) {
         if let Some(Some(agents)) = with_shell(|s| s.agents.clone()) {
@@ -1350,10 +1349,6 @@ impl launch::SetupSteps for AppSetup {
         let Some(projects) = with_shell(|s| s.projects.clone()) else { return };
         super::today::ensure_daily_note(projects, crate::vault::now(), None);
     }
-
-    // The session history (its scan runs the titler, which calls claude,
-    // and the iMac mirror) and the Touch ID unlock belong to their own
-    // slices and are not started here.
 
     /// `remoteControlServer.start()`: observe the launchd agent, and keep
     /// its permission mode in step with the picker.
@@ -1561,14 +1556,13 @@ fn new_shell(mtm: MainThreadMarker, lights: Option<Retained<super::Target>>) -> 
     }
 }
 
-/// The helper as the Swift app runs it, the panel's body being the probe's
-/// lights list.
+/// The helper as the Swift app runs it.
 pub fn run(path: &Path) {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let lights = super::Target::new(mtm, path, false);
-    // The lights file is polled as the probe polls it.
+    // The lights file is polled as the `note` style polls it.
     let _timer = unsafe {
         objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
             1.0,

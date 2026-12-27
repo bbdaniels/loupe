@@ -44,7 +44,7 @@ use objc2_app_kit::{
     NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute,
     NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSPopUpButton, NSStackView, NSStackViewDistribution,
     NSAttributedStringNSStringDrawing, NSEvent, NSStrikethroughStyleAttributeName, NSTextField, NSTextFieldDelegate, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
+    NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSEdgeInsets, NSNotification, NSNotificationCenter, NSNumber, NSObject,
@@ -77,8 +77,6 @@ use crate::vault::access::Defaults;
 use crate::vault::service::VaultProjectService;
 use crate::vault::tree::LiveSessionLine;
 
-/// How often the tab reads the roster, the history and the vault: the
-/// roster's own republish period (`AgentsService`'s 2 s poll).
 /// How soon a redraw skipped because the vault service was locked (a
 /// filing or a scan merging) is tried again. Swift's main actor never meets
 /// a held lock, so this has no Swift value; without it a change told while
@@ -206,7 +204,11 @@ fn spacer_min(mtm: MainThreadMarker, min: f64) -> Retained<NSView> {
 /// `Circle().fill(color).frame(width: dot, height: dot)` centered in a
 /// `width` by `height` frame.
 fn dot(mtm: MainThreadMarker, color: &NSColor, size: f64, width: f64, height: f64) -> Retained<NSView> {
-    let holder = NSView::new(mtm);
+    dot_in(mtm, NSView::new(mtm), color, size, width, height)
+}
+
+/// [`dot`] in `holder`.
+fn dot_in(mtm: MainThreadMarker, holder: Retained<NSView>, color: &NSColor, size: f64, width: f64, height: f64) -> Retained<NSView> {
     pin_size(&holder, NSSize::new(width, height));
     let b = custom_box(mtm, Tint::Clear, None, 0.0, size / 2.0);
     b.setFillColor(color);
@@ -221,6 +223,73 @@ fn center(holder: &NSView, view: &NSView) {
     holder.addSubview(view);
     view.centerXAnchor().constraintEqualToAnchor(&holder.centerXAnchor()).setActive(true);
     view.centerYAnchor().constraintEqualToAnchor(&holder.centerYAnchor()).setActive(true);
+}
+
+define_class!(
+    // A clickable stack, a SwiftUI button in the panel: VoiceOver's press
+    // does what its click does (a gesture recognizer answers only the
+    // pointer).
+    #[unsafe(super(NSStackView, NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudPressRow"]
+    struct PressRow;
+
+    impl PressRow {
+        #[unsafe(method(accessibilityPerformPress))]
+        fn perform_press(&self) -> bool {
+            press(self)
+        }
+    }
+);
+
+impl PressRow {
+    /// A horizontal stack as [`row_stack`] makes one.
+    fn new(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
+        let this: Retained<Self> = unsafe { msg_send![Self::alloc(mtm), initWithFrame: NSRect::ZERO] };
+        let s: Retained<NSStackView> = Retained::into_super(this);
+        s.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+        s.setAlignment(NSLayoutAttribute::CenterY);
+        s.setSpacing(spacing);
+        s.setDistribution(NSStackViewDistribution::Fill);
+        s
+    }
+}
+
+define_class!(
+    // The same for a control placed by hand: a light.
+    #[unsafe(super(NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudPressView"]
+    struct PressView;
+
+    impl PressView {
+        #[unsafe(method(accessibilityPerformPress))]
+        fn perform_press(&self) -> bool {
+            press(self)
+        }
+    }
+);
+
+impl PressView {
+    fn new(mtm: MainThreadMarker) -> Retained<NSView> {
+        let this: Retained<Self> = unsafe { msg_send![Self::alloc(mtm), initWithFrame: NSRect::ZERO] };
+        Retained::into_super(this)
+    }
+}
+
+/// VoiceOver's press on `view`, handled once the call has returned, since a
+/// click may rebuild the list the view is in. False when nothing answers it
+/// (a session that cannot be stopped).
+fn press(view: &NSView) -> bool {
+    let mtm = MainThreadMarker::from(view);
+    if !with_projects(|t| t.click_on(view).is_some()).unwrap_or(false) {
+        return false;
+    }
+    let view = view.retain();
+    main_thread::post_local(mtm, move || {
+        with_projects(|t| t.press(&view));
+    });
+    true
 }
 
 /// A view that is a button to VoiceOver, named `label`.
@@ -383,33 +452,7 @@ define_class!(
         #[unsafe(method(clicked:))]
         fn clicked(&self, sender: &NSClickGestureRecognizer) {
             let Some(view) = sender.view() else { return };
-            let found = self
-                .ivars()
-                .tables
-                .borrow()
-                .clicks
-                .iter()
-                .find(|(v, _)| std::ptr::eq(&**v, &*view))
-                .map(|(_, c)| c.clone());
-            match found {
-                Some(Click::Section(title)) => {
-                    model::toggle_section(&mut self.ivars().collapsed.borrow_mut(), &title);
-                    self.refresh(true);
-                }
-                Some(Click::Fold(family, open)) => {
-                    let mut d = UserDefaults::standard();
-                    let mut opened = model::families(d.string(OPEN_FAMILIES_KEY).as_deref());
-                    let mut folded = model::families(d.string(FOLDED_FAMILIES_KEY).as_deref());
-                    model::toggle_family(&mut opened, &mut folded, &family, open);
-                    d.set_string(OPEN_FAMILIES_KEY, &model::families_text(&opened));
-                    d.set_string(FOLDED_FAMILIES_KEY, &model::families_text(&folded));
-                    self.refresh(true);
-                }
-                Some(Click::Light(row)) => self.focus(row),
-                Some(Click::Stop(line)) => self.stop_line(line),
-                Some(Click::Open(line)) => self.open_line(line),
-                None => {}
-            }
+            self.press(&view);
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -701,6 +744,34 @@ impl ProjectsTarget {
 
     // MARK: Clicks
 
+    /// What a click on `view` does, None when nothing.
+    fn click_on(&self, view: &NSView) -> Option<Click> {
+        self.ivars().tables.borrow().clicks.iter().find(|(v, _)| std::ptr::eq(&**v, view)).map(|(_, c)| c.clone())
+    }
+
+    /// A click on `view`, or VoiceOver's press of it.
+    fn press(&self, view: &NSView) {
+        match self.click_on(view) {
+            Some(Click::Section(title)) => {
+                model::toggle_section(&mut self.ivars().collapsed.borrow_mut(), &title);
+                self.refresh(true);
+            }
+            Some(Click::Fold(family, open)) => {
+                let mut d = UserDefaults::standard();
+                let mut opened = model::families(d.string(OPEN_FAMILIES_KEY).as_deref());
+                let mut folded = model::families(d.string(FOLDED_FAMILIES_KEY).as_deref());
+                model::toggle_family(&mut opened, &mut folded, &family, open);
+                d.set_string(OPEN_FAMILIES_KEY, &model::families_text(&opened));
+                d.set_string(FOLDED_FAMILIES_KEY, &model::families_text(&folded));
+                self.refresh(true);
+            }
+            Some(Click::Light(row)) => self.focus(row),
+            Some(Click::Stop(line)) => self.stop_line(line),
+            Some(Click::Open(line)) => self.open_line(line),
+            None => {}
+        }
+    }
+
     /// A header light: the row's session that most needs Ben.
     fn focus(&self, row: usize) {
         let Some(deps) = self.ivars().deps.clone() else { return };
@@ -871,7 +942,7 @@ impl ProjectsTarget {
     /// `sectionHeader`: chevron, uppercase title, count chip, one button.
     fn section_header(&self, mtm: MainThreadMarker, s: &SectionModel) -> Retained<NSView> {
         let k = scale();
-        let row = row_stack(mtm, SECTION_SPACING);
+        let row = PressRow::new(mtm, SECTION_SPACING);
         row.setEdgeInsets(NSEdgeInsets { top: SECTION_PAD_TOP, left: SECTION_PAD_H, bottom: SECTION_PAD_BOTTOM, right: SECTION_PAD_H });
         add(&row, &symbol_view(mtm, s.chevron, CHEVRON_SIZE * k, semibold(), &paint(CHEVRON_PAINT)));
         let title_font = super::markdown::family_font(AppFont::Caption.family(), AppFont::Caption.size(k), semibold());
@@ -879,6 +950,7 @@ impl ProjectsTarget {
         add(&row, &chip(mtm, &s.count.to_string(), &code(COUNT_SIZE * k, crate::header::scale::Weight::Regular), &paint(COUNT_PAINT), &paint(COUNT_FILL)));
         add(&row, &spacer(mtm));
         super::hud_tip::hud_tip(mtm, &row, s.tip);
+        as_button(&row, &format!("{}, {}", s.label, s.count));
         self.record(&row, Click::Section(s.title.to_string()));
         as_view(&row)
     }
@@ -887,10 +959,11 @@ impl ProjectsTarget {
     /// that most needs Ben.
     fn header_light(&self, mtm: MainThreadMarker, light: &Light, light_tip: Option<&str>, row: usize) -> Retained<NSView> {
         let side = HEADER_DOT + 2.0 * HEADER_DOT_PAD;
-        let v = dot(mtm, &super::dot_color(light.color()), HEADER_DOT, side, side);
+        let v = dot_in(mtm, PressView::new(mtm), &super::dot_color(light.color()), HEADER_DOT, side, side);
         if let Some(t) = light_tip {
             tip(&v, t);
         }
+        as_button(&v, light_tip.unwrap_or_default());
         self.record(&v, Click::Light(row));
         v
     }
@@ -963,7 +1036,7 @@ impl ProjectsTarget {
     /// `ProjectRowView.Fold`'s control: the count of the sessions folded
     /// away, then the chevron, one click for both.
     fn fold(&self, mtm: MainThreadMarker, family: &str, f: &FoldModel, k: f64) -> Retained<NSView> {
-        let s = stack(mtm, false, FOLD_SPACING);
+        let s = PressRow::new(mtm, FOLD_SPACING);
         s.setEdgeInsets(NSEdgeInsets { top: FOLD_PAD_V, left: FOLD_PAD_H, bottom: FOLD_PAD_V, right: FOLD_PAD_H });
         let color = paint(FOLD_PAINT);
         if let Some(n) = f.count {
@@ -1015,7 +1088,7 @@ impl ProjectsTarget {
             t.lines.len() - 1
         };
         let on_panel = l.pane.is_some();
-        let open = row_stack(mtm, LINE_SPACING);
+        let open = PressRow::new(mtm, LINE_SPACING);
         let font = system(LINE_NAME_SIZE * k, regular());
         let name = line(mtm, &l.name, &font, &paint(l.name_paint));
         name.setAttributedStringValue(&styled(&l.name, &paint(l.name_paint), &font, l.stopping));
@@ -1028,6 +1101,9 @@ impl ProjectsTarget {
         }
         add(&open, &label(mtm, &l.machine, &code(LINE_META_SIZE * k, crate::header::scale::Weight::Regular), &paint(l.meta_paint)));
         tip(&open, l.tip);
+        let spoken: Vec<&str> =
+            [l.name.as_str()].into_iter().chain(l.waiting.then_some(OPENS_WHEN_TURN_ENDS)).chain([l.machine.as_str()]).collect();
+        as_button(&open, &spoken.join(", "));
         self.record(&open, Click::Open(index));
         let (v, fill) = pane_line(mtm, &open, &l.frame, l.pane.as_ref());
         // The light over the line's left inset, its own size and no part of
@@ -1053,7 +1129,7 @@ impl ProjectsTarget {
                 let (text, font, ink) = (n.to_string(), system(BUBBLE_NUMBER_SIZE * k, bold()), paint(BUBBLE_INK_PAINT));
                 let number = label(mtm, &text, &font, &ink);
                 let size = NSSize::new(model::bubble_width(styled(&text, &ink, &font, false).size().width, k), side);
-                let stop = NSView::new(mtm);
+                let stop = PressView::new(mtm);
                 pin_size(&stop, size);
                 let bubble = custom_box(mtm, Tint::Clear, None, 0.0, side / 2.0);
                 bubble.setFillColor(&paint(l.dot));
@@ -1063,7 +1139,7 @@ impl ProjectsTarget {
                 (stop, as_view(&number), symbol_view(mtm, SYMBOL_STOP, BUBBLE_STOP_SIZE * k, bold(), &paint(BUBBLE_INK_PAINT)))
             }
             None => {
-                let stop = dot(mtm, &paint(l.dot), LIGHT_DOT, side, side);
+                let stop = dot_in(mtm, PressView::new(mtm), &paint(l.dot), LIGHT_DOT, side, side);
                 let shown = stop.subviews().firstObject().expect("the dot");
                 (stop, shown, symbol_view(mtm, SYMBOL_STOP, LINE_STOP_SIZE * k, semibold(), &paint(STOP_MARK_PAINT)))
             }
@@ -1072,6 +1148,7 @@ impl ProjectsTarget {
         center(&stop, &mark);
         tip(&stop, STOP_SESSION);
         as_button(&stop, &l.stop_label);
+        stop.setAccessibilityEnabled(l.stop_enabled);
         if l.stop_enabled {
             self.record(&stop, Click::Stop(index));
         }
