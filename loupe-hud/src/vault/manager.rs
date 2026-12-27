@@ -87,8 +87,8 @@ pub enum CreateProjectError {
     InvalidName,
     AlreadyExists(String),
     NoVault,
-    /// The error's text: Foundation's `localizedDescription` there, the
-    /// `io::Error`'s message here, so the words differ.
+    /// The error's text, Foundation's `localizedDescription` for it
+    /// ([`write_error_text`]).
     WriteFailed(String),
 }
 
@@ -143,15 +143,24 @@ pub fn create_project(vault: &Path, raw_name: &str, raw_parent: Option<&str>, no
     }
     let today = local_ymd(now);
     let parent = raw_parent.map(crate::sessions::trim_ws).unwrap_or("");
-    let write = || -> std::io::Result<()> {
-        std::fs::create_dir(&folder)?;
-        for (file, body) in scaffold(name, &today, parent) {
-            write_atomically(&folder.join(file), &body)?;
-        }
-        Ok(())
-    };
-    write().map_err(|e| CreateProjectError::WriteFailed(e.to_string()))?;
+    let failed = |path: &Path, e: std::io::Error| CreateProjectError::WriteFailed(write_error_text(path, &e));
+    std::fs::create_dir(&folder).map_err(|e| failed(&folder, e))?;
+    for (file, body) in scaffold(name, &today, parent) {
+        let path = folder.join(file);
+        write_atomically(&path, &body).map_err(|e| failed(&path, e))?;
+    }
     Ok(folder)
+}
+
+/// Foundation's sentence for a write to `path` that failed.
+#[cfg(target_os = "macos")]
+fn write_error_text(path: &Path, e: &std::io::Error) -> String {
+    crate::platform::foundation_error::write_failure(path, e.raw_os_error())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_error_text(_path: &Path, e: &std::io::Error) -> String {
+    e.to_string()
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@
 //!   user's locale, for [`crate::dates`] (slice D1).
 //! - [`defaults`]: `UserDefaults` (standard or a suite) for both
 //!   `Defaults` traits.
+//! - [`foundation_error`]: `localizedDescription` of a failed file write.
 //! - [`logger`]: `os.Logger`.
 //! - [`accessibility`]: `AXIsProcessTrusted`, the prompt, the AXValue
 //!   round trip and the focused window (`WindowMover.swift`), the
@@ -53,6 +54,7 @@ pub mod claude_web;
 pub mod cover;
 pub mod dates;
 pub mod defaults;
+pub mod foundation_error;
 pub mod key_monitors;
 pub mod launch;
 pub mod launcher;

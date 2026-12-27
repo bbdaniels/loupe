@@ -87,6 +87,8 @@ pub mod assets;
 // only, as plain tested values; `ui/render.rs` draws.
 #[allow(dead_code)]
 pub mod render;
+// The services' log lines, to the unified log.
+pub mod log;
 // The real macOS side of the service traits the slices above left to the
 // system (`platform/mod.rs` maps each file to the Swift it replaces).
 #[cfg(target_os = "macos")]

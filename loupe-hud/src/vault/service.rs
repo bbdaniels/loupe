@@ -123,18 +123,12 @@ impl VaultProjectService {
         self.refresh();
     }
 
-    /// Takes over what `fresh`, started apart so its scan ran unlocked, read:
-    /// Swift's `start(vaultPath:)` on this same service. The filing
-    /// generation goes on from here, so whoever files again when it changes
-    /// (the Projects tab, the tabs' names) never misses the emptied caches.
-    pub fn take_start(&mut self, fresh: Self) {
-        self.vault_path = fresh.vault_path;
-        self.scan_generation = self.scan_generation.wrapping_add(1);
-        if self.vault_path.is_some() {
-            self.publish(fresh.projects);
-        } else {
-            self.projects.clear();
-        }
+    /// The first half of `start(vaultPath:)`: the vault is set at once, so
+    /// whoever files a session before the scan ends files it by this
+    /// vault's claims, as Swift's `start` leaves it. The caller then rescans
+    /// ([`crate::projects::actions::rescan`]), the service unlocked.
+    pub fn point_at(&mut self, vault_path: Option<PathBuf>) {
+        self.vault_path = vault_path;
     }
 
     // MARK: - Scanning
@@ -158,6 +152,12 @@ impl VaultProjectService {
         if generation != self.scan_generation {
             return false;
         }
+        let active = out.iter().filter(|p| p.is_active()).count();
+        crate::log::public(
+            "VaultProjectService",
+            crate::log::Level::Info,
+            &format!("vault projects refreshed: {} total, {active} active", out.len()),
+        );
         self.publish(out);
         true
     }
@@ -593,24 +593,24 @@ mod tests {
         assert_eq!(s.tab_color(Some("s1"), "/w/loupe"), None);
     }
 
-    /// Beyond Swift, whose service starts in place: a second start scanned
-    /// apart keeps the caches and generation when it claims the same, and
-    /// moves the generation on when it does not.
+    /// Pointed at a vault, the service files by its claims before any scan
+    /// has published, so the first titling pass at launch, which may run
+    /// before the vault scan ends, knows each session's project.
     #[test]
-    fn a_start_taken_over_moves_the_generation_on() {
-        let t = TempDir::new("svc-take");
+    fn a_service_files_from_the_moment_its_vault_is_set() {
+        let t = TempDir::new("svc-point");
         project(t.path(), "Loupe", &["/w/loupe"]);
         let mut s = VaultProjectService::new(no_repo());
-        s.take_start(service(t.path()));
-        assert_eq!((s.filing_generation(), s.projects().len()), (1, 1));
+        s.point_at(Some(t.path().to_path_buf()));
+        assert!(s.projects().is_empty());
         s.prime_resolution(&["/w/loupe".into()]);
-        s.take_start(service(t.path()));
-        assert_eq!((s.filing_generation(), s.folder_name("/w/loupe")), (1, Some("Loupe".into())));
-        project(t.path(), "Other", &["/w/other"]);
-        s.take_start(service(t.path()));
-        assert_eq!((s.filing_generation(), s.folder_name("/w/loupe")), (2, None));
-        s.take_start(VaultProjectService::new(no_repo()));
-        assert!(s.projects().is_empty() && s.vault_path().is_none());
+        assert_eq!(s.folder_name("/w/loupe").as_deref(), Some("Loupe"));
+        let shared = std::sync::Mutex::new(s);
+        assert!(crate::projects::actions::rescan(&shared));
+        let mut s = shared.into_inner().unwrap();
+        assert_eq!((s.filing_generation(), s.projects().len()), (1, 1));
+        s.point_at(None);
+        assert!(s.begin_scan().is_none() && s.projects().is_empty());
     }
 
     #[test]

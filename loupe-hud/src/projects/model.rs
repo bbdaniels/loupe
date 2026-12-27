@@ -15,7 +15,7 @@ use crate::vault::project::VaultProject;
 use crate::vault::service::VaultProjectService;
 use crate::vault::tree::{project_tree, LiveSessionCounts, LiveSessionLine, Node};
 use crate::vault::{civil, midnight, start_of_day, Zone, MONTHS, WEEKDAYS};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // MARK: - Colors
 
@@ -795,11 +795,50 @@ pub fn families_text(set: &BTreeSet<String>) -> String {
 }
 
 /// The stopping marks still meaningful: Swift's `stopping` is a view's own
-/// state and goes with the view, so a mark whose line has left the roster is
-/// dropped here.
+/// state and goes with the view, so a mark whose line has left the list is
+/// dropped here. The list holds only live sessions, while a stopped daemon
+/// session keeps a dead row in the roster and may be started again under the
+/// same id: the dead row keeps no mark.
 pub fn prune_stopping(stopping: &mut HashSet<String>, agents: &[AgentSession], trees: &[StrayTree]) {
-    let live: HashSet<String> = agents.iter().map(|a| a.id.clone()).chain(trees.iter().map(StrayTree::id)).collect();
+    let live: HashSet<String> =
+        agents.iter().filter(|a| a.is_alive).map(|a| a.id.clone()).chain(trees.iter().map(StrayTree::id)).collect();
     stopping.retain(|id| live.contains(id));
+}
+
+/// What the drawn controls act on, each under a number no later drawing
+/// gives again (a control carries only a number, its tag). A SwiftUI button
+/// holds its own project or process tree; here a control drawn before the
+/// last redraw still finds its own, never another row's.
+#[derive(Clone, Debug)]
+pub struct Kept<T> {
+    items: BTreeMap<usize, T>,
+    next: usize,
+    /// Where the last drawing's numbers start.
+    drawing: usize,
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self { items: BTreeMap::new(), next: 0, drawing: 0 }
+    }
+}
+
+impl<T> Kept<T> {
+    /// A new drawing starts: the last one's are kept, older ones dropped.
+    pub fn redraw(&mut self) {
+        self.items = self.items.split_off(&self.drawing);
+        self.drawing = self.next;
+    }
+
+    pub fn keep(&mut self, item: T) -> usize {
+        self.items.insert(self.next, item);
+        self.next += 1;
+        self.next - 1
+    }
+
+    pub fn get(&self, number: usize) -> Option<&T> {
+        self.items.get(&number)
+    }
 }
 
 /// One line per visible view, for `--selftest`.
@@ -1294,5 +1333,23 @@ mod tests {
         let agents = vec![agent("x", "/w", "working", None)];
         prune_stopping(&mut stopping, &agents, &[tree("/w", None, 1)]);
         assert_eq!(stopping, HashSet::from(["x".to_string(), "mac:1:1".to_string()]));
+        // Stopped, its dead row still in the roster: started again under the
+        // same id it is not struck through.
+        let mut dead = agent("x", "/w", "working", None);
+        dead.is_alive = false;
+        prune_stopping(&mut stopping, &[dead], &[]);
+        assert!(stopping.is_empty());
+    }
+
+    #[test]
+    fn a_control_drawn_before_a_redraw_still_acts_on_its_own() {
+        let mut k = Kept::default();
+        let a = k.keep("alpha");
+        k.redraw();
+        let b = k.keep("beta");
+        assert_eq!((k.get(a), k.get(b)), (Some(&"alpha"), Some(&"beta")));
+        k.redraw();
+        assert_eq!((k.get(a), k.get(b)), (None, Some(&"beta")));
+        assert_ne!(k.keep("gamma"), a);
     }
 }

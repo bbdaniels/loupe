@@ -1,5 +1,6 @@
 //! `loupe-hud --render <folder>`: draws each tab of the main panel, a note
-//! window, the inline editor, the ask box and the popovers into PNG files,
+//! window, the inline editor, the ask box, the popovers and the new project
+//! sheet into PNG files,
 //! in light and dark appearance, from the real services and the vault. What
 //! is drawn and at what size is [`crate::render`]'s.
 //!
@@ -184,9 +185,8 @@ impl Services {
                 eprintln!("loupe-hud: no vault is set for LoupeHUD, or its folder is gone");
             }
             background(move || {
-                let mut fresh = VaultProjectService::shared_locator();
-                fresh.start(path);
-                projects.lock().unwrap_or_else(|e| e.into_inner()).take_start(fresh);
+                projects.lock().unwrap_or_else(|e| e.into_inner()).point_at(path);
+                crate::projects::actions::rescan(&projects);
             })
         };
         let roster = {
@@ -306,6 +306,10 @@ impl Services {
             View::InfoPopover => {
                 let (_, v) = super::header::popover_contents(mtm).ok_or_else(gone)?;
                 on_a_stage(mtm, &v, v.fittingSize(), &plain, appearance)
+            }
+            View::NewProject => {
+                let (_target, v) = super::projects::sheet_to_draw(mtm);
+                in_its_window(&v, &plain, appearance)
             }
         }
     }

@@ -40,6 +40,7 @@ mod header;
 mod hud_tip;
 mod katex;
 mod kit;
+mod main_menu;
 mod markdown;
 mod note;
 mod projects;

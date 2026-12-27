@@ -20,9 +20,10 @@
 //! [`changed`] after the write since the service is a plain value behind a
 //! lock. The list is rebuilt only when the model changed.
 //! Where AppKit cannot draw what SwiftUI draws alike, the nearest AppKit is
-//! used and the difference named where it is made (listed as deferred in
-//! the slice's report): the section toggle animation and the sheet's
-//! presentation. `hudTip` is [`super::hud_tip`]'s chip; `.help` stays
+//! used and the difference named where it is made. A fold or an unfold
+//! moves the rows from where they were to where they are (SwiftUI's
+//! `withAnimation`), and no redraw replaces a control being pressed or one
+//! whose menu is open. `hudTip` is [`super::hud_tip`]'s chip; `.help` stays
 //! AppKit's tool tip. The hover looks (the
 //! light's ×, the launch button, the line washes and a lost line's ×) are
 //! tracking areas whose looks the model decides; a rebuild restores the
@@ -39,20 +40,23 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, AllocAnyThread, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityButtonRole, NSBackingStoreType, NSBox, NSButton, NSClickGestureRecognizer, NSColor, NSControlTextEditingDelegate,
+    NSAccessibility, NSAccessibilityButtonRole, NSBackingStoreType, NSBox, NSButton, NSColor, NSControlTextEditingDelegate,
     NSFont, NSFontWeight, NSFontWeightBold, NSFontWeightRegular, NSFontWeightSemibold,
     NSImage, NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute,
     NSLayoutConstraintOrientation, NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton, NSStackView, NSStackViewDistribution,
-    NSAttributedStringNSStringDrawing, NSEvent, NSStrikethroughStyleAttributeName, NSTextField, NSTextFieldDelegate, NSTrackingArea,
+    NSAttributedStringNSStringDrawing, NSEvent, NSEventMask, NSEventType, NSMenuDidBeginTrackingNotification,
+    NSMenuDidEndTrackingNotification, NSStrikethroughStyleAttributeName, NSTextFieldBezelStyle, NSWindowOrderingMode,
+    NSTextField, NSTextFieldDelegate, NSTrackingArea,
     NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
+use objc2_quartz_core::{kCAMediaTimingFunctionEaseInEaseOut, CABasicAnimation, CAMediaTiming, CAMediaTimingFunction};
 use objc2_foundation::{
     NSAttributedString, NSEdgeInsets, NSNotification, NSNotificationCenter, NSNumber, NSObject,
     NSObjectProtocol, NSOperationQueue, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
 use super::header::{add, app_font, chip, clear, code, label, line, scrolling, spacer, summary, wrapping};
-use super::kit::{filled, rule, text_piece, Faded};
+use super::kit::{filled, rule, scroll_to, text_piece, Faded};
 use super::markdown::{custom_box, pin_size, stack};
 use crate::header::scale::AppFont;
 use crate::lights::Light;
@@ -65,7 +69,7 @@ use crate::procs::host_procs::StrayTree;
 use crate::projects::actions::{self, ProjectEffects, Startup, Submit};
 use crate::projects::filing;
 use crate::projects::model::{
-    self, DueChipModel, FoldModel, GeneralModel, LaunchModel, LineFrame, LostLineModel, Paint, PaneLook, ProjectRowModel,
+    self, DueChipModel, FoldModel, GeneralModel, Kept, LaunchModel, LineFrame, LostLineModel, Paint, PaneLook, ProjectRowModel,
     SectionModel, SessionLineModel, TabInputs, TabModel, AGE_PAINT, BAR_SYMBOL_PAINT, CHEVRON_PAINT,
     BUBBLE_INK_PAINT, COUNT_FILL, COUNT_PAINT, FOLD_PAINT, SECTION_TITLE_PAINT, STOP_MARK_PAINT,
 };
@@ -83,6 +87,12 @@ use crate::vault::tree::LiveSessionLine;
 /// a held lock, so this has no Swift value; without it a change told while
 /// the lock was held would be lost now that no poll follows it.
 const LOCKED_RETRY_SECONDS: f64 = 0.25;
+
+/// How long after a redraw a control in use held back it is tried again.
+const HELD_RETRY_SECONDS: f64 = 0.1;
+
+/// `.easeInOut(duration: 0.15)`, a section's or a project's fold.
+const FOLD_SECONDS: f64 = 0.15;
 
 // MARK: - Colors and fonts
 
@@ -216,9 +226,10 @@ fn center(holder: &NSView, view: &NSView) {
 }
 
 define_class!(
-    // A clickable stack, a SwiftUI button in the panel: VoiceOver's press
-    // does what its click does (a gesture recognizer answers only the
-    // pointer).
+    // A clickable stack, a plain SwiftUI button in the panel: what it holds
+    // only draws, a click is a press let go on it, the first one too (the
+    // panel does not take focus before a click), and VoiceOver's press does
+    // the same.
     #[unsafe(super(NSStackView, NSView, objc2_app_kit::NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "LoupeHudPressRow"]
@@ -228,6 +239,22 @@ define_class!(
         #[unsafe(method(accessibilityPerformPress))]
         fn perform_press(&self) -> bool {
             press(self)
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+            hit.map(|_| as_view(self))
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _down: &NSEvent) {
+            track_press(self);
         }
     }
 );
@@ -257,6 +284,22 @@ define_class!(
         fn perform_press(&self) -> bool {
             press(self)
         }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+            hit.map(|_| as_view(self))
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _down: &NSEvent) {
+            track_press(self);
+        }
     }
 );
 
@@ -264,6 +307,34 @@ impl PressView {
     fn new(mtm: MainThreadMarker) -> Retained<NSView> {
         let this: Retained<Self> = unsafe { msg_send![Self::alloc(mtm), initWithFrame: NSRect::ZERO] };
         Retained::into_super(this)
+    }
+}
+
+/// How a plain button looks while the pointer holds it down.
+const PRESSED_OPACITY: f64 = 0.7;
+
+/// The pointer went down on `view`: dimmed while it is held there, and let
+/// go on it, clicked.
+fn track_press(view: &NSView) {
+    let Some(window) = view.window() else { return };
+    if with_projects(|t| t.click_on(view).is_none()).unwrap_or(true) {
+        return;
+    }
+    let view = view.retain();
+    let shown = view.alphaValue();
+    let mut inside = true;
+    view.setAlphaValue(shown * PRESSED_OPACITY);
+    while let Some(e) = window.nextEventMatchingMask(NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp) {
+        let p = view.convertPoint_fromView(e.locationInWindow(), None);
+        inside = view.mouse_inRect(p, view.bounds());
+        view.setAlphaValue(if inside { shown * PRESSED_OPACITY } else { shown });
+        if e.r#type() == NSEventType::LeftMouseUp {
+            break;
+        }
+    }
+    view.setAlphaValue(shown);
+    if inside {
+        with_projects(|t| t.press(&view));
     }
 }
 
@@ -287,13 +358,6 @@ fn as_button(view: &NSView, label: &str) {
     view.setAccessibilityElement(true);
     view.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
     view.setAccessibilityLabel(Some(&NSString::from_str(label)));
-}
-
-fn click(mtm: MainThreadMarker, target: &ProjectsTarget, view: &NSView) {
-    let g = unsafe {
-        NSClickGestureRecognizer::initWithTarget_action(NSClickGestureRecognizer::alloc(mtm), Some(target.any()), Some(sel!(clicked:)))
-    };
-    view.addGestureRecognizer(&g);
 }
 
 fn as_view<T: AsRef<NSView>>(v: &T) -> Retained<NSView> {
@@ -339,19 +403,25 @@ enum Hover {
     Launch { button: Retained<NSButton>, launched: bool },
 }
 
-/// A drawn row: its sessions' folders (None for General) and its launch.
+/// A drawn row: its sessions' folders, None for General.
 struct RowEntry {
     folders: Option<Vec<String>>,
-    launch: Option<LaunchModel>,
 }
 
-/// What the last rebuild's tags and clicks index.
+/// One of the list's views, top to bottom, under a name it keeps from one
+/// drawing to the next.
+struct Placed {
+    key: String,
+    view: Retained<NSView>,
+}
+
+/// What the last rebuild's clicks index.
 #[derive(Default)]
 struct Tables {
     rows: Vec<RowEntry>,
     /// Each session line and the row it is under.
     lines: Vec<(SessionLineModel, usize)>,
-    lost: Vec<LostLineModel>,
+    placed: Vec<Placed>,
     clicks: Vec<(Retained<NSView>, Click)>,
     /// Each tracking area, the view it tracks and the look it changes.
     hovers: Vec<(Retained<NSTrackingArea>, Retained<NSView>, Hover)>,
@@ -367,6 +437,16 @@ struct Sheet {
     existing: HashSet<String>,
     vault: Option<PathBuf>,
     choices: Vec<(String, String)>,
+}
+
+impl Sheet {
+    /// The window as high as what it says, as a SwiftUI sheet is.
+    fn fit(&self) {
+        if let Some(v) = self.window.contentView() {
+            v.layoutSubtreeIfNeeded();
+            self.window.setContentSize(NSSize::new(SHEET_WIDTH, v.fittingSize().height));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -395,6 +475,13 @@ pub struct Ivars {
     filing_in_flight: Cell<bool>,
     last: RefCell<Option<TabModel>>,
     tables: RefCell<Tables>,
+    /// What each launch button and its menu, and each lost tree's ×, act on.
+    launches: RefCell<Kept<LaunchModel>>,
+    lost: RefCell<Kept<LostLineModel>>,
+    /// A menu of this program is open.
+    menu_open: Cell<bool>,
+    /// A redraw waits for the pointer or the menu to let go of a control.
+    held: Cell<bool>,
     /// Each drawn row's live sessions, read at the last tick (the light's
     /// and the lines' clicks choose among them).
     row_sessions: RefCell<Vec<Vec<AgentSession>>>,
@@ -442,12 +529,6 @@ define_class!(
     unsafe impl NSTextFieldDelegate for ProjectsTarget {}
 
     impl ProjectsTarget {
-        #[unsafe(method(clicked:))]
-        fn clicked(&self, sender: &NSClickGestureRecognizer) {
-            let Some(view) = sender.view() else { return };
-            self.press(&view);
-        }
-
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, event: &NSEvent) {
             self.hover_event(event, true);
@@ -486,8 +567,8 @@ define_class!(
             self.launch(sender.tag() as usize, false);
         }
 
-        /// The launch button's right-click menu: tag `row * 2`, plus one for
-        /// the MacBook.
+        /// The launch button's right-click menu: tag twice the button's, plus
+        /// one for the MacBook.
         #[unsafe(method(launchOn:))]
         fn launch_on(&self, sender: &NSMenuItem) {
             let tag = sender.tag() as usize;
@@ -525,6 +606,10 @@ impl ProjectsTarget {
             filing_in_flight: Cell::new(false),
             last: RefCell::new(None),
             tables: RefCell::new(Tables::default()),
+            launches: RefCell::new(Kept::default()),
+            lost: RefCell::new(Kept::default()),
+            menu_open: Cell::new(false),
+            held: Cell::new(false),
             row_sessions: RefCell::new(Vec::new()),
             search_field: RefCell::new(None),
             clear_button: RefCell::new(None),
@@ -554,6 +639,31 @@ impl ProjectsTarget {
     /// (always when `force`). The vault service is only ever tried: while a
     /// filing or a scan merges into it the redraw is tried again shortly.
     fn refresh(&self, force: bool) {
+        self.redraw_list(force, false);
+    }
+
+    /// Whether a control of the list may be under a pressed pointer, or a
+    /// menu is open: SwiftUI keeps a button through a republish, while a
+    /// rebuild here would take it away mid-click.
+    fn in_use(&self) -> bool {
+        if self.ivars().menu_open.get() {
+            return true;
+        }
+        if NSEvent::pressedMouseButtons() == 0 {
+            return false;
+        }
+        let window = self.ivars().list.borrow().as_ref().and_then(|l| l.window());
+        window.is_some_and(|w| {
+            let (p, f) = (NSEvent::mouseLocation(), w.frame());
+            w.isVisible()
+                && (f.origin.x..=f.origin.x + f.size.width).contains(&p.x)
+                && (f.origin.y..=f.origin.y + f.size.height).contains(&p.y)
+        })
+    }
+
+    /// [`Self::refresh`]; `rescaled`, the list's controls are gone already,
+    /// so nothing in use holds it back.
+    fn redraw_list(&self, force: bool, rescaled: bool) {
         let Some(deps) = self.ivars().deps.clone() else { return };
         let (agents, lost_trees, waiting) = match &deps.agents {
             Some(a) => {
@@ -642,8 +752,14 @@ impl ProjectsTarget {
         };
         let changed = self.ivars().last.borrow().as_ref() != Some(&built);
         if changed || force {
-            self.rebuild(&built);
-            *self.ivars().last.borrow_mut() = Some(built);
+            if !rescaled && self.in_use() {
+                if !self.ivars().held.replace(true) {
+                    main_thread::post_after(HELD_RETRY_SECONDS, Box::new(redraw_held));
+                }
+            } else {
+                self.rebuild(&built);
+                *self.ivars().last.borrow_mut() = Some(built);
+            }
         }
         // The rows' sessions at this tick, for the clicks.
         let sessions: Vec<Vec<AgentSession>> = self
@@ -665,8 +781,11 @@ impl ProjectsTarget {
 
     /// `onAppear`: start the service on the current vault when it has
     /// none, else rescan it; warm the roster; load the history when empty.
+    /// Swift makes a new view each time the tab is chosen, so it starts with
+    /// no search, every section open, and at the top.
     fn appeared(&self) {
         let Some(deps) = self.ivars().deps.clone() else { return };
+        self.start_over();
         self.ivars().today.set(crate::vault::now());
         if deps.read_only {
             self.refresh(true);
@@ -675,20 +794,20 @@ impl ProjectsTarget {
         let current = crate::vault::access::current_vault_path(&UserDefaults::standard(), |p| Path::new(p).is_dir());
         let projects = deps.projects.clone();
         std::thread::spawn(move || {
-            let vault = projects.lock().unwrap_or_else(|e| e.into_inner()).vault_path().map(Path::to_path_buf);
-            match actions::startup(vault.as_deref(), current.as_deref().map(Path::new)) {
-                Startup::Start(path) => {
-                    // As the shell's `start_vault_services`: scanned unlocked,
-                    // then swapped in.
-                    let mut fresh = VaultProjectService::shared_locator();
-                    fresh.start(Some(path.clone()));
-                    projects.lock().unwrap_or_else(|e| e.into_inner()).take_start(fresh);
-                    let vault = path.to_string_lossy().into_owned();
-                    main_thread::post(Box::new(move || super::shell::watch_vault(&vault)));
+            let started = {
+                let mut p = projects.lock().unwrap_or_else(|e| e.into_inner());
+                match actions::startup(p.vault_path(), current.as_deref().map(Path::new)) {
+                    Startup::Start(path) => {
+                        p.point_at(Some(path.clone()));
+                        Some(path)
+                    }
+                    Startup::Refresh => None,
                 }
-                Startup::Refresh => {
-                    actions::rescan(&projects);
-                }
+            };
+            actions::rescan(&projects);
+            if let Some(path) = started {
+                let vault = path.to_string_lossy().into_owned();
+                main_thread::post(Box::new(move || super::shell::watch_vault(&vault)));
             }
             changed();
         });
@@ -701,6 +820,20 @@ impl ProjectsTarget {
             }
         }
         self.refresh(true);
+    }
+
+    /// The view's own state as a new view has it.
+    fn start_over(&self) {
+        let iv = self.ivars();
+        iv.search.borrow_mut().clear();
+        iv.collapsed.borrow_mut().clear();
+        if let Some(f) = iv.search_field.borrow().as_ref() {
+            f.setStringValue(&NSString::from_str(""));
+        }
+        self.show_clear();
+        if let Some(scroll) = iv.list.borrow().as_ref().and_then(|l| l.enclosingScrollView()) {
+            scroll_to(&scroll, 0.0);
+        }
     }
 
     fn start_watching(&self, _mtm: MainThreadMarker) {
@@ -723,6 +856,13 @@ impl ProjectsTarget {
                 t.refresh(true);
             }
         });
+        let weak = Weak::from_retained(&self.retain());
+        let menu = RcBlock::new(move |n: NonNull<NSNotification>| {
+            if let Some(t) = weak.load() {
+                let began = unsafe { &*n.as_ref().name() == NSMenuDidBeginTrackingNotification };
+                t.ivars().menu_open.set(began);
+            }
+        });
         let main = NSOperationQueue::mainQueue();
         let day_changed = NSString::from_str("NSCalendarDayChangedNotification");
         let pairs: [(Retained<NSNotificationCenter>, &NSString); 3] = unsafe {
@@ -736,6 +876,12 @@ impl ProjectsTarget {
         for (center, name) in pairs {
             let o = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, Some(&main), &block) };
             observers.0.push((center, o));
+        }
+        // On no queue, so each comes as the menu opens or closes.
+        let center = NSNotificationCenter::defaultCenter();
+        for name in unsafe { [NSMenuDidBeginTrackingNotification, NSMenuDidEndTrackingNotification] } {
+            let o = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &menu) };
+            observers.0.push((center.clone(), o));
         }
     }
 
@@ -751,7 +897,7 @@ impl ProjectsTarget {
         match self.click_on(view) {
             Some(Click::Section(title)) => {
                 model::toggle_section(&mut self.ivars().collapsed.borrow_mut(), &title);
-                self.refresh(true);
+                self.animated(|| self.refresh(true));
             }
             Some(Click::Fold(family, open)) => {
                 let mut d = UserDefaults::standard();
@@ -760,7 +906,7 @@ impl ProjectsTarget {
                 model::toggle_family(&mut opened, &mut folded, &family, open);
                 d.set_string(OPEN_FAMILIES_KEY, &model::families_text(&opened));
                 d.set_string(FOLDED_FAMILIES_KEY, &model::families_text(&folded));
-                self.refresh(true);
+                self.animated(|| self.refresh(true));
             }
             Some(Click::Light(row)) => self.focus(row),
             Some(Click::Stop(line)) => self.stop_line(line),
@@ -809,7 +955,7 @@ impl ProjectsTarget {
 
     fn stop_lost(&self, index: usize) {
         let Some(deps) = self.ivars().deps.clone() else { return };
-        let Some(l) = self.ivars().tables.borrow().lost.get(index).cloned() else { return };
+        let Some(l) = self.ivars().lost.borrow().get(index).cloned() else { return };
         if l.stopping {
             return;
         }
@@ -825,9 +971,9 @@ impl ProjectsTarget {
 
     /// `launch(cwd:onThisMac:)`: the launch, then the check mark for
     /// `LAUNCHED_SECONDS`.
-    fn launch(&self, row: usize, on_this_mac: bool) {
+    fn launch(&self, button: usize, on_this_mac: bool) {
         let Some(deps) = self.ivars().deps.clone() else { return };
-        let Some(l) = self.ivars().tables.borrow().rows.get(row).and_then(|r| r.launch.clone()) else { return };
+        let Some(l) = self.ivars().launches.borrow().get(button).cloned() else { return };
         deps.fx.launch(&l.project_name, &l.cwd, &l.vault_folder, on_this_mac);
         self.ivars().launched.borrow_mut().insert(l.project_name.clone());
         self.refresh(true);
@@ -849,10 +995,62 @@ impl ProjectsTarget {
         let mtm = self.mtm();
         clear(&list);
         *self.ivars().tables.borrow_mut() = Tables::default();
-        for v in self.views(mtm, m) {
-            add(&list, &v);
+        self.ivars().launches.borrow_mut().redraw();
+        self.ivars().lost.borrow_mut().redraw();
+        let placed = self.views(mtm, m);
+        for p in &placed {
+            add(&list, &p.view);
         }
+        self.ivars().tables.borrow_mut().placed = placed;
         self.restore_hover(&list);
+    }
+
+    /// `withAnimation(.easeInOut(duration: 0.15))` around `change`: the list
+    /// redrawn, then each row that stays slides from where it was, each new
+    /// one fades in, and each one gone fades out where it stood.
+    fn animated(&self, change: impl FnOnce()) {
+        let Some(list) = self.ivars().list.borrow().clone() else { return change() };
+        list.layoutSubtreeIfNeeded();
+        let before: Vec<(String, Retained<NSView>, f64, NSSize)> = self
+            .ivars()
+            .tables
+            .borrow()
+            .placed
+            .iter()
+            .map(|p| (p.key.clone(), p.view.clone(), from_top(&list, &p.view), p.view.frame().size))
+            .collect();
+        change();
+        list.layoutSubtreeIfNeeded();
+        let after: Vec<(String, Retained<NSView>)> =
+            self.ivars().tables.borrow().placed.iter().map(|p| (p.key.clone(), p.view.clone())).collect();
+        if after.iter().zip(&before).any(|(a, b)| std::ptr::eq(&*a.1, &*b.1)) {
+            // Held back: nothing was redrawn.
+            return;
+        }
+        for (key, view) in &after {
+            match before.iter().find(|b| b.0 == *key) {
+                // A layer's y runs up the screen, or down it in a flipped view.
+                Some(b) => {
+                    let down = b.2 - from_top(&list, view);
+                    ease(view, "transform.translation.y", if list.isFlipped() { down } else { -down }, 0.0);
+                }
+                None => ease(view, "opacity", 0.0, 1.0),
+            }
+        }
+        for (_, view, top, size) in before.into_iter().filter(|b| !after.iter().any(|a| a.0 == b.0)) {
+            let y = if list.isFlipped() { top } else { list.bounds().size.height - top - size.height };
+            view.setTranslatesAutoresizingMaskIntoConstraints(true);
+            view.setFrame(NSRect::new(NSPoint::new(LIST_PAD_H, y), size));
+            list.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, None);
+            ease(&view, "opacity", 1.0, 0.0);
+            view.setAlphaValue(0.0);
+            let gone = Weak::from_retained(&view);
+            main_thread::post_after_local(self.mtm(), FOLD_SECONDS, move || {
+                if let Some(v) = gone.load() {
+                    v.removeFromSuperview();
+                }
+            });
+        }
     }
 
     /// The looks of the views the pointer is already on, which their new
@@ -877,20 +1075,22 @@ impl ProjectsTarget {
     }
 
     /// The list's views, top to bottom, with their clicks recorded.
-    fn views(&self, mtm: MainThreadMarker, m: &TabModel) -> Vec<Retained<NSView>> {
+    fn views(&self, mtm: MainThreadMarker, m: &TabModel) -> Vec<Placed> {
         let mut out = vec![];
+        let mut place = |key: String, view: Retained<NSView>| out.push(Placed { key, view });
+        let general = "general".to_string();
         if let (Some(g), None) = (&m.general, m.general_after) {
-            out.push(self.general_row(mtm, g));
+            place(general.clone(), self.general_row(mtm, g));
         }
         if let Some(text) = m.empty_text {
-            out.push(empty_text(mtm, text));
+            place("empty".into(), empty_text(mtm, text));
         }
         for (i, s) in m.sections.iter().enumerate() {
-            out.push(self.section_header(mtm, s));
+            place(format!("section {}", s.title), self.section_header(mtm, s));
             for (j, r) in s.rows.iter().enumerate() {
-                out.push(self.project_row(mtm, r));
+                place(format!("project {}", r.name), self.project_row(mtm, r));
                 if let (Some(g), 0, true) = (&m.general, i, m.general_after == Some(j + 1)) {
-                    out.push(self.general_row(mtm, g));
+                    place(general.clone(), self.general_row(mtm, g));
                 }
             }
         }
@@ -898,7 +1098,6 @@ impl ProjectsTarget {
     }
 
     fn record(&self, view: &NSView, c: Click) {
-        click(self.mtm(), self, view);
         self.ivars().tables.borrow_mut().clicks.push((view.retain(), c));
     }
 
@@ -968,7 +1167,7 @@ impl ProjectsTarget {
     /// `GeneralRowView`.
     fn general_row(&self, mtm: MainThreadMarker, g: &GeneralModel) -> Retained<NSView> {
         let k = scale();
-        let row = self.push_row(RowEntry { folders: None, launch: None });
+        let row = self.push_row(RowEntry { folders: None });
         let col = stack(mtm, true, 0.0);
         col.setAlignment(NSLayoutAttribute::Width);
         let head = row_stack(mtm, ROW_SPACING);
@@ -997,10 +1196,7 @@ impl ProjectsTarget {
     /// `ProjectRowView`: the header, then its lines and lost trees.
     fn project_row(&self, mtm: MainThreadMarker, r: &ProjectRowModel) -> Retained<NSView> {
         let k = scale();
-        let row = self.push_row(RowEntry {
-            folders: Some(r.badge_folders.clone()),
-            launch: Some(r.launch.clone()),
-        });
+        let row = self.push_row(RowEntry { folders: Some(r.badge_folders.clone()) });
         let col = stack(mtm, true, 0.0);
         col.setAlignment(NSLayoutAttribute::Width);
         let head = row_stack(mtm, ROW_SPACING);
@@ -1019,7 +1215,7 @@ impl ProjectsTarget {
         if let Some(age) = &r.age {
             add(&head, &label(mtm, age, &code(AGE_SIZE * k, crate::header::scale::Weight::Regular), &paint(AGE_PAINT)));
         }
-        add(&head, &self.launch_button(mtm, &r.launch, row, k));
+        add(&head, &self.launch_button(mtm, &r.launch, k));
         add(&col, &head);
         for l in &r.lines {
             add(&col, &self.session_line(mtm, l, row));
@@ -1050,10 +1246,11 @@ impl ProjectsTarget {
 
     /// `magicLaunchButton`: a click starts on the iMac; the right-click
     /// menu chooses the machine.
-    fn launch_button(&self, mtm: MainThreadMarker, l: &LaunchModel, row: usize, k: f64) -> Retained<NSButton> {
+    fn launch_button(&self, mtm: MainThreadMarker, l: &LaunchModel, k: f64) -> Retained<NSButton> {
+        let kept = self.ivars().launches.borrow_mut().keep(l.clone());
         let launched = self.ivars().launched.borrow().contains(&l.project_name);
         let (name, color) = model::launch_symbol(launched, false);
-        let b = symbol_button(mtm, name, CONTROL_SYMBOL_SIZE * k, semibold(), &paint(color), self.any(), sel!(launchClicked:), row as isize);
+        let b = symbol_button(mtm, name, CONTROL_SYMBOL_SIZE * k, semibold(), &paint(color), self.any(), sel!(launchClicked:), kept as isize);
         self.track(&b, Hover::Launch { button: b.retain(), launched });
         tip(&b, l.tip);
         let menu = NSMenu::new(mtm);
@@ -1067,7 +1264,7 @@ impl ProjectsTarget {
                 )
             };
             unsafe { item.setTarget(Some(self.any())) };
-            item.setTag((row * 2 + i) as isize);
+            item.setTag((kept * 2 + i) as isize);
             menu.addItem(&item);
         }
         unsafe { b.setMenu(Some(&menu)) };
@@ -1156,11 +1353,7 @@ impl ProjectsTarget {
     /// `LostTreeLineView`.
     fn lost_line(&self, mtm: MainThreadMarker, l: &LostLineModel) -> Retained<NSView> {
         let k = scale();
-        let index = {
-            let mut t = self.ivars().tables.borrow_mut();
-            t.lost.push(l.clone());
-            t.lost.len() - 1
-        };
+        let index = self.ivars().lost.borrow_mut().keep(l.clone());
         let r = row_stack(mtm, LINE_SPACING);
         add(&r, &dot(mtm, &paint(l.dot), LOST_DOT, LOST_DOT_FRAME, LOST_DOT));
         add(&r, &line(mtm, &l.command, &code(LOST_COMMAND_SIZE * k, crate::header::scale::Weight::Regular), &paint(l.command_paint)));
@@ -1234,6 +1427,7 @@ impl ProjectsTarget {
             let index = s.parent.indexOfSelectedItem().max(0) as usize;
             let parent = s.choices.get(index).map(|c| c.1.clone()).unwrap_or_default();
             s.error.setHidden(true);
+            s.fit();
             let create = |vault: &Path, name: &str, parent: Option<&str>| {
                 crate::vault::manager::create_project(vault, name, parent, crate::vault::now())
             };
@@ -1245,6 +1439,7 @@ impl ProjectsTarget {
                 if let Some(s) = self.ivars().sheet.borrow().as_ref() {
                     s.error.setStringValue(&NSString::from_str(&text));
                     s.error.setHidden(false);
+                    s.fit();
                 }
             }
             Submit::Created(folder) => {
@@ -1446,8 +1641,14 @@ fn new_project_sheet(
         name.setTarget(Some(target.any()));
         name.setAction(Some(sel!(sheetCreate:)));
     }
+    name.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+    // `.onSubmit`: Return, not the end of editing (a Tab to the parent).
+    if let Some(cell) = name.cell() {
+        cell.setSendsActionOnEndEditing(false);
+    }
     add(&fields, &name);
-    let picker_row = stack(mtm, false, 8.0);
+    let picker_row = row_stack(mtm, 8.0);
+    picker_row.widthAnchor().constraintEqualToConstant(inner_width).setActive(true);
     add(&picker_row, &label(mtm, SHEET_PARENT_LABEL, &NSFont::systemFontOfSize(NSFont::systemFontSize()), &NSColor::labelColor()));
     let parent = NSPopUpButton::new(mtm);
     parent.setPullsDown(false);
@@ -1455,9 +1656,11 @@ fn new_project_sheet(
         parent.addItemWithTitle(&NSString::from_str(title));
     }
     parent.selectItemAtIndex(0);
+    parent.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
     add(&picker_row, &parent);
     add(&fields, &picker_row);
-    let caption = NSFont::systemFontOfSize(NSFont::smallSystemFontSize());
+    // `.caption`, 10 points on macOS.
+    let caption = NSFont::systemFontOfSize(10.0);
     add(&fields, &wrapping(mtm, SHEET_NOTE, &caption, &NSColor::secondaryLabelColor(), inner_width));
     add(&col, &fields);
     let error = wrapping(mtm, "", &caption, &NSColor::systemRedColor(), inner_width);
@@ -1490,6 +1693,21 @@ fn new_project_sheet(
     unsafe { window.setReleasedWhenClosed(false) };
     window.setContentView(Some(&col));
     Sheet { window, name, parent, error, create, existing, vault, choices }
+}
+
+/// The sheet as it stands after a name already taken, for `--render`: its
+/// target, kept while it is drawn, and its content.
+pub(super) fn sheet_to_draw(mtm: MainThreadMarker) -> (Retained<ProjectsTarget>, Retained<NSView>) {
+    let target = ProjectsTarget::new(mtm, None);
+    let sheet = new_project_sheet(mtm, &target, actions::parent_choices(&["Alpha".into(), "Beta".into()]), HashSet::new(), None);
+    let taken = crate::vault::manager::CreateProjectError::AlreadyExists("Alpha".into());
+    sheet.name.setStringValue(&NSString::from_str("Alpha"));
+    sheet.error.setStringValue(&NSString::from_str(&taken.to_string()));
+    sheet.error.setHidden(false);
+    sheet.fit();
+    let view = sheet.window.contentView().expect("the sheet's content");
+    *target.ivars().sheet.borrow_mut() = Some(sheet);
+    (target, view)
 }
 
 // MARK: - The tab's entry points
@@ -1529,7 +1747,8 @@ fn redraw() {
 }
 
 /// The panel's font scale changed: the tab built again at it, the search
-/// text kept (the field loses the keyboard focus).
+/// text kept (the header puts back the scroll, the focus and the selection,
+/// [`super::kit::Place`]).
 pub(super) fn rescaled(mtm: MainThreadMarker) -> Option<Retained<NSView>> {
     with_projects(|t| {
         let view = root(mtm, t);
@@ -1537,9 +1756,46 @@ pub(super) fn rescaled(mtm: MainThreadMarker) -> Option<Retained<NSView>> {
             f.setStringValue(&NSString::from_str(&t.ivars().search.borrow()));
         }
         t.show_clear();
-        t.refresh(true);
+        t.redraw_list(true, true);
         view
     })
+}
+
+/// The redraw a pressed pointer or an open menu held back.
+fn redraw_held() {
+    with_projects(|t| {
+        t.ivars().held.set(false);
+        t.refresh(true);
+    });
+}
+
+/// How far below the list's top `view` starts.
+fn from_top(list: &NSView, view: &NSView) -> f64 {
+    let (l, f) = (list.bounds(), view.frame());
+    if list.isFlipped() {
+        f.origin.y
+    } else {
+        l.size.height - f.origin.y - f.size.height
+    }
+}
+
+/// `view`'s layer eased from one value of `key` to another over
+/// [`FOLD_SECONDS`]; the view itself is where it ends.
+fn ease(view: &NSView, key: &str, from: f64, to: f64) {
+    if from == to {
+        return;
+    }
+    view.setWantsLayer(true);
+    let Some(layer) = view.layer() else { return };
+    let key = NSString::from_str(key);
+    let a = CABasicAnimation::animationWithKeyPath(Some(&key));
+    unsafe {
+        a.setFromValue(Some(NSNumber::new_f64(from).as_ref()));
+        a.setToValue(Some(NSNumber::new_f64(to).as_ref()));
+        a.setDuration(FOLD_SECONDS);
+        a.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+    }
+    layer.addAnimation_forKey(&a, Some(&key));
 }
 
 /// The sessions the tab shows are filed and drawn: nothing is being filed
@@ -1745,8 +2001,73 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         sheet.window.isVisible(),
         sheet.window.contentView().map(|v| summary(&v)).unwrap_or_default()
     ));
+    let before = sheet.window.frame().size.height;
+    sheet.error.setStringValue(&NSString::from_str("Made up"));
+    sheet.error.setHidden(false);
+    sheet.fit();
+    out.push(format!("projects new project sheet: grows for its error={}", sheet.window.frame().size.height > before));
+    out.extend(fold_lines(mtm, &target, &m));
+    let launch = target.launch_button(mtm, &alpha.launch, 1.0);
+    out.push(format!("projects first click: launch={} line={}", launch.acceptsFirstMouse(None), PressRow::new(mtm, 0.0).acceptsFirstMouse(None)));
     for s in model::summary(&m) {
         out.push(format!("projects model {s}"));
     }
+    out
+}
+
+/// The list in a window that is never shown: a section folded with its
+/// animation leaves the rows that stay where a plain redraw puts them, and
+/// a rebuilt tab keeps its scroll, its search and the typing in it.
+fn fold_lines(mtm: MainThreadMarker, target: &ProjectsTarget, m: &TabModel) -> Vec<String> {
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(490.0, 160.0)),
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            true,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let view = root(mtm, target);
+    window.setContentView(Some(&view));
+    let mut folded = m.clone();
+    folded.sections[0].rows.clear();
+    let tops = || -> Vec<(String, f64)> {
+        let list = target.ivars().list.borrow().clone().expect("the list");
+        list.layoutSubtreeIfNeeded();
+        target.ivars().tables.borrow().placed.iter().map(|p| (p.key.clone(), from_top(&list, &p.view))).collect()
+    };
+    target.rebuild(&folded);
+    let plain = tops();
+    target.rebuild(m);
+    let open = tops();
+    target.animated(|| target.rebuild(&folded));
+    let mut out = vec![format!("projects fold animated: rows {} to {}, in place={}", open.len(), plain.len(), tops() == plain)];
+
+    target.rebuild(m);
+    view.layoutSubtreeIfNeeded();
+    let field = target.ivars().search_field.borrow().clone().expect("the field");
+    field.setStringValue(&NSString::from_str("alpha"));
+    window.makeFirstResponder(Some(&field));
+    if let Some(e) = field.currentEditor() {
+        e.setSelectedRange(NSRange::new(2, 1));
+    }
+    let offset = || {
+        let scroll = target.ivars().list.borrow().as_ref().and_then(|l| l.enclosingScrollView());
+        scroll.map(|s| s.contentView().bounds().origin.y)
+    };
+    if let Some(s) = target.ivars().list.borrow().as_ref().and_then(|l| l.enclosingScrollView()) {
+        scroll_to(&s, 20.0);
+    }
+    let place = super::kit::Place::of(&view);
+    let again = root(mtm, target);
+    let new_field = target.ivars().search_field.borrow().clone().expect("the field");
+    new_field.setStringValue(&field.stringValue());
+    window.setContentView(Some(&again));
+    target.rebuild(m);
+    place.restore(&again);
+    let typing = new_field.currentEditor().map(|e| e.selectedRange());
+    out.push(format!("projects resized: scroll={:?} selection={:?}", offset(), typing.map(|r| (r.location, r.length))));
     out
 }

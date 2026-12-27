@@ -37,10 +37,11 @@ pub enum View {
     AskBox,
     UsagePopover,
     InfoPopover,
+    NewProject,
 }
 
 impl View {
-    pub const ALL: [View; 9] = [
+    pub const ALL: [View; 10] = [
         View::Projects,
         View::Sessions,
         View::Today,
@@ -50,6 +51,7 @@ impl View {
         View::AskBox,
         View::UsagePopover,
         View::InfoPopover,
+        View::NewProject,
     ];
 
     pub fn name(self) -> &'static str {
@@ -63,6 +65,7 @@ impl View {
             View::AskBox => "ask-box",
             View::UsagePopover => "usage-popover",
             View::InfoPopover => "info-popover",
+            View::NewProject => "new-project",
         }
     }
 
@@ -140,7 +143,7 @@ mod tests {
     fn each_view_has_a_file_of_its_own_in_each_appearance() {
         let names: BTreeSet<String> =
             View::ALL.iter().flat_map(|v| [v.file_name(false), v.file_name(true)]).collect();
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 20);
         assert!(names.contains("projects-light.png") && names.contains("ask-box-dark.png"));
     }
 

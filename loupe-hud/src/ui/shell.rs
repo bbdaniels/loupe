@@ -1337,7 +1337,8 @@ impl launch::SetupSteps for AppSetup {
 
     /// `vaultProjectService.start(vaultPath:)` on the vault the app opens
     /// (`VaultManager.loadVaultSettings`): read from the app's defaults, the
-    /// folder scanned off the main thread and the result swapped in; and
+    /// vault set on the service at once, so the history's first titling pass
+    /// files by it, and the folder scanned off the main thread; and
     /// `vaultIngestService.start(vaultPath:)`, its first refresh now and one
     /// every 30 s, each scanned off the main thread.
     fn start_vault_services(&mut self) {
@@ -1348,10 +1349,9 @@ impl launch::SetupSteps for AppSetup {
         if let Some(mtm) = MainThreadMarker::new() {
             start_ingest(mtm, path.clone());
         }
+        projects.lock().unwrap_or_else(|e| e.into_inner()).point_at(path.clone().map(std::path::PathBuf::from));
         std::thread::spawn(move || {
-            let mut fresh = VaultProjectService::shared_locator();
-            fresh.start(path.clone().map(std::path::PathBuf::from));
-            projects.lock().unwrap_or_else(|e| e.into_inner()).take_start(fresh);
+            crate::projects::actions::rescan(&projects);
             super::projects::changed();
             if let Some(path) = path {
                 main_thread::post(Box::new(move || watch_vault(&path)));
@@ -1579,6 +1579,7 @@ pub fn run(path: &Path, show: bool) {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    super::main_menu::install(mtm);
     let lights = super::Target::new(mtm, path, false);
     // The lights file is polled as the `note` style polls it.
     let _timer = unsafe {
@@ -1610,6 +1611,7 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     let target = ShellTarget::new(mtm);
 
     lines.push(strip_check(mtm));
+    lines.push(super::main_menu::selftest_line(mtm));
 
     let ask = make_window(mtm, &ask_box_view::panel());
     let long = "A long reply. ".repeat(200);

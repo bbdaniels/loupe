@@ -81,7 +81,16 @@ pub fn post(job: Job) {
 /// `DispatchQueue.main.async` from the main thread, for a job that holds
 /// main thread objects (a view, a weak target): bound to the main thread
 /// so it may ride the queue, and unbound when it runs there.
-pub fn post_local(_mtm: objc2::MainThreadMarker, job: impl FnOnce() + 'static) {
+pub fn post_local(mtm: objc2::MainThreadMarker, job: impl FnOnce() + 'static) {
+    post(bound_to_main(mtm, job));
+}
+
+/// [`post_after`], for such a job.
+pub fn post_after_local(mtm: objc2::MainThreadMarker, seconds: f64, job: impl FnOnce() + 'static) {
+    post_after(seconds, bound_to_main(mtm, job));
+}
+
+fn bound_to_main(_mtm: objc2::MainThreadMarker, job: impl FnOnce() + 'static) -> Job {
     /// A job made on the main thread and run (and so dropped) there only.
     struct Bound(Box<dyn FnOnce()>);
     // SAFETY: made on the main thread (the marker proves it) and only
@@ -89,11 +98,11 @@ pub fn post_local(_mtm: objc2::MainThreadMarker, job: impl FnOnce() + 'static) {
     // and always runs, so the job is never used or dropped elsewhere.
     unsafe impl Send for Bound {}
     let bound = Bound(Box::new(job));
-    post(Box::new(move || {
+    Box::new(move || {
         assert!(objc2::MainThreadMarker::new().is_some(), "the main queue runs on the main thread");
         let bound = bound;
         (bound.0)()
-    }));
+    })
 }
 
 /// `DispatchQueue.main.asyncAfter(deadline: .now() + seconds)`.
