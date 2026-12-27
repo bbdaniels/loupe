@@ -8,49 +8,71 @@ use loupe_hud::{lights, system};
 use loupe_hud::{platform, ui};
 use std::path::PathBuf;
 
+/// What the program was asked to do.
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Args {
     selftest: bool,
     selftest_platform: bool,
     nonactivating: bool,
-    path: PathBuf,
+    /// `--render <folder>`: draw the views into PNG files there and exit.
+    render: Option<PathBuf>,
+    /// `--show`: open the panel once at launch.
+    show: bool,
+    path: Option<PathBuf>,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: loupe-hud [--selftest | --selftest-platform] [--style hud|note] [LIGHTS_FILE]\n\
+        "usage: loupe-hud [--show] [--selftest | --selftest-platform | --render FOLDER] [--style hud|note] [LIGHTS_FILE]\n\
          default LIGHTS_FILE: ~/Library/Caches/Loupe/wezterm-lights.json\n\
-         --style hud   the main HUD panel's settings (HUDPanelController), the default\n\
-         --style note  the non-activating floating panel (FloatingNoteWindowManager)\n\
-         --selftest-platform  exercise each macOS service that needs no window, setting or prompt (macOS only)"
+         --show        open the panel once at launch\n\
+         --render FOLDER  draw the panel's tabs, the note window, the inline editor, the ask box and\n\
+         \x20             the popovers into PNG files in FOLDER, showing no window (macOS only)\n\
+         --selftest    build every window and view without showing one, and say what was built (macOS only)\n\
+         --selftest-platform  exercise each macOS service that needs no window, setting or prompt (macOS only)\n\
+         --style hud   the main HUD panel, the default\n\
+         --style note  the lights list alone, in a floating panel that does not take focus\n\
+         --process-report, --remote-control on|off|status  print or act, and exit"
     );
     std::process::exit(2)
 }
 
-fn parse_args() -> Args {
-    let mut selftest = false;
-    let mut selftest_platform = false;
-    let mut nonactivating = false;
-    let mut path = None;
-    let mut it = std::env::args().skip(1);
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--selftest" => selftest = true,
-            "--selftest-platform" => selftest_platform = true,
+/// The arguments after the program's name; None for a usage error or a
+/// request for the usage.
+fn parse(args: impl IntoIterator<Item = String>) -> Option<Args> {
+    let mut a = Args::default();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--selftest" => a.selftest = true,
+            "--selftest-platform" => a.selftest_platform = true,
+            "--show" => a.show = true,
+            "--render" => a.render = Some(PathBuf::from(it.next().filter(|f| !f.is_empty() && !f.starts_with('-'))?)),
             "--style" => match it.next().as_deref() {
-                Some("hud") => nonactivating = false,
-                Some("note") => nonactivating = true,
-                _ => usage(),
+                Some("hud") => a.nonactivating = false,
+                Some("note") => a.nonactivating = true,
+                _ => return None,
             },
-            "-h" | "--help" => usage(),
-            s if s.starts_with('-') => usage(),
-            s => path = Some(PathBuf::from(s)),
+            s if s.starts_with('-') => return None,
+            s => a.path = Some(PathBuf::from(s)),
         }
     }
-    let path = path.unwrap_or_else(|| {
+    // A run that shows nothing cannot also show the panel.
+    if a.show && (a.render.is_some() || a.selftest || a.selftest_platform) {
+        return None;
+    }
+    Some(a)
+}
+
+fn parse_args() -> Args {
+    parse(std::env::args().skip(1)).unwrap_or_else(|| usage())
+}
+
+fn lights_file(args: &Args) -> PathBuf {
+    args.path.clone().unwrap_or_else(|| {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         lights::path_under(&home)
-    });
-    Args { selftest, selftest_platform, nonactivating, path }
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -65,10 +87,14 @@ fn main() {
     if args.selftest_platform {
         std::process::exit(platform::selftest::run());
     }
-    if args.selftest {
-        std::process::exit(ui::selftest(&args.path));
+    if let Some(folder) = &args.render {
+        std::process::exit(ui::render(folder));
     }
-    ui::run(&args.path, args.nonactivating);
+    let path = lights_file(&args);
+    if args.selftest {
+        std::process::exit(ui::selftest(&path));
+    }
+    ui::run(&path, args.nonactivating, args.show);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -78,8 +104,13 @@ fn main() {
         std::process::exit(system::launch::run_cli_command(&c));
     }
     let args = parse_args();
+    if args.show || args.render.is_some() {
+        eprintln!("loupe-hud: the panel is macOS only");
+        std::process::exit(2);
+    }
     // Off macOS there is no panel; print what the panel would list.
-    match lights::read(&args.path) {
+    let path = lights_file(&args);
+    match lights::read(&path) {
         Ok(l) => {
             for t in &l.tabs {
                 println!("{:?} {}", t.light.color(), t.identity());
@@ -87,9 +118,32 @@ fn main() {
             println!("rows: {}", l.tabs.len());
         }
         Err(e) => {
-            eprintln!("loupe-hud: {}: {e}", args.path.display());
+            eprintln!("loupe-hud: {}: {e}", path.display());
             std::process::exit(1);
         }
     }
-    let _ = (args.selftest, args.selftest_platform, args.nonactivating);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Option<Args> {
+        parse(line.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn with_no_flag_the_program_runs_as_the_swift_one_does() {
+        assert_eq!(args(""), Some(Args::default()));
+        assert_eq!(args("/l.json").unwrap().path, Some(PathBuf::from("/l.json")));
+    }
+
+    #[test]
+    fn show_opens_the_panel_and_render_takes_a_folder() {
+        assert!(args("--show").unwrap().show);
+        assert_eq!(args("--render out").unwrap().render, Some(PathBuf::from("out")));
+        for wrong in ["--render", "--render --show", "--show --render out", "--show --selftest", "--style", "--other"] {
+            assert_eq!(args(wrong), None, "{wrong}");
+        }
+    }
 }

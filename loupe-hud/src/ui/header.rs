@@ -957,6 +957,26 @@ fn with_header<R>(f: impl FnOnce(&HeaderTarget) -> R) -> Option<R> {
     Some(f(&t))
 }
 
+/// `tab` shown, as a click on it shows it.
+pub(super) fn show_tab(tab: FixedTab) {
+    with_header(|t| t.select(tab));
+}
+
+/// The usage popover's and the info popover's contents for the panel's
+/// header as it is now, neither shown. The Remote Control row reads only
+/// whether its launchd agent is installed: whether it runs is launchctl's to
+/// say, which a run that only reads does not call.
+pub(super) fn popover_contents(mtm: MainThreadMarker) -> Option<(Retained<NSView>, Retained<NSView>)> {
+    with_header(|t| {
+        let snapshot = t.snapshot();
+        let mut inputs = InfoInputs::read(&snapshot);
+        inputs.server.is_enabled = crate::system::remote_control::plist_path(&crate::procs::home_dir()).exists();
+        let usage = usage_popover_content(mtm, t, &snapshot);
+        let info = info_popover_content(mtm, t, &inputs);
+        (Retained::into_super(usage), Retained::into_super(info))
+    })
+}
+
 /// The session history changed (any thread): the Sessions tab follows.
 pub fn history_changed() {
     main_thread::post(Box::new(|| {

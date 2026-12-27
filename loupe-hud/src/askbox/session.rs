@@ -87,6 +87,15 @@ impl AskSession {
         Arc::new(session)
     }
 
+    /// The log at `file` as it stands, for `loupe-hud --render`: no folder
+    /// is made, no open entry is closed and nothing is ever written back.
+    pub fn read_only(file: Option<PathBuf>, gate: Arc<dyn GateRunner>, clock: Arc<dyn Clock>) -> Arc<Self> {
+        let log = file.and_then(|f| std::fs::read(f).ok()).and_then(|d| AskLog::decode(&d)).unwrap_or_else(AskLog::new);
+        let session = Self::with_file(None, gate, clock);
+        session.state.lock().unwrap().log = log;
+        session
+    }
+
     pub fn log(&self) -> AskLog {
         self.state.lock().unwrap().log.clone()
     }
@@ -345,6 +354,22 @@ mod tests {
         assert_eq!(calls[1].stdin, None);
         assert_eq!(gate.verbs(), ["ask", "result", "result", "result"]);
         assert!(clock.slept.lock().unwrap().is_empty(), "no pause while the gate says working");
+    }
+
+    #[test]
+    fn a_read_only_session_shows_the_log_and_leaves_its_file_alone() {
+        let d = TempDir::new("asklog-read-only");
+        let file = d.path().join("Loupe/ask-log.json");
+        let session = |f| AskSession::read_only(Some(f), Arc::new(ScriptedGate::new(&[])), Arc::new(FakeClock::new(0.0, 0.0)));
+        assert!(session(file.clone()).log().entries().is_empty());
+        assert!(!file.parent().unwrap().exists(), "no folder is made");
+        let mut log = AskLog::new();
+        log.add("What is due?", 5.0);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, log.encoded()).unwrap();
+        let shown = session(file.clone()).log();
+        assert_eq!(shown.entries()[0].state, EntryState::Sending, "an open entry stays open");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), log.encoded());
     }
 
     #[test]

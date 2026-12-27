@@ -1,49 +1,75 @@
-# loupe-hud probe
+# loupe-hud
 
-A feasibility probe, built on the iMac on 2026-12-25: can LoupeHUD be rebuilt as a separate Rust program, cross-compiled here for `aarch64-apple-darwin`, keeping its own process and its own panel? The probe calls AppKit directly through the objc2 crates (`objc2 0.6.5`, `objc2-foundation 0.3.2`, `objc2-app-kit 0.3.2`, `block2 0.6.2`).
+LoupeHUD and Loupe Launcher as Rust programs. They are written to replace the Swift helpers in `helpers/LoupeHUD` and `helpers/LoupeLauncher`, whose source is the specification. They call AppKit directly through the objc2 crates, are cross-compiled on the iMac for `aarch64-apple-darwin`, and run as their own processes beside Loupe.
 
-## Build (on the iMac)
+| Binary | Replaces | What it is |
+|---|---|---|
+| `loupe-hud` | LoupeHUD | The gem in the menu bar and its menu, the main panel (Projects, Sessions, Today and Ask), note windows, the inline editor, the ask box, the hotkeys, the screen cover, the menu bar hiding, and the services behind them |
+| `loupe-launcher` | Loupe Launcher | The application launcher (Command-Space) and the window snapping |
 
-    source ~/.cargo/env && source /data/loupe-probe/env.sh
-    cd ~/Projects/loupe/loupe-hud
-    cargo test                                            # the lights parser, on Linux
-    cargo build --release --target aarch64-apple-darwin   # the macOS binary
+Left out on purpose: the Agents tab, which the Swift app no longer shows, and the MCP and Slack code. The remaining differences from Swift are named in the comments where they are made: AppKit does not draw everything as SwiftUI does.
 
-The binary is `target/aarch64-apple-darwin/release/loupe-hud`. It was copied to the MacBook at `~/Library/Caches/loupe-try/hud-probe/loupe-hud`.
+## Run
 
-## See it (on the MacBook, from a Loupe tab)
+    loupe-hud [--show] [--style hud|note] [LIGHTS_FILE]
 
-    ~/Library/Caches/loupe-try/hud-probe/loupe-hud --style note
+With no flag the program does what the Swift app does: it puts the gem in the menu bar and waits for a click on it or the hotkey. Started by Loupe with `LOUPE_PID` set, it quits when Loupe does.
 
-A diamond appears in the menu bar and a floating panel lists the sessions in `~/Library/Caches/Loupe/wezterm-lights.json`, each with its light. A click on a row prints the row to the tab. The diamond hides and shows the panel. Ctrl-C ends it. `--style hud` (the default) uses the main HUD panel's settings instead, which take focus as the Swift HUD's do.
+This is the real app, not a preview. At launch it sweeps stale sessions with `claude rm`, makes today's note if it is missing, titles past sessions and keeps the Remote Control server in step, as the Swift app does. Quit the Swift LoupeHUD before starting it, since both would claim the same hotkeys and write the same files.
 
-`--selftest [FILE]` builds both panels and the list, orders no window front, prints each panel's level, style mask, collection behavior and row count, and exits (a guard ends it at five seconds).
+| Flag | What it does |
+|---|---|
+| `--show` | Also opens the panel once at launch |
+| `--render FOLDER` | Draws the views into PNG files in FOLDER and exits; see below |
+| `--selftest` | Builds each window, view and menu without showing one, says what was built, and exits |
+| `--selftest-platform` | Tries each macOS service that needs no window, setting or prompt, and exits |
+| `--style note` | Shows only the lights list, in a floating panel that does not take focus |
+| `--process-report` | Prints the Claude processes on this machine and exits, as the Swift app does |
+| `--remote-control on\|off\|status` | Switches or reports the Remote Control server and exits, as the Swift app does |
 
-## The two panel styles
+`LIGHTS_FILE` is the lights file the list reads; the default is `~/Library/Caches/Loupe/wezterm-lights.json`.
 
-The brief assumed the main HUD panel is a non-activating panel. It is not: `HUDPanelController.createPanel` makes an `NSPanel` with style mask `titled|closable|resizable|fullSizeContentView`, level normal, `isFloatingPanel = false`, collection behavior `moveToActiveSpace|fullScreenAuxiliary`, and `show()` calls `makeKeyAndOrderFront` and `NSApp.activate`. The HUD's non-activating floating panels are elsewhere: `FloatingNoteWindowManager` (note windows) and `AskBoxWatch` (the ask box). The probe builds both:
+## Look at it without opening it
 
-| Style | Swift source | Level | Style mask | Collection behavior |
-|---|---|---|---|---|
-| `hud` | HUDPanelController | 0 (normal) | 0x800b titled, closable, resizable, fullSizeContentView | 0x102 moveToActiveSpace, fullScreenAuxiliary |
-| `note` | FloatingNoteWindowManager | 3 (floating) | 0xa09b as above plus nonactivatingPanel, hudWindow | 0x101 canJoinAllSpaces, fullScreenAuxiliary |
+    loupe-hud --render ~/Desktop/hud
 
-The `note` mask reads 0xa09b, not the 0xa08b the six flags add up to: AppKit itself adds `utilityWindow` (0x10) to a `hudWindow` panel.
+This writes 18 files, each of these views in light and in dark (`projects-light.png`, `projects-dark.png`), at two pixels a point, and prints the path of each:
 
-## What it proves
+- `projects`, `sessions`, `today`, `ask`: the main panel on that tab, 490 by 923 points.
+- `note-window`: the latest daily note.
+- `inline-editor`: the opening lines of that note.
+- `ask-box`: the last exchange with the Ask session, or a made-up one when there is none.
+- `usage-popover`, `info-popover`: the two popovers of the header.
 
-- The lights file (`WezTerm.lightsJSON` in helpers/LoupeHUD/Services/WezTermService.swift) parses into plain Rust types with no macOS dependency (`src/lights.rs`, 9 tests on Linux). The 90 second stale rule is wezterm-gui's (`LIGHTS_STALE_AFTER_SECS`). On the MacBook it parsed Ben's live file (3 rows, not stale).
-- objc2 cross-compiles here with the existing kit and runs on the MacBook (macOS 27.3) from an ssh login: the app sets the accessory policy, creates both `NSPanel`s with the Swift settings read back exactly, builds the rows (`NSStackView` of borderless `NSButton`s with attributed titles), and defines its own Objective-C class (`define_class!`) as target for rows, the status item and an `NSTimer`. The HUD's dynamic background color (`colorWithName:dynamicProvider:`, a block) builds too.
+The pictures hold real project names, sessions and notes, so treat them as private.
 
-## What it does not prove
+The views are filled from the real vault, sessions, ask log and usage cache. The run shows no window and no menu bar item, registers no hotkey, changes no setting, writes only in FOLDER, and stops, starts and titles nothing. The two gates (this Mac's and the iMac's) are asked only for their `live` and `procs` reports. It does not ask claude.ai, the Keychain, `launchctl` or `claude` anything.
 
-- Nothing was drawn or clicked on the MacBook: the selftest shows no window and makes no status item, which would appear in Ben's menu bar. Drawing, the status item, the click printing a row, the panel keeping the front app's focus and the live refresh are written but untried until Ben runs the command above.
-- Refresh is a one second poll of the file's modification time (the writer replaces the file by a rename), not a file system event watch.
-- No scrolling, no hotkey, no Accessibility, no SwiftUI-like views.
+It waits up to 17 seconds for the data, draws what has loaded and names on stderr what has not. The exit code is 0 when every file was written, 1 when one was not, 2 for a wrong command line, and 3 when the run was still going after 29 seconds.
 
-## Numbers
+A picture differs from the screen in these ways:
 
-- Binary: 517,456 bytes (release, stripped, thin LTO).
-- Dependencies: 18 crates built for macOS (5 of them build-time only: proc-macro2, quote, syn, unicode-ident, serde_derive); 11 on the Linux host.
-- Cold build: 11.3 seconds wall for `cargo build --release --target aarch64-apple-darwin` from an empty target folder, crates already downloaded, on the iMac's 4 cores.
-- Selftest on the MacBook: 0.83 seconds wall with the fixture, exit 0.
+- The translucent backgrounds of the ask box and the popovers are plain, and the popovers have no arrow.
+- Project names stand still.
+- A formula in a note is shown as its fallback.
+- The Remote Control row says only whether the server is installed.
+
+## Build and test, on the iMac
+
+    source ~/.cargo/env
+    CARGO_TARGET_DIR=/data/loupe-try/target-parity cargo test -p loupe-hud
+
+This runs everything that needs no Mac. The macOS code compiles only with the cross environment:
+
+    source /data/loupe-probe/env.sh
+    cargo check --bins --tests --target aarch64-apple-darwin -p loupe-hud
+    cargo build --release --target aarch64-apple-darwin -p loupe-hud
+
+`bundle/make-bundles.sh <binaries folder> <output folder>` puts the two binaries into `LoupeHUD.app` and `Loupe Launcher.app`, laid out as Xcode lays out the Swift ones. It runs on Linux and does not sign them.
+
+## Where things are
+
+- `src/<area>/` (`account`, `askbox`, `cover`, `header`, `launcher`, `markdown`, `procs`, `projects`, `sessions`, `shell`, `system`, `terminal`, `today`, `vault`): what the program decides, as plain Rust tested on Linux. Each file names the Swift it ports.
+- `src/platform/`: the macOS side of the services (defaults, key monitors, timers, workspace, file watching).
+- `src/ui/`: the views and windows. `src/launcher/appkit/` holds the Launcher's.
+- `src/render.rs` and `src/ui/render.rs`: `--render`.

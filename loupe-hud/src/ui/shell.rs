@@ -468,6 +468,15 @@ fn close_box() {
     }
 }
 
+/// The box for `phase` at its size, for `--render`, in no window. The target
+/// its buttons call is returned with it: a control does not keep its target.
+pub(super) fn box_to_draw(mtm: MainThreadMarker, phase: &Phase) -> (Retained<ShellTarget>, Retained<NSView>, NSSize) {
+    let target = ShellTarget::new(mtm);
+    let (view, h) = sized_box_view(mtm, &target, phase);
+    let v: &NSView = &view;
+    (target, v.retain(), NSSize::new(ask_box_view::WIDTH, h.height))
+}
+
 // MARK: - The tooltip chip
 
 /// TooltipBubble: the Fira Sans caption at `scale` on one line, on the
@@ -626,6 +635,8 @@ struct Shell {
 
 thread_local! {
     static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
+    /// `--show`: the panel opens once, when the launch is done.
+    static SHOW_AT_LAUNCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` on the shell's state. Never call AppKit that runs a nested
@@ -669,6 +680,9 @@ define_class!(
         fn did_finish_launching(&self, _n: &NSNotification) {
             let env: HashMap<String, String> = std::env::vars().collect();
             launch::did_finish_launching(&mut Launch { mtm: self.mtm() }, &SystemPermissions, &env);
+            if SHOW_AT_LAUNCH.with(|s| s.replace(false)) {
+                toggle_panel(self.mtm());
+            }
         }
 
         #[unsafe(method(applicationWillTerminate:))]
@@ -822,8 +836,9 @@ fn toggle_panel(mtm: MainThreadMarker) {
                 agents: s.agents.clone(),
                 gate_live: s.gate_live.clone(),
             }),
+            read_only: false,
         };
-        let today_deps = super::today::TodayDeps { projects: s.projects.clone() };
+        let today_deps = super::today::TodayDeps { projects: s.projects.clone(), read_only: false };
         let ask_deps = super::ask::AskDeps { session: s.ask_session.clone(), agents: s.agents.clone() };
         Some(spec::panel_to_show(&mut s.panel, || {
             // HUDContentView: the header, then the active tab's body, the
@@ -1556,8 +1571,10 @@ fn new_shell(mtm: MainThreadMarker, lights: Option<Retained<super::Target>>) -> 
     }
 }
 
-/// The helper as the Swift app runs it.
-pub fn run(path: &Path) {
+/// The helper as the Swift app runs it. `show` opens the panel once when the
+/// launch is done; the Swift app waits for the gem or the hotkey.
+pub fn run(path: &Path, show: bool) {
+    SHOW_AT_LAUNCH.with(|s| s.set(show));
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);

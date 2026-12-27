@@ -83,6 +83,10 @@ pub mod cover;
 // in LoupeHUD.app's Resources, loaded from the main bundle.
 #[allow(dead_code)]
 pub mod assets;
+// `loupe-hud --render`: what is drawn and the guards that keep it read
+// only, as plain tested values; `ui/render.rs` draws.
+#[allow(dead_code)]
+pub mod render;
 // The real macOS side of the service traits the slices above left to the
 // system (`platform/mod.rs` maps each file to the Swift it replaces).
 #[cfg(target_os = "macos")]

@@ -215,7 +215,7 @@ fn vault_logger() -> Logger {
 }
 
 /// The vault the app opens, read from its defaults.
-fn vault_path() -> Option<PathBuf> {
+pub(super) fn vault_path() -> Option<PathBuf> {
     crate::vault::access::current_vault_path(&UserDefaults::standard(), |p| Path::new(p).is_dir()).map(PathBuf::from)
 }
 
@@ -247,6 +247,8 @@ pub(super) fn ensure_daily_note(projects: Arc<Mutex<VaultProjectService>>, date:
 /// What the tab reads and acts through.
 pub struct TodayDeps {
     pub projects: Arc<Mutex<VaultProjectService>>,
+    /// `--render`: a missing note is shown missing, never made.
+    pub read_only: bool,
 }
 
 /// A click on a view that is not a control.
@@ -451,7 +453,7 @@ impl TodayTarget {
         let missing = content.is_none();
         self.show(date, content);
         if missing && ensure {
-            if let Some(deps) = self.ivars().deps.clone() {
+            if let Some(deps) = self.ivars().deps.clone().filter(|d| !d.read_only) {
                 ensure_daily_note(
                     deps.projects.clone(),
                     date,

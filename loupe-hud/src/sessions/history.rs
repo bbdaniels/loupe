@@ -393,6 +393,19 @@ impl TranscriptIndex {
         TranscriptIndex { db: Mutex::new(db) }
     }
 
+    /// [`Self::open_read_only`] for a run that may change nothing on disk
+    /// (`loupe-hud --render`). SQLite makes the write-ahead log and its
+    /// shared memory file for a plain read-only connection when no writer
+    /// has them; here the shared memory is mapped read only when a writer's
+    /// files are there, and the database is read alone (`immutable`) when
+    /// they are not.
+    pub fn open_untouched(path: &str) -> Self {
+        let beside = |suffix: &str| Path::new(&format!("{path}{suffix}")).exists();
+        let how = if beside("-shm") && beside("-wal") { "readonly_shm=1" } else { "immutable=1" };
+        let escaped = path.replace('%', "%25").replace('?', "%3f").replace('#', "%23");
+        Self::open_read_only(&format!("file:{escaped}?{how}"))
+    }
+
     fn exec(db: &Connection, sql: &str) {
         if let Err(e) = db.execute_batch(sql) {
             eprintln!("transcript index: {e}");
@@ -995,6 +1008,41 @@ mod tests {
         assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).unwrap(), 3);
         let files: i64 = c.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
         assert_eq!(files, 1);
+    }
+
+    #[test]
+    fn an_untouched_open_reads_the_index_and_leaves_its_folder_as_it_was() {
+        let d = TempDir::new("untouched");
+        let path = format!("{}/a%b #1/index.sqlite", d.str());
+        std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(Path::new(&path).parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap())
+                .map(|e| (e.file_name(), e.metadata().unwrap().len()))
+                .collect();
+            names.sort();
+            names
+        };
+        let missing = listing();
+        assert!(TranscriptIndex::open_untouched(&path).cwd_counts().is_empty());
+        assert_eq!(listing(), missing, "a missing index is not made");
+
+        let t = format!("{}/s1.jsonl", d.str());
+        std::fs::write(&t, user("zebra crossing", "/w/one")).unwrap();
+        let writer = TranscriptIndex::open(&path);
+        writer.update(&[("s1".to_string(), t.clone())]);
+        let before = listing();
+        assert!(before.len() == 3, "the writer's log and shared memory are there: {before:?}");
+        assert_eq!(TranscriptIndex::open_untouched(&path).cwd_counts()["s1"]["/w/one"], 1, "beside the live writer");
+        assert_eq!(listing(), before);
+
+        drop(writer);
+        let alone = listing();
+        assert_eq!(alone.len(), 1, "the last writer took its files away: {alone:?}");
+        let reader = TranscriptIndex::open_untouched(&path);
+        assert_eq!(reader.cwd_counts()["s1"]["/w/one"], 1, "with no writer");
+        assert_eq!(listing(), alone, "none is made while it is read");
     }
 
     #[test]

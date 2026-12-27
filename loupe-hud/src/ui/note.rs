@@ -424,6 +424,16 @@ pub fn open_note(mtm: MainThreadMarker, note: NoteFile) {
     activate(mtm);
 }
 
+/// The window's content for `note`, for `--render`: the file is read, its
+/// window is neither shown nor remembered, nothing is written back and no
+/// math page is loaded.
+pub(super) fn content_to_draw(mtm: MainThreadMarker, note: NoteFile) -> Option<(Retained<NoteTarget>, Retained<NSView>)> {
+    let model = NoteModel::loaded(plain::load(std::path::Path::new(&note.path)));
+    let target = build(mtm, note, model, true);
+    let view = target.ivars().panel.borrow().as_ref().and_then(|p| p.contentView())?;
+    Some((target, view))
+}
+
 // MARK: - Selftest
 
 /// A window for a made-up note built off screen (not shown, nothing

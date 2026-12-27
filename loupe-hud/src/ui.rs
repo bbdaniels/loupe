@@ -43,8 +43,11 @@ mod markdown;
 mod note;
 mod projects;
 mod remote_server;
+mod render;
 mod shell;
 mod today;
+
+pub use render::run as render;
 
 pub struct Ivars {
     path: PathBuf,
@@ -475,11 +478,12 @@ pub fn selftest(path: &Path) -> i32 {
 }
 
 /// The probe as Ben sees it: the status item toggles the panel; the list
-/// follows the file; a click on a row prints it.
-pub fn run(path: &Path, nonactivating: bool) {
+/// follows the file; a click on a row prints it. That is the `note` style;
+/// the `hud` style is LoupeHUD itself, whose panel `show` opens at launch.
+pub fn run(path: &Path, nonactivating: bool, show: bool) {
     if !nonactivating {
         // The main panel runs in the app shell, as LoupeHUD does.
-        return shell::run(path);
+        return shell::run(path, show);
     }
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);

@@ -175,6 +175,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSBitmapImageRep",
     "NSImageRep",
     "NSGraphicsContext",
+    # The pictures of `--render` (ui/render.rs): the background fill.
+    "NSBezierPath",
 ] }
 # The hidden claude.ai web view (platform/claude_web.rs).
 objc2-web-kit = { version = "0.3", default-features = false, features = [

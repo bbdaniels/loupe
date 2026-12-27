@@ -747,6 +747,15 @@ struct AttachCache {
     windowed: bool,
 }
 
+/// What one reading of the list found ([`AgentsService::read`]).
+struct ReadRows {
+    rows: Vec<AgentSession>,
+    lost: Vec<StrayTree>,
+    procs: HostProcsSnapshot,
+    attaches: HashMap<String, Pane>,
+    job_entries: Vec<String>,
+}
+
 #[derive(Default)]
 struct Caches {
     attach: Option<AttachCache>,
@@ -887,20 +896,15 @@ impl AgentsService {
         scan
     }
 
-    /// `reload()`: the list read again, its tab lights published, the
-    /// unneeded trees stopped, the MacBook tabs reopened for a new Loupe run.
-    pub fn reload(&self) {
-        let _in_turn = self.reloading.lock().unwrap_or_else(|e| e.into_inner());
+    /// The rows as the files, the tabs and the gates' last answers give
+    /// them now, and what they were read beside. Changes nothing.
+    fn read(&self) -> ReadRows {
         let home = self.deps.home.clone();
         let alive = snapshot::read_roster(&SystemSource, &snapshot::claude_dir(&home)).workers;
         let pins = read_pins(&pins_file(&home));
         let AttachCache { map: attaches, numbers: tab_numbers, .. } = self.attach_scan();
         let cli_live = ClaudeSessionRecords::read_live(Path::new(&ClaudeSessionRecords::dir(&home)), &ClaudeSessionRecords::is_running);
         let (job_entries, jobs) = read_jobs(&home);
-        for host in SessionHost::ALL {
-            self.deps.gate_live.refresh(host, false, Box::new(self.reload_later()));
-        }
-        self.deps.host_procs.refresh(self.reload_later());
         let procs = self.deps.host_procs.cached();
         let gate = |h: SessionHost| self.deps.gate_live.cached(h);
         let rows = build_rows(&ReloadInputs {
@@ -915,6 +919,32 @@ impl AgentsService {
             procs: &procs,
         });
         let lost = procs.lost(&live_session_ids(&rows));
+        ReadRows { rows, lost, procs, attaches, job_entries }
+    }
+
+    /// The list read once and published, from the gates' answers already
+    /// fetched, for `loupe-hud --render`: no poll starts, no light is
+    /// written, no process is stopped, no tab is opened and no `claude` runs.
+    pub fn load_read_only(&self) {
+        let ReadRows { rows, lost, job_entries, .. } = self.read();
+        let error = no_jobs_error(&rows, &job_entries);
+        self.publish(|st| {
+            st.lost_trees = lost;
+            st.agents = rows;
+            st.last_refresh = Some(now());
+            st.last_error = error;
+        });
+    }
+
+    /// `reload()`: the list read again, its tab lights published, the
+    /// unneeded trees stopped, the MacBook tabs reopened for a new Loupe run.
+    pub fn reload(&self) {
+        let _in_turn = self.reloading.lock().unwrap_or_else(|e| e.into_inner());
+        for host in SessionHost::ALL {
+            self.deps.gate_live.refresh(host, false, Box::new(self.reload_later()));
+        }
+        self.deps.host_procs.refresh(self.reload_later());
+        let ReadRows { rows, lost, procs, attaches, job_entries } = self.read();
         self.deps.host_procs.stop_unneeded(&lost, &procs.idle_services(), now(), self.reload_later());
         let t = now();
         let dresser = self.dresser.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1721,6 +1751,32 @@ mod tests {
         }
         assert_eq!(cli.inside.lock().unwrap().1, 1, "never two scans at once");
         assert!(service.state().last_refresh.is_some());
+    }
+
+    #[test]
+    fn a_read_only_load_publishes_the_rows_and_writes_no_lights_file() {
+        let home = TempDir::new("read-only-load");
+        let deps = || AgentsDeps {
+            home: home.str(),
+            cli: Arc::new(NoLoupe),
+            workspace: Arc::new(NoWorkspace),
+            programs: Arc::new(FakeGate(Err("none".into()), Mutex::new(vec![]))),
+            gate_live: GateLive::new(Arc::new(NoGate)),
+            host_procs: HostProcs::new(Arc::new(NoGate), home.str()),
+            process_table: Arc::new(ProcessTable::default),
+            loupe_launch: Arc::new(|| None),
+        };
+        write_job(home.path(), "aaaa1111", json!({"state": "blocked", "cwd": "/w/maps", "name": "Maps"}));
+        let lights = home.path().join("Library/Caches/Loupe/wezterm-lights.json");
+        let service = AgentsService::new(deps());
+        service.load_read_only();
+        assert_eq!(service.state().agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["aaaa1111"]);
+        assert!(!lights.exists());
+        // A reload reads the same rows, and does write it.
+        let live = AgentsService::new(deps());
+        live.reload();
+        assert_eq!(live.state().agents, service.state().agents);
+        assert!(lights.exists());
     }
 
     #[test]

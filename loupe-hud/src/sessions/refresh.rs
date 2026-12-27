@@ -196,6 +196,49 @@ impl SessionHistory {
         })
     }
 
+    /// A service that only reads (`loupe-hud --render`): the index opened
+    /// untouched, no title made, the iMac's mirror left as it stands. Only
+    /// [`Self::load_read_only`] is meant to be called on it.
+    pub fn read_only(home: &str, hooks: HistoryHooks) -> Arc<Self> {
+        struct NoTitles;
+        impl super::history::TitleGenerator for NoTitles {
+            fn available(&self) -> bool {
+                false
+            }
+            fn generate(&self, _: &super::scan::SessionTitleContext) -> Result<String, String> {
+                Err("this run only reads".into())
+            }
+        }
+        struct NoMirror;
+        impl Mirror for NoMirror {
+            fn signature(&self) -> u64 {
+                0
+            }
+            fn run(&self) -> MirrorOutcome {
+                MirrorOutcome::Busy
+            }
+        }
+        Self::with_parts(
+            Arc::new(TranscriptIndex::open_untouched(&TranscriptIndex::default_path(home))),
+            SessionTitler::new(home, Box::new(NoTitles)),
+            Self::host_scanner(home),
+            Box::new(NoMirror),
+            hooks,
+            Duration::from_secs_f64(super::scan::SessionTitleSchedule::REFRESH_EVERY),
+        )
+    }
+
+    /// One scan and the index's tallies as they stand, published. Nothing
+    /// is saved, indexed, titled or copied from the iMac.
+    pub fn load_read_only(&self) {
+        let scan = (self.scanner)(&self.index.load_heads(), &(self.hooks.live_session_ids)());
+        let counts = self.index.cwd_counts();
+        self.publish(|s| {
+            s.sessions = scan.sessions;
+            s.tallies.publish(counts);
+        });
+    }
+
     /// The published state, as it stands.
     pub fn state(&self) -> HistoryState {
         self.lock_state().clone()
@@ -504,6 +547,34 @@ mod tests {
 
     fn head(kind: HeadKind) -> CachedHead {
         CachedHead { mtime: 1.0, size: 2, kind, label: None }
+    }
+
+    #[test]
+    fn a_read_only_load_lists_the_sessions_and_saves_titles_and_mirrors_nothing() {
+        let d = TempDir::new("readonlyload");
+        let t = format!("{}/s1.jsonl", d.str());
+        transcript(&t, "map the wetlands", "/w/maps");
+        let result = ScanResult {
+            sessions: vec![session("s1", &t, SessionHost::Mac, 4_000_000_000.0)],
+            changed_heads: HashMap::from([(t.clone(), head(HeadKind::Listed))]),
+            removed_paths: vec!["/gone.jsonl".into()],
+        };
+        let (m, runs) = mirror(true, MirrorOutcome::Synced, None);
+        let titles = Arc::new(Mutex::new(Vec::new()));
+        let h = service(&d, scanner(result, Arc::default(), Arc::default(), None), m, HistoryHooks::default(), titles.clone());
+        h.index().save_heads(&HashMap::from([("/gone.jsonl".to_string(), head(HeadKind::Listed))]), &[]);
+        h.index().update(&[("s1".to_string(), t.clone())]);
+
+        h.load_read_only();
+        std::thread::sleep(Duration::from_millis(50));
+        let st = h.state();
+        assert_eq!(st.sessions[0].preview, "first prompt", "no title was made");
+        assert_eq!(st.tallies.counts["s1"]["/w/maps"], 1);
+        assert!(!st.is_loading);
+        let heads = h.index().load_heads();
+        assert!(heads.contains_key("/gone.jsonl") && !heads.contains_key(&t), "the heads are as they were");
+        assert!(titles.lock().unwrap().is_empty());
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 
     #[test]

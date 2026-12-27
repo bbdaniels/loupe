@@ -488,6 +488,15 @@ impl Drop for Ivars {
     }
 }
 
+/// The panel's content over `text`, for `--render`: no window is shown, no
+/// file is read or taken, and there is no pane to paste into.
+pub(super) fn content_to_draw(mtm: MainThreadMarker, text: String) -> Option<(Retained<EditorTarget>, Retained<NSView>)> {
+    let request = EditRequest { version: edit_request::CURRENT_VERSION, pane_id: -1, file: String::new(), shown: String::new(), remote: false };
+    let target = build(mtm, &request, text);
+    let view = target.ivars().panel.borrow().as_ref().and_then(|p| p.contentView())?;
+    Some((target, view))
+}
+
 // MARK: - Selftest
 
 /// A panel for a made-up request built off screen (no window is shown, no

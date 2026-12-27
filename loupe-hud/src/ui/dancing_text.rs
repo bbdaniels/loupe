@@ -381,6 +381,17 @@ pub fn dancing_font(size: f64, weight: NSFontWeight) -> Retained<NSFont> {
     super::markdown::family_font(dancing::FAMILY, size, weight)
 }
 
+thread_local! {
+    static STILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From here on every text is the plain label, whatever the setting. A view
+/// drawn into a bitmap (`--render`) draws no sublayer, so the glyph layers
+/// would leave their text out; at rest the two look the same.
+pub(super) fn hold_still() {
+    STILL.with(|s| s.set(true));
+}
+
 pub struct TextIvars {
     text: String,
     font: Retained<NSFont>,
@@ -411,7 +422,7 @@ impl DancingTextView {
     fn refresh(&self) {
         let ivars = self.ivars();
         let enabled = ivars.defaults.bool_object(dancing::DEFAULTS_KEY);
-        let reduce_motion = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        let reduce_motion = STILL.with(|s| s.get()) || NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
         if !dancing::body_changes(ivars.showing_dance.get(), enabled, reduce_motion) {
             return;
         }

@@ -11,13 +11,14 @@
 //! first. A cookie change is published at once, before its refresh.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use super::claude_web::ClaudeWebFetcher;
 use super::defaults::UserDefaults;
 use super::main_thread;
 use crate::account::arc_cookie::DevTools;
-use crate::account::secrets_vault::{SecretsVault, SecurityToolKeychain};
-use crate::account::security_tool::SystemSecurity;
+use crate::account::secrets_vault::{Keychain, SecretsVault, SecurityToolKeychain};
+use crate::account::security_tool::{Read, SystemSecurity, Write};
 use crate::account::usage_service::{
     cache_path_under, refresh_shared, save_cookie, Effects, UsageService, POLL_INTERVAL,
 };
@@ -45,6 +46,35 @@ impl PlatformUsage {
             published: Mutex::new(service),
             fetching: Mutex::new(ClaudeWebFetcher::default()),
             changed,
+        })
+    }
+
+    /// The usage as the last poll cached it, for `--render`: the Keychain
+    /// is never asked, so no Touch ID prompt shows, and claude.ai is never
+    /// reached. A cache means a fetch with a cookie succeeded, so the badge
+    /// is drawn with one.
+    pub fn from_cache() -> Arc<Self> {
+        struct NoKeychain;
+        impl Keychain for NoKeychain {
+            fn read(&self, _: &str, _: &str, _: Duration) -> Read {
+                Read::Busy
+            }
+            fn save(&self, _: &str, _: &str, _: &[u8], _: Duration) -> Write {
+                Write::Refused
+            }
+            fn delete(&self, _: &str, _: &str, _: Duration) -> bool {
+                false
+            }
+        }
+        let vault = SecretsVault::new(Box::new(NoKeychain), Box::new(UserDefaults::standard()));
+        let home = crate::procs::home_dir();
+        let mut service = UsageService::new(&vault, cache_path_under(std::path::Path::new(&home)));
+        service.has_cookie = service.usage.is_some();
+        Arc::new(Self {
+            vault,
+            published: Mutex::new(service),
+            fetching: Mutex::new(ClaudeWebFetcher::default()),
+            changed: Arc::new(|| {}),
         })
     }
 

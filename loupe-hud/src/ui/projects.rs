@@ -318,6 +318,9 @@ pub struct ProjectsDeps {
     pub agents: Option<Arc<AgentsService>>,
     pub history: Option<Arc<SessionHistory>>,
     pub fx: Arc<dyn ProjectEffects + Send + Sync>,
+    /// `--render`: the services are loaded already, so showing the tab reads
+    /// them and starts none.
+    pub read_only: bool,
 }
 
 /// A click on a view that is not a control.
@@ -675,6 +678,10 @@ impl ProjectsTarget {
     fn appeared(&self) {
         let Some(deps) = self.ivars().deps.clone() else { return };
         self.ivars().today.set(crate::vault::now());
+        if deps.read_only {
+            self.refresh(true);
+            return;
+        }
         let current = crate::vault::access::current_vault_path(&UserDefaults::standard(), |p| Path::new(p).is_dir());
         let projects = deps.projects.clone();
         std::thread::spawn(move || {
@@ -1548,6 +1555,16 @@ pub(super) fn rescaled(mtm: MainThreadMarker) -> Option<Retained<NSView>> {
         t.refresh(true);
         view
     })
+}
+
+/// The sessions the tab shows are filed and drawn: nothing is being filed
+/// and no redraw waits on the vault service's lock.
+pub(super) fn settled() -> bool {
+    with_projects(|t| {
+        let iv = t.ivars();
+        iv.filing_signature.get().is_some() && !iv.filing_in_flight.get() && !iv.retry_posted.get()
+    })
+    .unwrap_or(false)
 }
 
 /// The tab was selected (`onAppear`).
