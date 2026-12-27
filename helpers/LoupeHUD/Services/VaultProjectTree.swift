@@ -827,11 +827,14 @@ enum PaneColor {
     }
 
     /// The color of a session's own pane, which its Projects line is
-    /// drawn in: from its directory, as `sessions.py` paints its tab, or
-    /// its project's when it has none (nil when neither is known).
+    /// drawn in: its project's, as the lights file tells `sessions.py`
+    /// (`VaultProjectService.tabColor`), or its own directory's when it is
+    /// filed under no project or one with no launch directory (nil when
+    /// neither is known).
     static func session(cwd: String?, project: RGB?) -> RGB? {
+        if let project { return project }
         if let cwd, !cwd.isEmpty { return color(folder: folder(of: cwd)) }
-        return project
+        return nil
     }
 
     /// Python's `colorsys.hsv_to_rgb`.

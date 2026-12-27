@@ -58,6 +58,9 @@ class AppState: ObservableObject {
         agentsService.tabProject = { [weak vaultProjectService] a in
             vaultProjectService?.tabProject(forSession: a.sessionId, cwd: a.cwd)
         }
+        agentsService.tabColor = { [weak vaultProjectService] a in
+            vaultProjectService?.tabColor(forSession: a.sessionId, cwd: a.cwd)
+        }
         tabNames = agentsService.$agents
             .map { agents -> Int in
                 var h = Hasher()

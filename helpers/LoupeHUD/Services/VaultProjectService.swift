@@ -324,6 +324,19 @@ final class VaultProjectService: ObservableObject {
         return resolved ?? SessionMenu.generalTitle
     }
 
+    /// The color a session's tab and pane wear: its project's (the color of
+    /// the project's launch directory, which its row's lines are drawn in),
+    /// so a session started in another folder and filed under a project by
+    /// a claim matches that project in the panel (Ben, 2026-12-26: "The
+    /// colors in the header still don't match the colors in the HUD"). nil
+    /// for a session filed under no project, or under one with no launch
+    /// directory: its own folder colors it then, as `PaneColor.session` has it.
+    func tabColor(forSession sessionId: String?, cwd: String) -> String? {
+        guard let name = folder(forSession: sessionId, cwd: cwd),
+              let launch = projects.first(where: { $0.name == name })?.primaryCwd else { return nil }
+        return PaneColor.color(folder: PaneColor.folder(of: launch)).hex
+    }
+
     // MARK: - Live sessions per project
 
     /// folder name → every running session among `agents`, attached to a

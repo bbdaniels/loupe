@@ -227,6 +227,10 @@ enum WezTerm {
         let light: SessionLight
         let cwd: String
         var project: String? = nil
+        /// Its project's color as `#rrggbb` (`VaultProjectService.tabColor`),
+        /// which the tab and its pane wear; nil leaves `sessions.py` the
+        /// color of the session's own folder.
+        var color: String? = nil
     }
 
     /// The lights file the WezTerm config reads (bbdaniels/personal
@@ -238,6 +242,7 @@ enum WezTerm {
         let rows: [[String: Any]] = tabs.sorted { $0.paneId < $1.paneId }.map {
             var row: [String: Any] = ["pane": $0.paneId, "tab": $0.tabTitle, "light": $0.light.name, "cwd": $0.cwd]
             if let project = $0.project { row["project"] = project }
+            if let color = $0.color { row["color"] = color }
             return row
         }
         let obj: [String: Any] = ["at": Int(at.timeIntervalSince1970), "tabs": rows]

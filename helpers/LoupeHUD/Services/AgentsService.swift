@@ -67,6 +67,8 @@ final class AgentsService: ObservableObject {
     /// name (`WezTerm.TabLight.project`); set by `AppState`, which also keeps
     /// the filing primed (`VaultProjectService.tabProject`).
     var tabProject: ((AgentSession) -> String?)?
+    /// The color of that project, for the same tab (`WezTerm.TabLight.color`).
+    var tabColor: ((AgentSession) -> String?)?
 
     private func attachScan() -> [String: AttachInfo] {
         if let c = attachCache, Date().timeIntervalSince(c.at) < 5 {
@@ -406,7 +408,7 @@ final class AgentsService: ObservableObject {
         WezTerm.publishLights(result.compactMap { a in
             guard a.isAlive, let key = Self.attachKey(a), let pane = attaches[key] else { return nil }
             return WezTerm.TabLight(paneId: pane.paneId, tabTitle: pane.tabTitle, light: a.light(now: now), cwd: a.cwd,
-                                    project: self.tabProject?(a))
+                                    project: self.tabProject?(a), color: self.tabColor?(a))
         }, now: now)
 
         self.agents = result

@@ -37,12 +37,14 @@ final class WezTermServiceTests: XCTestCase {
     /// leaves the key out while it is not filed yet.
     func testTheLightsFileNamesEachTabsProject() throws {
         let data = WezTerm.lightsJSON([
-            .init(paneId: 1, tabTitle: "rc-a", light: .running, cwd: "/Users/u/Projects", project: "Loupe"),
+            .init(paneId: 1, tabTitle: "rc-a", light: .running, cwd: "/Users/u/Projects", project: "Loupe", color: "#2f6c63"),
             .init(paneId: 2, tabTitle: "b", light: .running, cwd: "/Users/u"),
         ], at: Date(timeIntervalSince1970: 10))
         let tabs = try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [String: Any])?["tabs"] as? [[String: Any]])
         XCTAssertEqual(tabs[0]["project"] as? String, "Loupe")
         XCTAssertNil(tabs[1]["project"])
+        XCTAssertEqual(tabs[0]["color"] as? String, "#2f6c63")
+        XCTAssertNil(tabs[1]["color"])
     }
 
     func testTheTTYIsAsPsPrintsIt() {

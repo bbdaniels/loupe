@@ -448,14 +448,14 @@ final class PaneColorTests: XCTestCase {
         XCTAssertEqual(PaneColor.folder(of: "/"), "Projects")
     }
 
-    func testSessionColorIsItsOwnPanesThenItsProjects() {
+    func testSessionColorIsItsProjectsThenItsOwnFolders() {
         let project = PaneColor.color(folder: "personal")
-        // Its own directory names it, wherever its project launches.
-        XCTAssertEqual(PaneColor.session(cwd: "/home/bbdaniels/Projects/loupe", project: project)?.hex, "#2f6c63")
-        XCTAssertEqual(PaneColor.session(cwd: "/Users/bbdaniels/Projects/loupe/", project: nil)?.hex, "#2f6c63")
-        // No directory: the project's color, else none.
+        // Its project colors it, wherever the session started.
+        XCTAssertEqual(PaneColor.session(cwd: "/home/bbdaniels/Projects/loupe", project: project), project)
         XCTAssertEqual(PaneColor.session(cwd: nil, project: project), project)
         XCTAssertEqual(PaneColor.session(cwd: "", project: project), project)
+        // No project color: its own directory's, else none.
+        XCTAssertEqual(PaneColor.session(cwd: "/Users/bbdaniels/Projects/loupe/", project: nil)?.hex, "#2f6c63")
         XCTAssertNil(PaneColor.session(cwd: nil, project: nil))
     }
 
