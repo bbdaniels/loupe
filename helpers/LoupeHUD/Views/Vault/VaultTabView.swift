@@ -602,7 +602,7 @@ private struct ProjectRowView: View {
                     HStack(spacing: 2) {
                         // The sessions a fold hides, before the arrow.
                         if !fold.open, fold.sessions > 0 {
-                            Text("\(fold.sessions)").font(.custom("Fira Code", size: 10 * scale).weight(.semibold))
+                            Text("\(fold.sessions)").font(.system(size: 10 * scale, weight: .semibold))
                                 .accessibilityLabel("\(fold.sessions) sessions folded away")
                         }
                         Image(systemName: fold.open ? "chevron.down" : "chevron.right")
@@ -846,27 +846,6 @@ struct SessionLineView: View {
         let pane = PaneColor.session(cwd: line.cwd, project: projectPane)
         let onPanel = pane != nil
         HStack(spacing: 6) {
-            Button(action: stop) {
-                ZStack {
-                    if showsClose {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9 * scale, weight: .semibold))
-                            .foregroundColor(onPanel ? PaneStyle.ink : .primary.opacity(0.8))
-                    } else {
-                        Circle().fill(onPanel ? line.light.colorOnPastel : line.light.color)
-                            .frame(width: 6, height: 6)
-                    }
-                }
-                .frame(width: 12, height: 14)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(stopping || line.sessionId == nil)
-            .onHover { dotHovering = $0 }
-            .help("Stop this session")
-            // VoiceOver never hovers, so the button is named for its action
-            // whether it shows the dot or the ×.
-            .accessibilityLabel("Stop this session")
             Button(action: onOpen) {
                 HStack(spacing: 6) {
                     Text(line.name)
@@ -897,20 +876,49 @@ struct SessionLineView: View {
         // The plate is the tab: shown only while a WezTerm tab here shows
         // the session (`AgentSession.hasWindow`, its `attachedTab`).
         .paneLine(inset: inset, pane: pane, plate: line.hasWindow, hovering: hovering)
-        // The tab's number in the tab bar, so the line names the tab a stop
-        // would close; it stands outside the line, in the space to its left
-        // (Ben, 2026-12-26: "move the number outside into the left of the
-        // session row").
+        // The light stands outside the line, in the space to its left, with
+        // the tab's number in white inside it, as on the tab itself (Ben,
+        // 2026-12-26: "put the red indicator out on the left and have it in
+        // the number in the bubble just so it's coherent"; "the number should
+        // be in white, and let's use sans serif"). It is the stop button: the
+        // pointer on it draws the × in the number's place.
         .overlay(alignment: .leading) {
-            if let n = line.tabNumber {
-                Text("\(n)")
-                    .font(.custom("Fira Code", size: 10 * scale).weight(.semibold))
-                    .foregroundColor(.secondary)
-                    .frame(width: max(inset - 3, 0), alignment: .trailing)
-                    .offset(y: onPanel ? -PaneStyle.plateOffset / 2 : 0)
-                    .allowsHitTesting(false)
-                    .accessibilityLabel("Tab \(n)")
+            Button(action: stop) {
+                ZStack {
+                    if let n = line.tabNumber {
+                        Capsule().fill(line.light.color)
+                            .frame(minWidth: 14 * scale, minHeight: 14 * scale)
+                        if showsClose {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8 * scale, weight: .bold))
+                                .foregroundColor(.white)
+                        } else {
+                            Text("\(n)")
+                                .font(.system(size: 9.5 * scale, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 3)
+                        }
+                    } else if showsClose {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9 * scale, weight: .semibold))
+                            .foregroundColor(.primary.opacity(0.8))
+                    } else {
+                        Circle().fill(line.light.color).frame(width: 7, height: 7)
+                    }
+                }
+                .fixedSize()
+                .frame(minWidth: 14 * scale, minHeight: 14 * scale)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .disabled(stopping || line.sessionId == nil)
+            .onHover { dotHovering = $0 }
+            .help("Stop this session")
+            // VoiceOver never hovers, so the button is named for its action
+            // whether it shows the light or the ×.
+            .accessibilityLabel(line.tabNumber.map { "Stop this session, tab \($0)" } ?? "Stop this session")
+            .frame(width: max(inset - 2, 0), alignment: .trailing)
+            .offset(y: onPanel ? -PaneStyle.plateOffset / 2 : 0)
         }
         .onHover { hovering = $0 }
     }

@@ -430,6 +430,9 @@ impl crate::TermWindow {
                                             first.font = font;
                                         }
                                     }
+                                    if self.config.tab_title_start_bubble {
+                                        first = title_start_bubble(first, &metrics);
+                                    }
                                     let text = kids.first().map(|k| k.colors.text.clone());
                                     kids.insert(
                                         0,
@@ -619,6 +622,53 @@ fn collect_tab_rects(element: &ComputedElement, out: &mut Vec<RectF>) {
     }
 }
 
+/// With `tab_title_start_bubble`, the first run of the tab title is drawn
+/// as a capsule in its own background color, as tall as the text line and
+/// round for a single character, set off from the tab's edge and the name.
+/// A run with no background color of its own is left as it is.
+fn title_start_bubble(first: Element, metrics: &RenderMetrics) -> Element {
+    let fill = match &first.colors.bg {
+        InheritableColor::Color(c) => *c,
+        InheritableColor::Animated { color, .. } => *color,
+        InheritableColor::Inherited => return first,
+    };
+    let h = metrics.cell_size.height as f32;
+    let w = metrics.cell_size.width as f32;
+    let r = Dimension::Pixels(h / 2.);
+    let pad = Dimension::Pixels(((h - w) / 2.).max(0.));
+    let zero = Dimension::Pixels(0.);
+    let corner = |poly| SizedPoly {
+        poly,
+        width: r,
+        height: r,
+    };
+    let colors = ElementColors {
+        border: BorderColor::new(fill),
+        bg: first.colors.bg.clone(),
+        text: first.colors.text.clone(),
+    };
+    first
+        .colors(colors)
+        .padding(BoxDimension {
+            left: pad,
+            right: pad,
+            top: zero,
+            bottom: zero,
+        })
+        .margin(BoxDimension {
+            left: Dimension::Pixels(w * 0.6),
+            right: Dimension::Pixels(w * 0.7),
+            top: zero,
+            bottom: zero,
+        })
+        .border_corners(Some(Corners {
+            top_left: corner(TOP_LEFT_ROUNDED_CORNER),
+            top_right: corner(TOP_RIGHT_ROUNDED_CORNER),
+            bottom_left: corner(BOTTOM_LEFT_ROUNDED_CORNER),
+            bottom_right: corner(BOTTOM_RIGHT_ROUNDED_CORNER),
+        }))
+}
+
 /// With `tab_close_button_at_title_start`, the first run of the tab title
 /// (the leading text up to the first change of color, such as a status dot
 /// drawn by `format-tab-title`) is the tab's close button: hovering it draws
@@ -631,7 +681,7 @@ fn make_title_start_close_button(
     tab_idx: usize,
 ) -> Element {
     let hover = ElementColors {
-        border: BorderColor::default(),
+        border: first.colors.border.clone(),
         bg: first.colors.bg.clone(),
         text: text.unwrap_or_else(|| first.colors.text.clone()),
     };

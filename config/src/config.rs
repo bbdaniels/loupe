@@ -518,6 +518,12 @@ pub struct Config {
     #[dynamic(default = "default_one_point_oh_f64")]
     pub tab_title_start_font_scale: f64,
 
+    /// With `tab_close_button_at_title_start`, draw the first run of the
+    /// tab title as a bubble: its background color fills a capsule as tall
+    /// as the text line, with its text centered inside.
+    #[dynamic(default)]
+    pub tab_title_start_bubble: bool,
+
     /// macOS: hold fn (Globe) on its own to dictate, in any app, with
     /// Anthropic's speech to text, the service of Claude Code's /voice,
     /// signed in with Claude Code's login. Words are typed as they are
