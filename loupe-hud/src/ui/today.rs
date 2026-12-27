@@ -4,34 +4,34 @@
 //! structured preview and "Open in window").
 //!
 //! SwiftUI makes the view again each time the tab is chosen, which resets
-//! `dayOffset`, the open headings and the capture; [`appeared`] does the
-//! same. Where AppKit cannot draw what SwiftUI draws alike, the nearest
-//! AppKit is used and the difference named where it is made (listed as
-//! deferred in the slice's report): the collapse animation and
-//! `.textSelection(.enabled)` as selectable labels, one row at a time. The
-//! text wraps at the panel's width now, laid out again as it is resized.
+//! `dayOffset`, the open headings, the capture and the scroll; [`appeared`]
+//! does the same. In between, the section's header and its capture field are
+//! drawn once and changed in place, so the field keeps the keyboard, and the
+//! rows wrap by themselves as the panel is resized.
+//! `.textSelection(.enabled)` is selectable labels, one row at a time.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSBox, NSButton, NSCellImagePosition, NSClickGestureRecognizer, NSColor, NSControlTextEditingDelegate,
+    NSBox, NSButton, NSColor, NSControlTextEditingDelegate,
     NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightRegular, NSFontWeightSemibold,
     NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSImageView, NSKernAttributeName,
-    NSLayoutAttribute, NSLayoutConstraintOrientation, NSStackView, NSStackViewDistribution,
+    NSLayoutAttribute, NSLayoutConstraintOrientation, NSScrollView, NSStackView, NSStackViewDistribution,
     NSStrikethroughStyleAttributeName, NSTextField, NSTextFieldDelegate, NSView,
 };
 use objc2_foundation::{NSAttributedString, NSDictionary, NSEdgeInsets, NSNotification, NSNumber, NSObject, NSObjectProtocol, NSString};
 
-use super::kit::Faded;
+use super::button::{button_row, symbol_on_baseline, Stands, Symbol};
+use super::kit::{slide, standing, Faded, Placed};
 pub(super) use super::kit::{filled, rule};
-use super::header::{add, app_font, clear, code, label, scrolling, spacer, summary};
-use super::markdown::{add_line_spacing, inline_markdown, pin_width, stack, text_field};
+use super::header::{add, app_font, code, label, scrolling, spacer, summary};
+use super::markdown::{add_line_spacing, inline_markdown, pin_width, stack, text_field, wide_column};
 use crate::header::scale::{AppFont, Weight};
 use crate::markdown::inline::LinkLook;
 use crate::platform::defaults::UserDefaults;
@@ -39,7 +39,7 @@ use crate::platform::logger::{Level, Logger, Privacy};
 use crate::platform::main_thread;
 use crate::shell::SUBSYSTEM;
 use crate::today::daily::{self, FileNoteStore};
-use crate::today::preview::{self, Row, Section};
+use crate::today::preview::{self, Row};
 use crate::today::TODAY_DIVIDER_OPACITY;
 use crate::vault::access::Defaults;
 use crate::vault::service::VaultProjectService;
@@ -101,33 +101,30 @@ pub(super) fn symbol_button(
     b
 }
 
-/// A borderless button of a symbol and a title in one color (`HStack {
-/// Image; Text }` in a plain button).
+/// An SF Symbol on the baseline of the text beside it.
+fn symbol_beside_text(mtm: MainThreadMarker, name: &str, size: f64, weight: NSFontWeight, color: &NSColor) -> Retained<Symbol> {
+    symbol_on_baseline(mtm, &symbol(name, size, weight), size, weight, color)
+}
+
+/// `HStack(spacing:) { Image; Text }` in one color, as a plain button.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn symbol_text_button(
+fn symbol_text_button(
     mtm: MainThreadMarker,
     name: &str,
     size: f64,
+    spacing: f64,
     text: &str,
     font: &NSFont,
     color: &NSColor,
-    target: &AnyObject,
-    action: objc2::runtime::Sel,
-) -> Retained<NSButton> {
-    let b = unsafe {
-        NSButton::buttonWithTitle_image_target_action(
-            &NSString::from_str(text),
-            &symbol(name, size, regular()),
-            Some(target),
-            Some(action),
-            mtm,
-        )
-    };
-    b.setBordered(false);
-    b.setImagePosition(NSCellImagePosition::ImageLeading);
-    b.setContentTintColor(Some(color));
-    b.setAttributedTitle(&super::piece(text, color, font));
-    b
+    press: impl Fn() + 'static,
+) -> Retained<NSStackView> {
+    let row = button_row(mtm, spacing, text, press);
+    add(&row, &symbol_view(mtm, name, size, regular(), color));
+    add(&row, &label(mtm, text, font, color));
+    for o in [NSLayoutConstraintOrientation::Horizontal, NSLayoutConstraintOrientation::Vertical] {
+        row.setHuggingPriority_forOrientation(751.0, o);
+    }
+    row
 }
 
 /// `.help(text)`: AppKit's tool tip.
@@ -174,14 +171,6 @@ fn as_any<T: objc2::Message + AsRef<AnyObject>>(o: &T) -> Retained<AnyObject> {
     o.as_ref().retain()
 }
 
-// MARK: - Layout the panel gives the tab
-
-/// The width the rows wrap at: the panel's width now less the section's
-/// 14 at each side.
-fn rows_width() -> f64 {
-    super::header::panel_width() - 2.0 * daily::BAR_PADDING.0
-}
-
 /// The log the note made is written to: Swift's `VaultManager` logger.
 fn vault_logger() -> Logger {
     Logger::new(SUBSYSTEM, "VaultManager")
@@ -224,15 +213,6 @@ pub struct TodayDeps {
     pub read_only: bool,
 }
 
-/// A click on a view that is not a control.
-#[derive(Clone, Debug)]
-enum Click {
-    /// The section header: collapse or open.
-    Header,
-    /// A heading row with rows under it: open or close its section.
-    Heading(String),
-}
-
 pub struct Ivars {
     deps: Option<Arc<TodayDeps>>,
     /// `TodayView.dayOffset`.
@@ -247,17 +227,29 @@ pub struct Ivars {
     /// but the section is not made again on a date change, so they are kept
     /// across it (kept); they reset when the tab is chosen.
     expanded: RefCell<BTreeSet<String>>,
-    clicks: RefCell<Vec<(Retained<NSView>, Click)>>,
     title: RefCell<Option<Retained<NSTextField>>>,
-    today_button: RefCell<Option<Retained<NSButton>>>,
+    today_button: RefCell<Option<Retained<NSStackView>>>,
+    scroll: RefCell<Option<Retained<NSScrollView>>>,
     section: RefCell<Option<Retained<NSStackView>>>,
+    header: RefCell<Option<SectionHeader>>,
+    /// The section's views as last drawn, top to bottom.
+    placed: RefCell<Vec<Placed>>,
+    /// `capture`, while its field is not drawn.
+    draft: RefCell<String>,
     capture_row: RefCell<Option<Retained<NSView>>>,
     capture_field: RefCell<Option<Retained<NSTextField>>>,
     send_button: RefCell<Option<Retained<NSButton>>>,
 }
 
+/// The section's header, drawn once.
+struct SectionHeader {
+    view: Retained<NSView>,
+    chevron: Retained<NSImageView>,
+    summary: Retained<NSTextField>,
+}
+
 define_class!(
-    // The Today tab's controls, clicks and capture field.
+    // The Today tab's capture field and its state.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "LoupeHudTodayTarget"]
@@ -274,7 +266,7 @@ define_class!(
             // midnight its date is no longer today and the field goes.
             // Drawn after the edit has returned, the field being removed.
             if !self.shows_capture() {
-                let weak = objc2::rc::Weak::from_retained(&self.retain());
+                let weak = Weak::from_retained(&self.retain());
                 crate::platform::main_thread::post_local(self.mtm(), move || {
                     if let Some(t) = weak.load() {
                         t.rebuild();
@@ -289,56 +281,10 @@ define_class!(
     unsafe impl NSTextFieldDelegate for TodayTarget {}
 
     impl TodayTarget {
-        #[unsafe(method(clicked:))]
-        fn clicked(&self, sender: &NSClickGestureRecognizer) {
-            let Some(view) = sender.view() else { return };
-            let found = self.ivars().clicks.borrow().iter().find(|(v, _)| std::ptr::eq(&**v, &*view)).map(|(_, c)| c.clone());
-            match found {
-                Some(Click::Header) => {
-                    let collapsed = !self.ivars().collapsed.get();
-                    self.ivars().collapsed.set(collapsed);
-                    UserDefaults::standard().set_bool(daily::COLLAPSED_KEY, collapsed);
-                    self.rebuild();
-                }
-                Some(Click::Heading(id)) => {
-                    {
-                        let mut e = self.ivars().expanded.borrow_mut();
-                        if !e.remove(&id) {
-                            e.insert(id);
-                        }
-                    }
-                    self.rebuild();
-                }
-                None => {}
-            }
-        }
-
-        #[unsafe(method(previousDay:))]
-        fn previous_day(&self, _sender: Option<&AnyObject>) {
-            self.move_to(self.ivars().day_offset.get() - 1);
-        }
-
-        #[unsafe(method(nextDay:))]
-        fn next_day(&self, _sender: Option<&AnyObject>) {
-            self.move_to(self.ivars().day_offset.get() + 1);
-        }
-
-        #[unsafe(method(backToToday:))]
-        fn back_to_today(&self, _sender: Option<&AnyObject>) {
-            self.move_to(0);
-        }
-
         /// The field's Return and the send button: `append()`.
         #[unsafe(method(capture:))]
         fn capture(&self, _sender: Option<&AnyObject>) {
             self.append();
-        }
-
-        #[unsafe(method(openInWindow:))]
-        fn open_in_window(&self, _sender: Option<&AnyObject>) {
-            let Some(path) = daily::note_path(vault_path().as_deref(), self.shown_date()) else { return };
-            let Some(mtm) = MainThreadMarker::new() else { return };
-            super::note::open_note(mtm, daily::window_note(&path, daily::modification_date(&path)));
         }
     }
 );
@@ -352,10 +298,13 @@ impl TodayTarget {
             content: RefCell::new(None),
             content_date: Cell::new(None),
             expanded: RefCell::new(BTreeSet::new()),
-            clicks: RefCell::new(vec![]),
             title: RefCell::new(None),
             today_button: RefCell::new(None),
+            scroll: RefCell::new(None),
             section: RefCell::new(None),
+            header: RefCell::new(None),
+            placed: RefCell::new(vec![]),
+            draft: RefCell::new(String::new()),
             capture_row: RefCell::new(None),
             capture_field: RefCell::new(None),
             send_button: RefCell::new(None),
@@ -365,6 +314,16 @@ impl TodayTarget {
 
     fn any(&self) -> &AnyObject {
         self.as_ref()
+    }
+
+    /// `f` on this tab, for a button it holds.
+    fn action(&self, f: impl Fn(&TodayTarget) + 'static) -> impl Fn() + 'static {
+        let weak = Weak::from_retained(&self.retain());
+        move || {
+            if let Some(t) = weak.load() {
+                f(&t);
+            }
+        }
     }
 
     /// `selectedDate`.
@@ -389,12 +348,29 @@ impl TodayTarget {
         daily::shows_capture(self.shown_date(), crate::vault::now())
     }
 
-    fn record(&self, mtm: MainThreadMarker, view: &NSView, click: Click) {
-        let g = unsafe {
-            NSClickGestureRecognizer::initWithTarget_action(NSClickGestureRecognizer::alloc(mtm), Some(self.any()), Some(sel!(clicked:)))
-        };
-        view.addGestureRecognizer(&g);
-        self.ivars().clicks.borrow_mut().push((view.retain(), click));
+    /// The section header's click.
+    fn toggle_section(&self) {
+        let collapsed = !self.ivars().collapsed.get();
+        self.ivars().collapsed.set(collapsed);
+        UserDefaults::standard().set_bool(daily::COLLAPSED_KEY, collapsed);
+        self.folded();
+    }
+
+    /// `toggleHeading`.
+    fn toggle_heading(&self, id: &str) {
+        {
+            let mut e = self.ivars().expanded.borrow_mut();
+            if !e.remove(id) {
+                e.insert(id.to_string());
+            }
+        }
+        self.folded();
+    }
+
+    /// `openInFloatingWindow`.
+    fn open_in_window(&self) {
+        let Some(path) = daily::note_path(vault_path().as_deref(), self.shown_date()) else { return };
+        super::note::open_note(self.mtm(), daily::window_note(&path, daily::modification_date(&path)));
     }
 
     fn move_to(&self, offset: i64) {
@@ -408,6 +384,7 @@ impl TodayTarget {
     fn appeared(&self) {
         self.ivars().day_offset.set(0);
         self.ivars().expanded.borrow_mut().clear();
+        self.ivars().draft.borrow_mut().clear();
         if let Some(f) = self.ivars().capture_field.borrow().as_ref() {
             f.setStringValue(&NSString::from_str(""));
         }
@@ -415,6 +392,9 @@ impl TodayTarget {
         self.show_send();
         self.show_navigator();
         self.load(true);
+        if let Some(scroll) = self.ivars().scroll.borrow().as_ref() {
+            super::kit::scroll_to(scroll, 0.0);
+        }
     }
 
     /// `.task(id: date)`: the note read; when there is none, the note made
@@ -457,7 +437,7 @@ impl TodayTarget {
         let path = daily::note_path(vault_path().as_deref(), date);
         let text = field.stringValue().to_string();
         if daily::append(&FileNoteStore, path.as_deref(), &text, date, crate::vault::now()) {
-            field.setStringValue(&NSString::from_str(""));
+            empty_field(&field);
             self.show_send();
             self.load(false);
         }
@@ -487,20 +467,25 @@ impl TodayTarget {
         let k = scale();
         let row = row_stack(mtm, daily::BAR_SPACING);
         row.setAlignment(NSLayoutAttribute::FirstBaseline);
-        let chevron = secondary(0.5);
-        add(&row, &symbol_button(mtm, daily::PREVIOUS_SYMBOL, daily::CHEVRON_SIZE * k, semibold(), &chevron, self.any(), sel!(previousDay:)));
+        let chevron = |name: &str, label: &str, by: i64| {
+            let s = symbol_beside_text(mtm, name, daily::CHEVRON_SIZE * k, semibold(), &secondary(0.5));
+            s.stand(Stands::Center, None);
+            s.on_press(label, self.action(move |t| t.move_to(t.ivars().day_offset.get() + by)));
+            s
+        };
+        add(&row, &chevron(daily::PREVIOUS_SYMBOL, "Previous day", -1));
         let title = label(mtm, &daily::header_string(self.date()), &app_font(AppFont::Small, k), &primary(1.0));
         add(&row, &title);
-        add(&row, &symbol_button(mtm, daily::NEXT_SYMBOL, daily::CHEVRON_SIZE * k, semibold(), &chevron, self.any(), sel!(nextDay:)));
+        add(&row, &chevron(daily::NEXT_SYMBOL, "Next day", 1));
         let today = symbol_text_button(
             mtm,
             daily::TODAY_SYMBOL,
             daily::CHEVRON_SIZE * k,
+            daily::TODAY_BUTTON_SPACING,
             daily::TODAY_TEXT,
             &medium_caption(),
             &NSColor::systemBlueColor(),
-            self.any(),
-            sel!(backToToday:),
+            self.action(|t| t.move_to(0)),
         );
         today.setHidden(self.is_today());
         add(&row, &today);
@@ -512,10 +497,11 @@ impl TodayTarget {
 
     /// The section's header: the chevron, "DAILY NOTE", the line count, on
     /// the text background at 0.18; a click collapses or opens it.
-    fn section_header(&self, mtm: MainThreadMarker) -> Retained<NSBox> {
+    fn section_header(&self, mtm: MainThreadMarker) -> SectionHeader {
         let k = scale();
         let row = row_stack(mtm, daily::BAR_SPACING);
-        add(&row, &symbol_view(mtm, daily::section_chevron(self.ivars().collapsed.get()), daily::CHEVRON_SIZE * k, semibold(), &secondary(0.6)));
+        let chevron = symbol_view(mtm, daily::section_chevron(false), daily::CHEVRON_SIZE * k, semibold(), &secondary(0.6));
+        add(&row, &chevron);
         let title_font = super::markdown::family_font(AppFont::Caption.family(), AppFont::Caption.size(k), semibold());
         let title = label(mtm, "", &title_font, &secondary(0.75));
         title.setAttributedStringValue(&super::kit::natural_lines(&styled(
@@ -527,15 +513,25 @@ impl TodayTarget {
         )));
         add(&row, &title);
         add(&row, &spacer(mtm));
-        let content = self.ivars().content.borrow().clone();
-        add(&row, &label(mtm, &preview::summary(content.as_deref()), &code(daily::SUMMARY_SIZE * k, Weight::Regular), &secondary(0.55)));
-        let b = filled(mtm, &row, &NSColor::textBackgroundColor().faded(daily::HEADER_FILL_OPACITY), daily::BAR_PADDING);
-        self.record(mtm, &b, Click::Header);
-        b
+        let summary = label(mtm, "", &code(daily::SUMMARY_SIZE * k, Weight::Regular), &secondary(0.55));
+        add(&row, &summary);
+        let bar = filled(mtm, &row, &NSColor::textBackgroundColor().faded(daily::HEADER_FILL_OPACITY), daily::BAR_PADDING);
+        let press = button_row(mtm, 0.0, daily::SECTION_TITLE, self.action(|t| t.toggle_section()));
+        add(&press, &bar);
+        SectionHeader { view: as_view(&press), chevron, summary }
+    }
+
+    /// The header's chevron and line count as the state has them.
+    fn show_header(&self) {
+        let header = self.ivars().header.borrow();
+        let Some(h) = header.as_ref() else { return };
+        h.chevron.setImage(Some(&symbol(daily::section_chevron(self.ivars().collapsed.get()), daily::CHEVRON_SIZE * scale(), semibold())));
+        h.summary.setStringValue(&NSString::from_str(&preview::summary(self.ivars().content.borrow().as_deref())));
     }
 
     /// `captureField`: ⊕, the field (Return appends), the send button while
-    /// it is not empty; built once so a draft outlives a redraw.
+    /// it is not empty. Drawn once and left where it is by a redraw, so
+    /// that it keeps the keyboard.
     fn capture_row(&self, mtm: MainThreadMarker) -> Retained<NSView> {
         if let Some(v) = self.ivars().capture_row.borrow().as_ref() {
             return v.clone();
@@ -543,7 +539,7 @@ impl TodayTarget {
         let k = scale();
         let row = row_stack(mtm, daily::BAR_SPACING);
         add(&row, &symbol_view(mtm, daily::CAPTURE_SYMBOL, daily::CAPTURE_SYMBOL_SIZE * k, regular(), &secondary(0.6)));
-        let field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+        let field = NSTextField::textFieldWithString(&NSString::from_str(&self.ivars().draft.borrow()), mtm);
         field.setPlaceholderString(Some(&NSString::from_str(daily::CAPTURE_PLACEHOLDER)));
         field.setFont(Some(&app_font(AppFont::Small, k)));
         field.setBezeled(false);
@@ -562,7 +558,7 @@ impl TodayTarget {
         add(&row, &field);
         let send = symbol_button(mtm, daily::CAPTURE_SEND_SYMBOL, daily::CAPTURE_SEND_SIZE * k, regular(), &NSColor::controlAccentColor(), self.any(), sel!(capture:));
         super::hud_tip::hud_tip(mtm, &send, daily::CAPTURE_TIP);
-        send.setHidden(true);
+        send.setHidden(self.ivars().draft.borrow().is_empty());
         add(&row, &send);
         let b = filled(mtm, &row, &NSColor::textBackgroundColor().faded(daily::CAPTURE_FILL_OPACITY), daily::BAR_PADDING);
         let v = as_view(&b);
@@ -572,81 +568,123 @@ impl TodayTarget {
         v
     }
 
-    /// The section drawn again from the state.
+    /// The capture row out of the section, its text kept.
+    fn drop_capture(&self) {
+        if let Some(f) = self.ivars().capture_field.borrow_mut().take() {
+            *self.ivars().draft.borrow_mut() = f.stringValue().to_string();
+        }
+        *self.ivars().send_button.borrow_mut() = None;
+        *self.ivars().capture_row.borrow_mut() = None;
+    }
+
+    /// The section drawn again from the state: the header and the capture
+    /// row change where they are, and what is under them is made again.
     fn rebuild(&self) {
         let Some(mtm) = MainThreadMarker::new() else { return };
         let Some(section) = self.ivars().section.borrow().clone() else { return };
-        clear(&section);
-        self.ivars().clicks.borrow_mut().clear();
-        add(&section, &self.section_header(mtm));
-        if self.ivars().collapsed.get() {
-            return;
+        self.show_header();
+        let open = !self.ivars().collapsed.get();
+        let capture = open && self.shows_capture();
+        let mut placed: Vec<Placed> = vec![];
+        let mut stays: Vec<Retained<NSView>> = vec![];
+        if let Some(h) = self.ivars().header.borrow().as_ref() {
+            placed.push(Placed { key: "header".into(), view: h.view.clone() });
+            stays.push(h.view.clone());
         }
-        if self.shows_capture() {
-            add(&section, &self.capture_row(mtm));
+        if !capture {
+            self.drop_capture();
         }
-        let content = self.ivars().content.borrow().clone();
-        let sections = preview::sections(preview::rows(content.as_deref()));
-        if sections.is_empty() {
-            let k = scale();
-            let empty = label(mtm, daily::EMPTY_TEXT, &app_font(AppFont::Caption, k), &secondary(0.7));
-            add(&section, &padded(mtm, &empty, daily::BAR_PADDING.0, daily::EMPTY_TOP, 0.0));
-        } else {
-            add(&section, &self.rows_view(mtm, &sections));
-        }
-        add(&section, &self.open_button(mtm));
-    }
-
-    /// The structured preview: each heading, the rows under the open ones
-    /// indented 12, the preamble's rows as they are.
-    fn rows_view(&self, mtm: MainThreadMarker, sections: &[Section]) -> Retained<NSView> {
-        let v = stack(mtm, true, daily::ROW_SPACING);
-        v.setAlignment(NSLayoutAttribute::Width);
-        let expanded = self.ivars().expanded.borrow().clone();
-        for s in sections {
-            match &s.heading {
-                Some((text, level)) => {
-                    let open = expanded.contains(&s.id);
-                    add(&v, &self.heading_row(mtm, &s.id, text, *level, open, !s.rows.is_empty()));
-                    if open {
-                        let under = stack(mtm, true, daily::ROW_SPACING);
-                        under.setAlignment(NSLayoutAttribute::Width);
-                        under.setEdgeInsets(NSEdgeInsets { top: 0.0, left: daily::EXPANDED_INDENT, bottom: 0.0, right: 0.0 });
-                        for r in &s.rows {
-                            add(&under, &row_view(mtm, r, rows_width() - daily::EXPANDED_INDENT));
-                        }
-                        add(&v, &under);
-                    }
-                }
-                None => {
-                    for r in &s.rows {
-                        add(&v, &row_view(mtm, r, rows_width()));
-                    }
-                }
+        stays.extend(self.ivars().capture_row.borrow().clone());
+        for v in section.arrangedSubviews().to_vec() {
+            if !stays.iter().any(|s| std::ptr::eq(&**s, &*v)) {
+                section.removeArrangedSubview(&v);
+                v.removeFromSuperview();
             }
         }
-        padded(mtm, &v, daily::BAR_PADDING.0, daily::ROWS_TOP, 0.0)
+        if capture {
+            let row = self.capture_row(mtm);
+            if unsafe { row.superview() }.is_none() {
+                add(&section, &row);
+            }
+            placed.push(Placed { key: "capture".into(), view: row });
+        }
+        if open {
+            for (key, view) in self.note_views(mtm) {
+                add(&section, &view);
+                placed.push(Placed { key, view });
+            }
+        }
+        *self.ivars().placed.borrow_mut() = placed;
+    }
+
+    /// [`Self::rebuild`] in `withAnimation(.easeInOut(duration: 0.15))`.
+    fn folded(&self) {
+        let Some(section) = self.ivars().section.borrow().clone() else { return };
+        let before = standing(&section, &self.ivars().placed.borrow());
+        self.rebuild();
+        let after = self.ivars().placed.borrow().clone();
+        slide(self.mtm(), &section, before, &after, daily::FOLD_SECONDS);
+    }
+
+    /// The structured preview, or the text that there is no note, then
+    /// "Open in window": each view under the name it keeps. The rows under
+    /// an open heading are indented 12, the preamble's are not.
+    fn note_views(&self, mtm: MainThreadMarker) -> Vec<(String, Retained<NSView>)> {
+        let k = scale();
+        let side = daily::BAR_PADDING.0;
+        let content = self.ivars().content.borrow().clone();
+        let sections = preview::sections(preview::rows(content.as_deref()));
+        let mut out: Vec<(String, Retained<NSView>)> = vec![];
+        if sections.is_empty() {
+            let empty = label(mtm, daily::EMPTY_TEXT, &app_font(AppFont::Caption, k), &secondary(0.7));
+            out.push(("empty".into(), inset(mtm, &empty, side, daily::EMPTY_TOP)));
+        }
+        let mut place = |key: String, view: Retained<NSView>, left: f64| {
+            let top = if out.is_empty() { daily::ROWS_TOP } else { daily::ROW_SPACING };
+            out.push((key, inset(mtm, &view, left, top)));
+        };
+        let expanded = self.ivars().expanded.borrow().clone();
+        for s in &sections {
+            let (open, left) = match &s.heading {
+                Some((text, level)) => {
+                    let open = expanded.contains(&s.id);
+                    place(s.id.clone(), self.heading_row(mtm, &s.id, text, *level, open, !s.rows.is_empty()), side);
+                    (open, side + daily::EXPANDED_INDENT)
+                }
+                None => (true, side),
+            };
+            for (i, r) in s.rows.iter().enumerate().filter(|_| open) {
+                place(format!("{}:{i}", s.id), row_view(mtm, r), left);
+            }
+        }
+        out.push(("open".into(), self.open_button(mtm)));
+        out
     }
 
     /// A heading row: its chevron (hidden with nothing under it) and its
     /// text; a click opens or closes it when something is under it.
     fn heading_row(&self, mtm: MainThreadMarker, id: &str, text: &str, level: usize, open: bool, children: bool) -> Retained<NSView> {
         let k = scale();
-        let row = row_stack(mtm, daily::BAR_SPACING);
+        let shown = preview::prettified(text);
+        let row = if children {
+            let id = id.to_string();
+            button_row(mtm, daily::BAR_SPACING, &shown, self.action(move |t| t.toggle_heading(&id)))
+        } else {
+            row_stack(mtm, daily::BAR_SPACING)
+        };
         row.setAlignment(NSLayoutAttribute::FirstBaseline);
-        row.setEdgeInsets(NSEdgeInsets { top: daily::HEADING_TOP, left: 0.0, bottom: 0.0, right: 0.0 });
-        let chevron = symbol_view(mtm, preview::heading_chevron(open), daily::CHEVRON_SIZE * k, semibold(), &secondary(preview::chevron_opacity(children)));
-        pin_width(&chevron, daily::CHEVRON_WIDTH);
+        // Swift's `Spacer(minLength: 0)` after the text, and its spacing.
+        row.setEdgeInsets(NSEdgeInsets { top: daily::HEADING_TOP, left: 0.0, bottom: 0.0, right: daily::BAR_SPACING });
+        let chevron = symbol_beside_text(mtm, preview::heading_chevron(open), daily::CHEVRON_SIZE * k, semibold(), &secondary(preview::chevron_opacity(children)));
+        chevron.stand(Stands::Center, Some(daily::CHEVRON_WIDTH));
         add(&row, &chevron);
         let font = super::header::sans(preview::heading_size(level) * k, Weight::Semibold);
-        let s = inline_markdown(&preview::prettified(text), &font, &primary(1.0), LinkLook::Accent);
-        add(&row, &text_field(mtm, &s, rows_width() - daily::CHEVRON_WIDTH - daily::BAR_SPACING, None));
-        add(&row, &spacer_min(mtm, 0.0));
-        let v = as_view(&row);
-        if children {
-            self.record(mtm, &v, Click::Heading(id.to_string()));
-        }
-        v
+        let s = inline_markdown(&shown, &font, &primary(1.0), LinkLook::Accent);
+        let field = text_field(mtm, &s, None);
+        // The text of a button: a click on it is the button's.
+        field.setSelectable(false);
+        add(&row, &field);
+        as_view(&row)
     }
 
     /// `openButton`: "Open in window", in the accent color.
@@ -656,11 +694,11 @@ impl TodayTarget {
             mtm,
             daily::OPEN_SYMBOL,
             daily::OPEN_SYMBOL_SIZE * k,
+            daily::OPEN_BUTTON_SPACING,
             daily::OPEN_TEXT,
             &app_font(AppFont::Caption, k),
             &NSColor::controlAccentColor(),
-            self.any(),
-            sel!(openInWindow:),
+            self.action(|t| t.open_in_window()),
         );
         let v = stack(mtm, true, 0.0);
         v.setEdgeInsets(NSEdgeInsets { top: daily::OPEN_PADDING.0, left: daily::BAR_PADDING.0, bottom: daily::OPEN_PADDING.1, right: daily::BAR_PADDING.0 });
@@ -669,16 +707,25 @@ impl TodayTarget {
     }
 }
 
+/// The field emptied; the keyboard stays with it if it was there.
+pub(super) fn empty_field(field: &NSTextField) {
+    let typing = field.currentEditor().is_some();
+    field.setStringValue(&NSString::from_str(""));
+    if let (true, None, Some(window)) = (typing, field.currentEditor(), field.window()) {
+        window.makeFirstResponder(Some(field));
+    }
+}
+
 /// `.font(.caption.weight(.medium))` in the app's caption family.
 fn medium_caption() -> Retained<NSFont> {
     super::markdown::family_font(AppFont::Caption.family(), AppFont::Caption.size(scale()), unsafe { objc2_app_kit::NSFontWeightMedium })
 }
 
-/// `view` padded at the sides and the top.
-fn padded(mtm: MainThreadMarker, view: &NSView, side: f64, top: f64, bottom: f64) -> Retained<NSView> {
-    let s = stack(mtm, true, 0.0);
-    s.setAlignment(NSLayoutAttribute::Width);
-    s.setEdgeInsets(NSEdgeInsets { top, left: side, bottom, right: side });
+/// `view` with `top` above it, `left` before it and the section's side
+/// padding after it.
+fn inset(mtm: MainThreadMarker, view: &NSView, left: f64, top: f64) -> Retained<NSView> {
+    let s = wide_column(mtm, 0.0);
+    s.setEdgeInsets(NSEdgeInsets { top, left, bottom: 0.0, right: daily::BAR_PADDING.0 });
     add(&s, view);
     as_view(&s)
 }
@@ -686,37 +733,39 @@ fn padded(mtm: MainThreadMarker, view: &NSView, side: f64, top: f64, bottom: f64
 /// One preview row: a bullet (its checkbox or "•", indented by its level,
 /// dimmed and struck through when checked) or prose (2 points of line
 /// spacing).
-fn row_view(mtm: MainThreadMarker, r: &Row, width: f64) -> Retained<NSView> {
+fn row_view(mtm: MainThreadMarker, r: &Row) -> Retained<NSView> {
     let k = scale();
     let font = app_font(AppFont::Caption, k);
     match r {
         Row::Bullet { text, checked, indent } => {
             let row = row_stack(mtm, daily::BAR_SPACING);
             row.setAlignment(NSLayoutAttribute::FirstBaseline);
-            let lead = preview::bullet_indent(*indent);
-            row.setEdgeInsets(NSEdgeInsets { top: 0.0, left: lead, bottom: 0.0, right: 0.0 });
-            let marker: Retained<NSView> = match preview::bullet_symbol(*checked) {
-                Some(name) => as_view(&symbol_view(mtm, name, daily::CHECKBOX_SIZE * k, regular(), &secondary(0.6))),
-                None => as_view(&label(mtm, "•", &font, &secondary(0.6))),
-            };
-            let holder = stack(mtm, true, 0.0);
-            pin_width(&holder, daily::MARKER_WIDTH);
-            add(&holder, &marker);
-            add(&row, &holder);
+            row.setEdgeInsets(NSEdgeInsets { top: 0.0, left: preview::bullet_indent(*indent), bottom: 0.0, right: 0.0 });
+            match preview::bullet_symbol(*checked) {
+                Some(name) => {
+                    let marker = symbol_beside_text(mtm, name, daily::CHECKBOX_SIZE * k, regular(), &secondary(0.6));
+                    marker.stand(Stands::Leading, Some(daily::MARKER_WIDTH));
+                    add(&row, &marker);
+                }
+                None => {
+                    let marker = label(mtm, "•", &font, &secondary(0.6));
+                    pin_width(&marker, daily::MARKER_WIDTH);
+                    add(&row, &marker);
+                }
+            }
             let color = primary(preview::bullet_opacity(*checked));
             let s = inline_markdown(&preview::prettified(text), &font, &color, LinkLook::Accent);
             if *checked == Some(true) {
                 let all = objc2_foundation::NSRange::new(0, s.length());
                 unsafe { s.addAttribute_value_range(NSStrikethroughStyleAttributeName, &NSNumber::new_isize(1), all) };
             }
-            add(&row, &text_field(mtm, &s, width - lead - daily::MARKER_WIDTH - daily::BAR_SPACING, None));
-            add(&row, &spacer_min(mtm, 0.0));
+            add(&row, &text_field(mtm, &s, None));
             as_view(&row)
         }
         Row::Prose(text) => {
             let s = inline_markdown(&preview::prettified(text), &font, &primary(0.85), LinkLook::Accent);
             add_line_spacing(&s, daily::PROSE_LINE_SPACING);
-            as_view(&text_field(mtm, &s, width, None))
+            as_view(&text_field(mtm, &s, None))
         }
         // Headings are drawn by their section.
         Row::Heading { text, .. } => as_view(&label(mtm, text, &font, &primary(1.0))),
@@ -729,10 +778,14 @@ fn root(mtm: MainThreadMarker, target: &TodayTarget) -> Retained<NSView> {
     root.setAlignment(NSLayoutAttribute::Width);
     add(&root, &target.navigator(mtm));
     add(&root, &rule(mtm, TODAY_DIVIDER_OPACITY));
-    let section = stack(mtm, true, 0.0);
-    section.setAlignment(NSLayoutAttribute::Width);
+    let section = wide_column(mtm, 0.0);
+    let header = target.section_header(mtm);
+    add(&section, &header.view);
+    *target.ivars().header.borrow_mut() = Some(header);
     *target.ivars().section.borrow_mut() = Some(section.clone());
-    add(&root, &scrolling(mtm, &section));
+    let scroll = scrolling(mtm, &section);
+    add(&root, &scroll);
+    *target.ivars().scroll.borrow_mut() = Some(scroll);
     target.rebuild();
     as_view(&root)
 }
@@ -763,25 +816,12 @@ pub fn appeared() {
 }
 
 /// The panel's font scale changed: the tab built again at it, the
-/// capture's text kept (the field loses the keyboard focus).
+/// capture's text kept.
 pub(super) fn rescaled(mtm: MainThreadMarker) -> Option<Retained<NSView>> {
     with_today(|t| {
-        let text = t.ivars().capture_field.borrow().as_ref().map(|f| f.stringValue());
-        *t.ivars().capture_row.borrow_mut() = None;
-        let view = root(mtm, t);
-        // Built now when the section is collapsed, so the text is not lost.
-        t.capture_row(mtm);
-        if let (Some(text), Some(f)) = (text, t.ivars().capture_field.borrow().as_ref()) {
-            f.setStringValue(&text);
-        }
-        t.show_send();
-        view
+        t.drop_capture();
+        root(mtm, t)
     })
-}
-
-/// The panel's width changed: the rows' text wraps at the new width.
-pub(super) fn reflowed() {
-    with_today(|t| t.rebuild());
 }
 
 // MARK: - Selftest
@@ -803,11 +843,25 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     target.rebuild();
     let section = target.ivars().section.borrow().clone().expect("today section");
     out.push(format!(
-        "today daily note: views={} clicks={} text=\"{}\"",
+        "today daily note: views={} placed=[{}] text=\"{}\"",
         section.arrangedSubviews().count(),
-        target.ivars().clicks.borrow().len(),
+        target.ivars().placed.borrow().iter().map(|p| p.key.clone()).collect::<Vec<_>>().join(","),
         summary(&section)
     ));
+    // The capture field with the keyboard, in a window not shown: the section
+    // drawn again and the field emptied leave it there.
+    let window = super::shell::make_window(mtm, &crate::today::note::window_spec());
+    window.setContentView(Some(&view));
+    if let Some(field) = target.ivars().capture_field.borrow().clone() {
+        window.makeFirstResponder(Some(&field));
+        if let Some(e) = field.currentEditor() {
+            e.setString(&NSString::from_str("a made-up line"));
+        }
+        target.rebuild();
+        let (kept, text) = (field.currentEditor().is_some(), field.stringValue());
+        empty_field(&field);
+        out.push(format!("today capture: redrawn keyboard={kept} text=\"{text}\" emptied keyboard={} text=\"{}\"", field.currentEditor().is_some(), field.stringValue()));
+    }
     target.ivars().day_offset.set(-1);
     target.show_navigator();
     target.show(target.date(), None);
@@ -821,5 +875,6 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     target.ivars().collapsed.set(true);
     target.rebuild();
     out.push(format!("today collapsed: views={} text=\"{}\"", section.arrangedSubviews().count(), summary(&section)));
+    window.close();
     out
 }

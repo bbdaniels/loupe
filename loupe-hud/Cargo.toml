@@ -99,6 +99,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSPanel",
     "NSResponder",
     "NSRunningApplication",
+    # The text cell and the code block of ui/markdown.rs, and the ask box's
+    # scroller.
+    "NSActionCell",
+    "NSScroller",
+    "NSTextFieldCell",
     "NSScrollView",
     # The width of a tab number (ui/projects.rs).
     "NSStringDrawing",

@@ -69,6 +69,11 @@ pub const MARKER_WIDTH: f64 = 12.0;
 pub const CHEVRON_WIDTH: f64 = 10.0;
 pub const HEADING_TOP: f64 = 3.0;
 pub const PROSE_LINE_SPACING: f64 = 2.0;
+/// Between the symbol and the word of "today" and of "Open in window".
+pub const TODAY_BUTTON_SPACING: f64 = 3.0;
+pub const OPEN_BUTTON_SPACING: f64 = 4.0;
+/// `.easeInOut(duration: 0.15)`, the section's and a heading's fold.
+pub const FOLD_SECONDS: f64 = 0.15;
 /// The empty text: 6 above, 14 at the sides.
 pub const EMPTY_TOP: f64 = 6.0;
 /// "Open in window": 6 above, 10 below.

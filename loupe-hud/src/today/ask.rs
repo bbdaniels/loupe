@@ -115,6 +115,63 @@ pub fn last_changed(before: &[Entry], after: &[Entry]) -> bool {
     before.last() != after.last()
 }
 
+/// What of the exchanges drawn stays when the log changes: the first `gone`
+/// are taken away (the log drops its oldest), then of the rest the first
+/// `kept` are the same exchanges as now, by id, and any after them go too.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Redraw {
+    pub gone: usize,
+    pub kept: usize,
+}
+
+pub fn redraw(before: &[Entry], after: &[Entry]) -> Redraw {
+    let gone = match after.first() {
+        Some(first) => before.iter().position(|e| e.id == first.id).unwrap_or(before.len()),
+        None => before.len(),
+    };
+    let kept = before[gone..].iter().zip(after).take_while(|(a, b)| a.id == b.id).count();
+    Redraw { gone, kept }
+}
+
+/// `.lineLimit(2)` with `.truncationMode(.middle)`: the first line as it
+/// wraps, then the rest cut in its middle to fit one. `wide` measures a
+/// piece on one line.
+pub fn two_lines(text: &str, width: f64, wide: impl Fn(&str) -> f64) -> String {
+    let fits = |s: &str| wide(s) <= width;
+    if fits(text) || width <= 0.0 {
+        return text.to_string();
+    }
+    // The first line ends at the last space it reaches, or in its only word.
+    let mut end = 0;
+    for (i, _) in text.char_indices().filter(|(_, c)| *c == ' ') {
+        if !fits(&text[..i]) {
+            break;
+        }
+        end = i;
+    }
+    if end == 0 {
+        end = text.grapheme_indices(true).map(|(i, _)| i).take_while(|&i| fits(&text[..i])).last().unwrap_or(0);
+    }
+    let rest = text[end..].trim_start_matches(' ');
+    let rest = if fits(rest) {
+        rest.to_string()
+    } else {
+        let letters: Vec<&str> = rest.graphemes(true).collect();
+        let cut = |keep: usize| format!("{}…{}", letters[..keep.div_ceil(2)].concat(), letters[letters.len() - keep / 2..].concat());
+        let (mut low, mut high) = (0, letters.len());
+        while low + 1 < high {
+            let mid = (low + high) / 2;
+            if fits(&cut(mid)) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        cut(low)
+    };
+    format!("{}\n{rest}", &text[..end])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +245,26 @@ mod tests {
         assert!(last_changed(&a, &b));
         assert!(!last_changed(&a, &a.clone()));
         assert!(last_changed(&[], &a));
+    }
+
+    #[test]
+    fn an_exchange_keeps_its_row_while_it_is_in_the_log() {
+        let log = |ids: std::ops::Range<i64>| -> Vec<Entry> { ids.map(|id| Entry { id, ..entry(State::Reply, "") }).collect() };
+        assert_eq!(redraw(&log(1..4), &log(1..5)), Redraw { gone: 0, kept: 3 });
+        assert_eq!(redraw(&log(1..4), &log(2..5)), Redraw { gone: 1, kept: 2 });
+        assert_eq!(redraw(&log(1..4), &log(8..9)), Redraw { gone: 3, kept: 0 });
+        assert_eq!(redraw(&log(1..4), &log(1..2)), Redraw { gone: 0, kept: 1 });
+        assert_eq!(redraw(&log(1..4), &[]), Redraw { gone: 3, kept: 0 });
+        assert_eq!(redraw(&[], &log(1..3)), Redraw { gone: 0, kept: 0 });
+    }
+
+    #[test]
+    fn what_was_in_front_is_cut_in_the_middle_of_its_second_line() {
+        let wide = |s: &str| s.chars().count() as f64;
+        assert_eq!(two_lines("short", 10.0, wide), "short");
+        assert_eq!(two_lines("one two three four", 9.0, wide), "one two\nthre…four");
+        assert_eq!(two_lines("one two three", 9.0, wide), "one two\nthree");
+        assert_eq!(two_lines("abcdefghijklmnopqrstuvwxyz", 7.0, wide), "abcdefg\nhij…xyz");
+        assert_eq!(two_lines("anything", 0.0, wide), "anything");
     }
 }

@@ -255,8 +255,9 @@ define_class!(
                 .currentEvent()
                 .is_some_and(|e| matches!(e.r#type(), NSEventType::LeftMouseDown | NSEventType::LeftMouseUp));
             match hit {
-                // Not a button: the box takes the click.
-                Some(h) if click && !h.isKindOfClass(NSButton::class()) => {
+                // Neither a button nor the text's scroller: the box takes the
+                // click.
+                Some(h) if click && !h.isKindOfClass(NSButton::class()) && !h.isKindOfClass(objc2_app_kit::NSScroller::class()) => {
                     let me: &NSView = self;
                     Some(me.retain())
                 }
@@ -359,7 +360,9 @@ fn box_view(mtm: MainThreadMarker, target: &ShellTarget, phase: &Phase, scroll: 
         ));
         row.addArrangedSubview(&open);
     }
-    row.widthAnchor().constraintEqualToConstant(inner).setActive(true);
+    // The button pads its title 2 at each side, which SwiftUI's does not.
+    let pad = if t.shows_open_session { 2.0 } else { 0.0 };
+    row.widthAnchor().constraintEqualToConstant(inner + pad).setActive(true);
     column.addArrangedSubview(&row);
 
     let font = NSFont::systemFontOfSize(ask_box_view::TEXT_FONT_SIZE);

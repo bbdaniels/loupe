@@ -602,8 +602,6 @@ impl HeaderTarget {
         if self.ivars().active.get() == FixedTab::History {
             self.rebuild_sessions();
         }
-        super::today::reflowed();
-        super::ask::reflowed();
     }
 
     /// The tab strip again, after a tab was hidden or shown.
@@ -1895,6 +1893,8 @@ fn fill_usage_popover(mtm: MainThreadMarker, v: &NSStackView, s: &UsageSnapshot)
     let width = POPOVER_WIDTH - 2.0 * POPOVER_PADDING;
     let secondary = NSColor::secondaryLabelColor();
     let head = across(mtm, 8.0);
+    // The row as high as SwiftUI's; a text field's line is a point higher.
+    head.heightAnchor().constraintEqualToConstant(15.0).setActive(true);
     add(&head, &label(mtm, "Usage", &sans(13.0, Weight::Semibold), &NSColor::labelColor()));
     add(&head, &spacer(mtm));
     if s.is_loading {

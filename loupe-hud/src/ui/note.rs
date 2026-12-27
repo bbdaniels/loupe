@@ -8,9 +8,7 @@
 //! Where AppKit cannot draw what SwiftUI draws alike, the nearest AppKit is
 //! used and the difference named where it is made (listed as deferred in
 //! the slice's report): the `.segmented` picker is an NSSegmentedControl,
-//! `TextEditor` is a plain NSTextView, `.help` is AppKit's tool tip, and the
-//! preview is laid out at the window's opening width (SwiftUI follows the
-//! live width as the window is resized).
+//! `TextEditor` is a plain NSTextView, and `.help` is AppKit's tool tip.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -24,14 +22,14 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSApplication, NSColor, NSControlSize, NSFont, NSImage, NSLayoutAttribute, NSLayoutConstraintOrientation,
-    NSPanel, NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl,
+    NSPanel, NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSSegmentDistribution, NSSegmentSwitchTracking, NSSegmentedControl,
     NSStackView, NSTextDelegate, NSTextField, NSTextView, NSTextViewDelegate, NSView, NSWindowWillCloseNotification,
 };
 use objc2_foundation::{NSArray, NSEdgeInsets, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue, NSSize, NSString};
 
 use super::kit::Faded;
-use super::header::{add, clear, code, label, line, scrolling, sans, spacer, summary};
-use super::markdown::{obsidian_markdown_view, pin_size, pin_width, stack};
+use super::header::{add, clear, code, label, line, scrolling, sans, spacer, summary, HeaderRow};
+use super::markdown::{pin_size, pin_width, stack, wide_column, MarkdownView};
 use super::today::{as_view, regular, row_stack, rule, symbol, symbol_button, symbol_view, tip};
 use crate::header::scale::Weight;
 use crate::markdown::blocks::SystemImageEnv;
@@ -41,10 +39,6 @@ use crate::platform::workspace::AppKitWorkspace;
 use crate::terminal::Workspace;
 use crate::today::note::{self as plain, NoteModel};
 use crate::vault::access::{NoteFile, VaultSettings};
-
-/// The preview's width: the window's opening content width less its 12 at
-/// each side.
-const PREVIEW_WIDTH: f64 = 500.0 - 2.0 * plain::PREVIEW_PADDING.0;
 
 pub struct Ivars {
     note: NoteFile,
@@ -56,6 +50,8 @@ pub struct Ivars {
     error_row: RefCell<Option<Retained<NSStackView>>>,
     error: RefCell<Option<Retained<NSTextField>>>,
     text_view: RefCell<Option<Retained<NSTextView>>>,
+    /// The preview, while it is shown.
+    preview: RefCell<Option<MarkdownView>>,
     /// `autoSaveTask`: the autosave waiting for its second.
     autosave: RefCell<Option<RunLoopTimer>>,
     /// Whether the window is built for the selftest (no file is written).
@@ -127,6 +123,7 @@ impl NoteTarget {
             error_row: RefCell::new(None),
             error: RefCell::new(None),
             text_view: RefCell::new(None),
+            preview: RefCell::new(None),
             autosave: RefCell::new(None),
             offline: Cell::new(false),
             observer: RefCell::new(None),
@@ -164,24 +161,29 @@ impl NoteTarget {
     }
 
     /// The preview's checkbox: the markdown view wrote the file; the text
-    /// and the saved text both take it and the preview is drawn again.
+    /// and the saved text both take it, and the preview draws the blocks that
+    /// changed again where they are.
     fn checkbox_changed(&self, text: String) {
         self.ivars().model.borrow_mut().checkbox_changed(text);
         self.show_status();
         let weak = Weak::from_retained(&self.retain());
         // Drawn again after the click that changed it has returned.
         crate::platform::main_thread::post_local(self.mtm(), move || {
-            if let Some(t) = weak.load() {
-                t.show_body();
-            }
+            let Some(t) = weak.load() else { return };
+            let content = t.ivars().model.borrow().content.clone();
+            if let Some(p) = t.ivars().preview.borrow().as_ref() {
+                p.update(t.mtm(), &content, &SystemImageEnv { defaults: &UserDefaults::standard() });
+            };
         });
     }
 
     // MARK: Views
 
     /// The toolbar: the picker, the title, the status, the Obsidian button.
+    /// It is in the title bar's strip, and its empty space moves the window
+    /// and zooms it on a double click, as the panel's header row does.
     fn toolbar(&self, mtm: MainThreadMarker) -> Retained<NSStackView> {
-        let row = row_stack(mtm, plain::TOOLBAR_SPACING);
+        let row = HeaderRow::new(mtm, plain::TOOLBAR_SPACING);
         row.setEdgeInsets(NSEdgeInsets {
             top: plain::TOOLBAR_PADDING.1,
             left: plain::TOOLBAR_PADDING.0,
@@ -201,8 +203,16 @@ impl NoteTarget {
             )
         };
         picker.setSelectedSegment(if self.ivars().model.borrow().is_editing { 0 } else { 1 });
-        pin_width(&picker, plain::MODE_PICKER_WIDTH);
-        add(&row, &picker);
+        // SwiftUI draws the picker at the end of its frame, after the space of
+        // its empty label.
+        picker.setSegmentDistribution(NSSegmentDistribution::FillEqually);
+        pin_width(&picker, plain::MODE_PICKER_CONTROL_WIDTH);
+        let holder = row_stack(mtm, 0.0);
+        let side = (plain::MODE_PICKER_WIDTH - plain::MODE_PICKER_CONTROL_WIDTH - plain::MODE_PICKER_LEADING, plain::MODE_PICKER_LEADING);
+        holder.setEdgeInsets(NSEdgeInsets { top: 0.0, left: side.1, bottom: 0.0, right: side.0 });
+        pin_width(&holder, plain::MODE_PICKER_WIDTH);
+        add(&holder, &picker);
+        add(&row, &holder);
         add(&row, &line(mtm, &plain::window_title(&self.ivars().note.name), &sans(plain::TITLE_SIZE, Weight::Medium), &NSColor::labelColor()));
         add(&row, &spacer(mtm));
         let status = stack(mtm, false, 4.0);
@@ -262,6 +272,7 @@ impl NoteTarget {
         let mtm = self.mtm();
         clear(&body);
         *self.ivars().text_view.borrow_mut() = None;
+        *self.ivars().preview.borrow_mut() = None;
         let (editing, content) = {
             let m = self.ivars().model.borrow();
             (m.is_editing, m.content.clone())
@@ -281,6 +292,8 @@ impl NoteTarget {
         if let Some(tv) = scroll.documentView().and_then(|v| v.downcast::<NSTextView>().ok()) {
             tv.setRichText(false);
             tv.setAllowsUndo(true);
+            tv.setUsesFindBar(true);
+            tv.setIncrementalSearchingEnabled(true);
             tv.setDrawsBackground(false);
             tv.setFont(Some(&code(plain::EDITOR_FONT_SIZE, Weight::Regular)));
             tv.setTextColor(Some(&NSColor::labelColor()));
@@ -309,28 +322,36 @@ impl NoteTarget {
         let defaults = UserDefaults::standard();
         let env = SystemImageEnv { defaults: &defaults };
         let load_math = !self.ivars().offline.get();
-        let (blocks, _) = obsidian_markdown_view(mtm, content, &self.ivars().note.path, &env, on_change, 1.0, PREVIEW_WIDTH, load_math);
-        let padded = stack(mtm, true, 0.0);
+        let markdown = MarkdownView::new(mtm, content, &self.ivars().note.path, &env, on_change, 1.0, load_math);
+        let padded = wide_column(mtm, 0.0);
         padded.setEdgeInsets(NSEdgeInsets {
             top: plain::PREVIEW_PADDING.1,
             left: plain::PREVIEW_PADDING.0,
             bottom: plain::PREVIEW_PADDING.1,
             right: plain::PREVIEW_PADDING.0,
         });
-        add(&padded, &blocks);
+        add(&padded, &markdown.view);
+        *self.ivars().preview.borrow_mut() = Some(markdown);
         let scroll: Retained<NSScrollView> = scrolling(mtm, &padded);
         scroll.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Vertical);
         as_view(&scroll)
     }
 
-    /// The save error: the triangle and the text in red, `.caption`.
+    /// The save error: the triangle and the text in red, `.caption`, in
+    /// the middle, the text wrapping when it is long.
     fn error_row(&self, mtm: MainThreadMarker) -> Retained<NSStackView> {
         let row = row_stack(mtm, 8.0);
         row.setEdgeInsets(NSEdgeInsets { top: 0.0, left: plain::ERROR_PADDING.0, bottom: plain::ERROR_PADDING.1, right: plain::ERROR_PADDING.0 });
         let red = NSColor::systemRedColor();
+        add(&row, &spacer(mtm));
         add(&row, &symbol_view(mtm, plain::ERROR_SYMBOL, NSFont::systemFontSize(), regular(), &red));
         // `.caption`: the 10 point system font.
-        let text = label(mtm, "", &NSFont::systemFontOfSize(10.0), &red);
+        let text = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
+        text.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        text.setTextColor(Some(&red));
+        text.setSelectable(false);
+        text.setContentHuggingPriority_forOrientation(500.0, NSLayoutConstraintOrientation::Horizontal);
+        text.setContentCompressionResistancePriority_forOrientation(250.0, NSLayoutConstraintOrientation::Horizontal);
         add(&row, &text);
         add(&row, &spacer(mtm));
         *self.ivars().error.borrow_mut() = Some(text);
@@ -453,6 +474,17 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         panel.isVisible(),
         target.ivars().picker.borrow().as_ref().map(|p| p.selectedSegment()).unwrap_or(-1),
         text(&panel)
+    ));
+    // Its checkbox flipped: the same scroll view, the new text.
+    let scroll = target.ivars().body.borrow().as_ref().map(|b| b.arrangedSubviews().objectAtIndex(0));
+    target.checkbox_changed("# A made-up note\n\n- [x] a task\n".into());
+    if let Some(p) = target.ivars().preview.borrow().as_ref() {
+        p.update(mtm, &target.ivars().model.borrow().content, &SystemImageEnv { defaults: &UserDefaults::standard() });
+    }
+    out.push(format!(
+        "note checkbox: same_scroll_view={} status=\"{}\"",
+        target.ivars().body.borrow().as_ref().map(|b| b.arrangedSubviews().objectAtIndex(0)) == scroll,
+        summary(&target.ivars().status.borrow().clone().expect("status")),
     ));
     if let Some(p) = target.ivars().picker.borrow().clone() {
         p.setSelectedSegment(0);

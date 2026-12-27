@@ -159,10 +159,10 @@ impl MathBlockView {
 }
 
 /// MathBlockView for `expression`: the window background at 0.4, a
-/// hairline border of secondary at 0.15, corners of 6, the full `width`,
+/// hairline border of secondary at 0.15, corners of 6, as wide as its column,
 /// 44 points high until the page reports its height. `load_page` false
 /// builds it without loading the page (the selftest stays off the network).
-pub fn math_block(mtm: MainThreadMarker, expression: &str, scale: f64, width: f64, load_page: bool) -> Retained<MathBlockView> {
+pub fn math_block(mtm: MainThreadMarker, expression: &str, scale: f64, load_page: bool) -> Retained<MathBlockView> {
     let coordinator = Coordinator::new(mtm);
     let config = unsafe { WKWebViewConfiguration::new(mtm) };
     unsafe {
@@ -191,7 +191,6 @@ pub fn math_block(mtm: MainThreadMarker, expression: &str, scale: f64, width: f6
     view.setCornerRadius(katex::CORNER_RADIUS);
     view.setContentViewMargins(NSSize::new(0.0, 0.0));
     view.setContentView(Some(&web_view));
-    view.widthAnchor().constraintEqualToConstant(width).setActive(true);
     let height = view.heightAnchor().constraintEqualToConstant(katex::INITIAL_HEIGHT);
     height.setActive(true);
     *coordinator.ivars().height.borrow_mut() = Some(height);
@@ -212,7 +211,7 @@ pub fn math_block(mtm: MainThreadMarker, expression: &str, scale: f64, width: f6
 /// The selftest's line: built, never loaded.
 pub fn selftest_line(mtm: MainThreadMarker) -> String {
     let expression = "\\frac{a}{b}";
-    let view = math_block(mtm, expression, 1.0, 380.0, false);
+    let view = math_block(mtm, expression, 1.0, false);
     let scheme = scheme_of(&view);
     format!(
         "view markdown.math: {} webView={} height={:?} htmlBytes={} scheme={scheme:?} loaded=false",

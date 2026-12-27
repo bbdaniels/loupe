@@ -8,14 +8,14 @@
 //! accent color, the error's `.callout` font is the 12 point system font,
 //! and `.help` is AppKit's tool tip.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSButton, NSColor, NSControlSize, NSEvent, NSEventModifierFlags, NSFont,
     NSFontAttributeName, NSForegroundColorAttributeName, NSLayoutAttribute, NSLayoutConstraintOrientation,
@@ -109,6 +109,9 @@ define_class!(
 );
 
 pub struct Ivars {
+    /// This panel's number among those opened, which the paste's thread
+    /// brings back.
+    number: u64,
     file: String,
     model: RefCell<EditorModel>,
     panel: RefCell<Option<Retained<EditorPanel>>>,
@@ -178,6 +181,7 @@ define_class!(
 impl EditorTarget {
     fn new(mtm: MainThreadMarker, request: &EditRequest, text: String) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
+            number: OPENED.with(|n| n.replace(n.get() + 1)),
             file: request.file.clone(),
             model: RefCell::new(EditorModel::new(request, text)),
             panel: RefCell::new(None),
@@ -200,13 +204,21 @@ impl EditorTarget {
         let step = self.ivars().model.borrow_mut().begin_send();
         self.show_state();
         let SendStep::Paste { text, pane_id } = step else { return };
-        let file = self.ivars().file.clone();
+        let number = self.ivars().number;
+        SENDING.with(|s| s.borrow_mut().insert(number, self.retain()));
         std::thread::spawn(move || {
             let error = plain::paste(&SystemWezTerm::default(), &text, pane_id);
-            main_thread::post(Box::new(move || finished(&file, error)));
+            main_thread::post(Box::new(move || {
+                if let Some(t) = SENDING.with(|s| s.borrow_mut().remove(&number)) {
+                    t.finish(error);
+                }
+            }));
         });
     }
 
+    /// The paste's result, back on the main thread. As in Swift, whose
+    /// closure holds the model, Loupe comes forward (or the failure is
+    /// logged) though the panel was closed meanwhile.
     fn finish(&self, error: Option<String>) {
         let outcome = self.ivars().model.borrow_mut().finish_send(error);
         self.show_state();
@@ -233,21 +245,6 @@ impl EditorTarget {
         }
         if let Some(b) = self.ivars().send_button.borrow().as_ref() {
             b.setEnabled(!m.sending);
-        }
-    }
-}
-
-/// The paste's result, back on the main thread, for the panel still open on
-/// `file` (Swift's closure holds its model; a panel closed meanwhile is gone
-/// from the map, and nothing more is shown).
-fn finished(file: &str, error: Option<String>) {
-    let target = PANELS.with(|p| p.borrow().get(file).cloned());
-    match target {
-        Some(t) => t.finish(error),
-        None => {
-            if let Some(e) = error {
-                logger().log_public(Level::Error, &format!("Edit not sent: {e}"));
-            }
         }
     }
 }
@@ -400,6 +397,9 @@ fn build(mtm: MainThreadMarker, request: &EditRequest, text: String) -> Retained
 // MARK: - The manager
 
 thread_local! {
+    static OPENED: Cell<u64> = const { Cell::new(0) };
+    /// The panels whose text is being pasted, open or closed, by number.
+    static SENDING: RefCell<HashMap<u64, Retained<EditorTarget>>> = RefCell::new(HashMap::new());
     /// `panels`: the open panels, by the absolute path of the file each edits.
     static PANELS: RefCell<HashMap<String, Retained<EditorTarget>>> = RefCell::new(HashMap::new());
 }

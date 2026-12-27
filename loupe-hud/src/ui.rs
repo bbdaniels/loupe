@@ -33,6 +33,7 @@ use objc2_foundation::{
 use crate::lights::{self, DotColor, TabLight};
 
 mod ask;
+mod button;
 mod cover;
 mod dancing_text;
 mod editor;

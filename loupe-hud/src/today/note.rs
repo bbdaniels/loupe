@@ -20,6 +20,10 @@ pub const PREVIEW_SYMBOL: &str = "eye";
 pub const ERROR_SYMBOL: &str = "exclamationmark.triangle";
 /// The segmented control's width.
 pub const MODE_PICKER_WIDTH: f64 = 70.0;
+/// The control SwiftUI draws in that frame, and where it starts (measured on
+/// the Swift window, 2026-12-27).
+pub const MODE_PICKER_CONTROL_WIDTH: f64 = 61.0;
+pub const MODE_PICKER_LEADING: f64 = 8.5;
 /// The toolbar: 8 between items, 12 at the sides, 8 above and below.
 pub const TOOLBAR_SPACING: f64 = 8.0;
 pub const TOOLBAR_PADDING: (f64, f64) = (12.0, 8.0);

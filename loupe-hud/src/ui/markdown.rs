@@ -2,35 +2,28 @@
 //! built in AppKit by hand. Every decision, number and string comes from
 //! `crate::markdown`; this file only turns them into views.
 //!
-//! The views are built for one width and one scale, as the SwiftUI views
-//! are laid out for one proposal: a caller rebuilds them when either
-//! changes (SwiftUI reflows by itself; a visible difference only while a
-//! window is being resized, deferred).
+//! The views are as wide as the column they stand in, and wrap again as it
+//! changes ([`FlowText`]), as SwiftUI's do: nothing is built again when a
+//! window or the panel is resized, so a selection and the scroll stay.
 //!
-//! Known visible differences, all deferred:
-//! - Text selection: the labels are selectable NSTextFields, so a selection
-//!   stays within one block, where SwiftUI's `.textSelection(.enabled)` is
-//!   per `Text` too but draws its own highlight.
-//! - Links: AppKit may draw a link run in its link color with an underline
-//!   once the field is selected, where SwiftUI keeps the highlight
-//!   (HighlightedMarkdownText) or the accent color (headings, tables).
+//! Known visible differences:
+//! - Text selection: a selection stays within one block, as SwiftUI's
+//!   `.textSelection(.enabled)` does per `Text`, but draws AppKit's highlight.
 //! - `.code` runs use the system monospaced font at the run's size; SwiftUI
 //!   asks the custom font for a monospaced variant, which Fira Sans lacks,
 //!   and falls back the same way only on some systems.
-//! - `Color.secondary.opacity(x)` is the secondary label color with its
-//!   alpha set to x, not multiplied by x.
-//! - `Divider()` is an NSBox separator, a hair lighter than SwiftUI's.
 //! - A line limit truncates the last visible line with an ellipsis, as
 //!   SwiftUI does, but AppKit truncates at a word where SwiftUI may not.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2::{define_class, msg_send, AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAccessibility, NSBackgroundColorAttributeName, NSBox, NSBoxType, NSButton, NSColor,
+    NSAccessibility, NSActionCell, NSBackgroundColorAttributeName, NSBox, NSBoxType, NSCell, NSColor, NSCursor, NSCursorAttributeName, NSEvent,
+    NSEventPhase, NSLayoutConstraintOrientation, NSScrollElasticity, NSText, NSTextFieldCell, NSTextView,
     NSFont, NSFontAttributeName, NSFontDescriptor, NSFontDescriptorSymbolicTraits, NSFontFamilyAttribute,
     NSFontTraitsAttribute, NSFontWeight, NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular,
     NSFontWeightSemibold, NSFontWeightTrait, NSForegroundColorAttributeName, NSImage, NSImageScaling,
@@ -45,7 +38,8 @@ use objc2_foundation::{
     NSMutableAttributedString, NSNumber, NSObject, NSRange, NSSize, NSString,
 };
 
-use super::kit::Faded;
+use super::button::{symbol_on_baseline, Stands};
+use super::kit::{add, filled, padded, rule, Faded};
 use crate::markdown::blocks::{self, ImageEnv, ObsidianBlock};
 use crate::markdown::inline::{self, LinkLook, RunStyle};
 use crate::markdown::layout::{self, FontSpec, ImageLook, Tint, Weight};
@@ -217,31 +211,155 @@ fn add_strikethrough(s: &NSMutableAttributedString) {
     }
 }
 
-/// A selectable wrapping label for `s`, `width` wide at most, of at most
-/// `lines` lines when given.
-pub(super) fn text_field(mtm: MainThreadMarker, s: &NSAttributedString, width: f64, lines: Option<usize>) -> Retained<NSTextField> {
-    let field = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
-    field.setAttributedStringValue(&super::kit::natural_lines(s));
-    field.setSelectable(true);
-    // Lets a click on a link run open it.
-    field.setAllowsEditingTextAttributes(true);
-    field.setPreferredMaxLayoutWidth(width.max(1.0));
+define_class!(
+    // The cell of a text with links: once the text is clicked, its links
+    // keep the colors they are drawn in, where AppKit turns them blue and
+    // underlines them.
+    #[unsafe(super(NSTextFieldCell, NSActionCell, NSCell, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudFlowTextCell"]
+    struct FlowTextCell;
+
+    impl FlowTextCell {
+        #[unsafe(method_id(setUpFieldEditorAttributes:))]
+        fn set_up_field_editor(&self, editor: &NSText) -> Retained<NSText> {
+            let editor: Retained<NSText> = unsafe { msg_send![super(self), setUpFieldEditorAttributes: editor] };
+            if let Some(view) = editor.downcast_ref::<NSTextView>() {
+                let hand = NSCursor::pointingHandCursor();
+                let look = NSDictionary::from_slices(&[unsafe { NSCursorAttributeName }], &[AsRef::<AnyObject>::as_ref(&*hand)]);
+                unsafe { view.setLinkTextAttributes(Some(&look)) };
+            }
+            editor
+        }
+    }
+);
+
+/// A text made again for the width it is given.
+type Refit = Box<dyn Fn(f64) -> Retained<NSAttributedString>>;
+
+#[derive(Default)]
+pub(super) struct FlowIvars {
+    /// Whether the text wraps at the width it is laid out at, its container
+    /// setting that width; else at the width it was made for.
+    follows: Cell<bool>,
+    refit: RefCell<Option<Refit>>,
+}
+
+define_class!(
+    // A selectable text wrapping at the width it is laid out at, as a
+    // SwiftUI `Text` does. AppKit's wraps at `preferredMaxLayoutWidth`.
+    #[unsafe(super(NSTextField, objc2_app_kit::NSControl, NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudFlowText"]
+    #[ivars = FlowIvars]
+    pub(super) struct FlowText;
+
+    impl FlowText {
+        #[unsafe(method(cellClass))]
+        fn cell_class() -> Option<&'static AnyClass> {
+            Some(FlowTextCell::class())
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+            if self.ivars().follows.get() {
+                self.wrap_at(self.alignmentRectForFrame(self.frame()).size.width);
+            }
+        }
+    }
+);
+
+impl FlowText {
+    /// `width` wide at most until it is laid out.
+    fn new(mtm: MainThreadMarker, width: f64) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(FlowIvars::default());
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: objc2_foundation::NSRect::ZERO] };
+        this.setEditable(false);
+        this.setBezeled(false);
+        this.setBordered(false);
+        this.setDrawsBackground(false);
+        this.setSelectable(true);
+        // Keeps the runs' looks once selected, and lets a click on a link
+        // run open it.
+        this.setAllowsEditingTextAttributes(true);
+        this.setUsesSingleLineMode(false);
+        this.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
+        if let Some(cell) = this.cell() {
+            cell.setScrollable(false);
+            cell.setWraps(true);
+        }
+        this.setPreferredMaxLayoutWidth(width.max(1.0));
+        this
+    }
+
+    fn wrap_at(&self, width: f64) {
+        if width < 1.0 || (width - self.preferredMaxLayoutWidth()).abs() < 0.01 {
+            return;
+        }
+        if let Some(refit) = self.ivars().refit.borrow().as_ref() {
+            self.setAttributedStringValue(&refit(width));
+        }
+        self.setPreferredMaxLayoutWidth(width);
+        self.invalidateIntrinsicContentSize();
+    }
+}
+
+/// The width a flowing text is first measured at, before its container has
+/// one.
+const FIRST_WIDTH: f64 = 400.0;
+
+/// The height of a line of a selectable text in SwiftUI: its ascender and
+/// its descender, each rounded (28 points for a first heading of 24, whose
+/// sum is 28.8; measured 2026-12-27).
+fn line_height(font: &NSFont) -> Option<f64> {
+    super::kit::line_height(font).map(|_| font.ascender().round() + (-font.descender()).round())
+}
+
+/// A selectable text for `s` that wraps at the width its container gives it,
+/// of at most `lines` lines when given.
+pub(super) fn text_field(mtm: MainThreadMarker, s: &NSAttributedString, lines: Option<usize>) -> Retained<NSTextField> {
+    let field = FlowText::new(mtm, FIRST_WIDTH);
+    field.setAttributedStringValue(&super::kit::lines_held(s, line_height));
     if let Some(n) = lines {
         field.setMaximumNumberOfLines(n as isize);
         if let Some(cell) = field.cell() {
             cell.setTruncatesLastVisibleLine(true);
         }
     }
-    field
+    follow(&field);
+    Retained::into_super(field)
+}
+
+fn follow(field: &FlowText) {
+    field.ivars().follows.set(true);
+    // It takes what its row leaves, and never widens the row.
+    field.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+    field.setContentCompressionResistancePriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+}
+
+/// [`text_field`] of one font and color.
+pub(super) fn plain_text(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor) -> Retained<NSTextField> {
+    text_field(mtm, &super::kit::text_piece(text, color, font, None), None)
+}
+
+/// A text made again by `refit` for each width it is laid out at, not
+/// selectable.
+pub(super) fn refitted_text(mtm: MainThreadMarker, refit: impl Fn(f64) -> Retained<NSAttributedString> + 'static) -> Retained<NSTextField> {
+    let field = FlowText::new(mtm, FIRST_WIDTH);
+    field.setSelectable(false);
+    field.setAttributedStringValue(&refit(FIRST_WIDTH));
+    *field.ivars().refit.borrow_mut() = Some(Box::new(refit));
+    follow(&field);
+    Retained::into_super(field)
 }
 
 /// HighlightedMarkdownText: body text, highlighted links, 3 points of line
-/// spacing. The one drawing for the markdown blocks and for slice V3's info
-/// popover (`ui/header.rs`), which passes its own font and width.
-pub(super) fn highlighted_text(mtm: MainThreadMarker, md: &str, font: &NSFont, color: &NSColor, width: f64) -> Retained<NSTextField> {
+/// spacing.
+fn highlighted(md: &str, font: &NSFont, color: &NSColor) -> Retained<NSMutableAttributedString> {
     let s = inline_markdown(md, font, color, LinkLook::Highlight);
     add_line_spacing(&s, layout::LINE_SPACING);
-    text_field(mtm, &s, width, None)
+    s
 }
 
 // MARK: - Containers
@@ -286,12 +404,20 @@ pub(super) fn custom_box(mtm: MainThreadMarker, fill: Tint, border: Option<Tint>
     b
 }
 
-/// `content` in `b`, the box sized to it and held at that size.
-fn boxed(b: &NSBox, content: &NSView) {
-    content.setFrameSize(content.fittingSize());
-    b.setContentView(Some(content));
-    b.sizeToFit();
-    pin_size(b, b.frame().size);
+/// A column whose views are as wide as it.
+pub(super) fn wide_column(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
+    let s = stack(mtm, true, spacing);
+    s.setAlignment(NSLayoutAttribute::Width);
+    s
+}
+
+/// `.clipShape(RoundedRectangle(cornerRadius:))`.
+fn clip_corners(view: &NSView, radius: f64) {
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        layer.setCornerRadius(radius);
+        layer.setMasksToBounds(true);
+    }
 }
 
 /// `Divider()`, at `opacity`, `width` long.
@@ -316,41 +442,80 @@ pub(super) fn symbol_image(name: &str, point_size: Option<f64>) -> Option<Retain
 
 /// HeadingView: the heading in Fira Sans at its level's size and weight,
 /// links in the accent color, and a divider at 0.3 under levels 1 and 2.
-pub fn heading_view(mtm: MainThreadMarker, text: &str, level: usize, scale: f64, width: f64) -> Retained<NSStackView> {
-    let v = stack(mtm, true, layout::HEADING_SPACING);
+pub fn heading_view(mtm: MainThreadMarker, text: &str, level: usize, scale: f64) -> Retained<NSStackView> {
+    let v = wide_column(mtm, layout::HEADING_SPACING);
     let s = inline_markdown(text, &ns_font(layout::heading_font(level, scale)), &NSColor::labelColor(), LinkLook::Accent);
-    v.addArrangedSubview(&text_field(mtm, &s, width, None));
+    add(&v, &text_field(mtm, &s, None));
     if layout::heading_has_divider(level) {
-        v.addArrangedSubview(&divider(mtm, layout::HEADING_DIVIDER_OPACITY, width));
+        add(&v, &rule(mtm, layout::HEADING_DIVIDER_OPACITY));
     }
     v
 }
 
 /// BlockquoteView: a 3 point rounded bar, then the text italic and
 /// secondary, 10 points in.
-pub fn blockquote_view(mtm: MainThreadMarker, text: &str, scale: f64, width: f64) -> Retained<NSStackView> {
+pub fn blockquote_view(mtm: MainThreadMarker, text: &str, scale: f64) -> Retained<NSStackView> {
     let h = stack(mtm, false, layout::QUOTE_TEXT_INSET);
-    h.setAlignment(NSLayoutAttribute::Top);
+    h.setDistribution(NSStackViewDistribution::Fill);
     let bar = custom_box(mtm, layout::QUOTE_BAR, None, 0.0, layout::QUOTE_BAR_RADIUS);
-    bar.widthAnchor().constraintEqualToConstant(layout::QUOTE_BAR_WIDTH).setActive(true);
+    pin_width(&bar, layout::QUOTE_BAR_WIDTH);
     let font = with_traits(&ns_font(layout::body_font(scale)), false, true);
-    let field = highlighted_text(
-        mtm,
-        text,
-        &font,
-        &NSColor::secondaryLabelColor(),
-        width - layout::QUOTE_BAR_WIDTH - layout::QUOTE_TEXT_INSET,
-    );
-    h.addArrangedSubview(&bar);
-    h.addArrangedSubview(&field);
+    let field = text_field(mtm, &highlighted(text, &font, &NSColor::secondaryLabelColor()), None);
+    add(&h, &bar);
+    add(&h, &field);
     bar.heightAnchor().constraintEqualToAnchor(&field.heightAnchor()).setActive(true);
     h
+}
+
+#[derive(Default)]
+struct SidewaysIvars {
+    /// Whether the gesture under way scrolls down the page rather than
+    /// along the code, None before it has moved.
+    down: Cell<Option<bool>>,
+}
+
+define_class!(
+    // `ScrollView(.horizontal, showsIndicators: false)`: a scroll that runs
+    // up or down is the page's, where a plain scroll view would swallow it.
+    #[unsafe(super(NSScrollView, NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudSidewaysScrollView"]
+    #[ivars = SidewaysIvars]
+    struct SidewaysScroll;
+
+    impl SidewaysScroll {
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            // A gesture keeps the way it set out in; a wheel's click has no
+            // phase and is judged by itself.
+            let down = &self.ivars().down;
+            let wheel = event.phase().is_empty() && event.momentumPhase().is_empty();
+            if wheel || event.phase().intersects(NSEventPhase::Began | NSEventPhase::MayBegin) {
+                down.set(None);
+            }
+            let (x, y) = (event.scrollingDeltaX().abs(), event.scrollingDeltaY().abs());
+            if down.get().is_none() && (x, y) != (0.0, 0.0) {
+                down.set(Some(y >= x));
+            }
+            match (down.get().unwrap_or(true), unsafe { self.nextResponder() }) {
+                (true, Some(next)) => next.scrollWheel(event),
+                _ => unsafe { msg_send![super(self), scrollWheel: event] },
+            }
+        }
+    }
+);
+
+impl SidewaysScroll {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(SidewaysIvars::default());
+        unsafe { msg_send![super(this), initWithFrame: objc2_foundation::NSRect::ZERO] }
+    }
 }
 
 /// CodeBlockView: the code in the code font, unwrapped, 10 points of
 /// padding, scrolling sideways with no scroller, on the window background
 /// at 0.6 with a hairline border and corners of 6.
-pub fn code_view(mtm: MainThreadMarker, code: &str, scale: f64, width: f64) -> Retained<NSBox> {
+pub fn code_view(mtm: MainThreadMarker, code: &str, scale: f64) -> Retained<NSBox> {
     let field = NSTextField::labelWithString(&NSString::from_str(code), mtm);
     field.setFont(Some(&ns_font(layout::code_font(scale))));
     field.setTextColor(Some(&NSColor::labelColor()));
@@ -358,174 +523,103 @@ pub fn code_view(mtm: MainThreadMarker, code: &str, scale: f64, width: f64) -> R
     let pad = layout::CODE_PADDING;
     let doc = stack(mtm, false, 0.0);
     doc.setEdgeInsets(NSEdgeInsets { top: pad, left: pad, bottom: pad, right: pad });
-    doc.addArrangedSubview(&field);
-    let fit = doc.fittingSize();
-    doc.setFrameSize(NSSize::new(fit.width.max(width), fit.height));
+    add(&doc, &field);
+    doc.setHuggingPriority_forOrientation(751.0, NSLayoutConstraintOrientation::Vertical);
+    doc.setTranslatesAutoresizingMaskIntoConstraints(false);
 
-    let scroll = NSScrollView::new(mtm);
+    let scroll = SidewaysScroll::new(mtm);
     scroll.setHasHorizontalScroller(false);
     scroll.setHasVerticalScroller(false);
+    scroll.setVerticalScrollElasticity(NSScrollElasticity::None);
     scroll.setDrawsBackground(false);
+    scroll.setAutomaticallyAdjustsContentInsets(false);
     scroll.setDocumentView(Some(&doc));
-    scroll.setFrameSize(NSSize::new(width, fit.height));
+    let clip = scroll.contentView();
+    doc.leadingAnchor().constraintEqualToAnchor(&clip.leadingAnchor()).setActive(true);
+    doc.topAnchor().constraintEqualToAnchor(&clip.topAnchor()).setActive(true);
+    doc.widthAnchor().constraintGreaterThanOrEqualToAnchor(&clip.widthAnchor()).setActive(true);
+    scroll.heightAnchor().constraintEqualToAnchor(&doc.heightAnchor()).setActive(true);
 
     let b = custom_box(mtm, layout::CODE_BACKGROUND, Some(layout::CODE_BORDER), layout::BORDER_WIDTH, layout::CORNER_RADIUS);
-    b.setContentView(Some(&scroll));
-    b.setFrameSize(NSSize::new(width, fit.height));
-    pin_size(&b, NSSize::new(width, fit.height));
+    padded(&b, &scroll, 0.0, 0.0);
+    clip_corners(&b, layout::CORNER_RADIUS);
     b
 }
 
-fn table_row(mtm: MainThreadMarker, cells: &[String], font: &NSFont, lines: usize, padding: (f64, f64), fill: Tint, width: f64) -> Retained<NSBox> {
+fn table_row(mtm: MainThreadMarker, cells: &[String], font: &NSFont, lines: usize, padding: (f64, f64), fill: Tint) -> Retained<NSBox> {
     let row = stack(mtm, false, 0.0);
     row.setDistribution(NSStackViewDistribution::FillEqually);
-    row.setAlignment(NSLayoutAttribute::Top);
-    let cell_width = width / cells.len().max(1) as f64 - 2.0 * padding.0;
     for cell in cells {
         let s = inline_markdown(cell, font, &NSColor::labelColor(), LinkLook::Accent);
-        let field = text_field(mtm, &s, cell_width, Some(lines));
-        let pad = stack(mtm, false, 0.0);
+        let field = text_field(mtm, &s, Some(lines));
+        let pad = wide_column(mtm, 0.0);
         pad.setEdgeInsets(NSEdgeInsets { top: padding.1, left: padding.0, bottom: padding.1, right: padding.0 });
-        pad.addArrangedSubview(&field);
-        row.addArrangedSubview(&pad);
+        pad.setHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+        pad.setHuggingPriority_forOrientation(751.0, NSLayoutConstraintOrientation::Vertical);
+        add(&pad, &field);
+        add(&row, &pad);
     }
-    pin_width(&row, width);
-    let b = custom_box(mtm, fill, None, 0.0, 0.0);
-    boxed(&b, &row);
-    b
+    filled(mtm, &row, &tint(fill), (0.0, 0.0))
 }
 
 /// MarkdownTableView: a semibold header row on secondary at 0.12, body rows
 /// in the small font with every second row shaded, each cell an equal share
 /// of the width, all in a hairline border with corners of 6.
-pub fn table_view(mtm: MainThreadMarker, table: &ParsedTable, scale: f64, width: f64) -> Retained<NSBox> {
-    let column = stack(mtm, true, 0.0);
+pub fn table_view(mtm: MainThreadMarker, table: &ParsedTable, scale: f64) -> Retained<NSBox> {
+    let column = wide_column(mtm, 0.0);
     let header_font = ns_font(layout::body_semibold(scale));
-    column.addArrangedSubview(&table_row(
-        mtm,
-        &table.headers,
-        &header_font,
-        layout::HEADER_LINE_LIMIT,
-        layout::HEADER_PADDING,
-        layout::HEADER_BACKGROUND,
-        width,
-    ));
+    let header = table_row(mtm, &table.headers, &header_font, layout::HEADER_LINE_LIMIT, layout::HEADER_PADDING, layout::HEADER_BACKGROUND);
+    add(&column, &header);
     let cell_font = ns_font(layout::small_font(scale));
     for (i, row) in table.rows.iter().enumerate() {
-        column.addArrangedSubview(&table_row(
-            mtm,
-            row,
-            &cell_font,
-            layout::CELL_LINE_LIMIT,
-            layout::CELL_PADDING,
-            layout::row_background(i),
-            width,
-        ));
+        add(&column, &table_row(mtm, row, &cell_font, layout::CELL_LINE_LIMIT, layout::CELL_PADDING, layout::row_background(i)));
     }
     let b = custom_box(mtm, Tint::Clear, Some(layout::TABLE_BORDER), layout::BORDER_WIDTH, layout::CORNER_RADIUS);
-    boxed(&b, &column);
+    padded(&b, &column, 0.0, 0.0);
+    clip_corners(&b, layout::CORNER_RADIUS);
     b
 }
 
-/// What a checkbox's click needs: the note, its text when drawn, the item,
-/// and the caller's `onContentChanged`.
-pub struct CheckboxIvars {
+/// What the checkboxes of a note write through: the note, its text now, and
+/// the caller's `onContentChanged`.
+pub struct Checkboxes {
     file_path: String,
-    raw_content: String,
-    item: ObsidianListItem,
+    content: RefCell<String>,
     on_change: Rc<dyn Fn(String)>,
 }
 
-define_class!(
-    // A checkbox's target: flips the box in the note on disk.
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "LoupeHudCheckboxTarget"]
-    #[ivars = CheckboxIvars]
-    pub struct CheckboxTarget;
-
-    impl CheckboxTarget {
-        #[unsafe(method(toggle:))]
-        fn toggle(&self, _sender: Option<&AnyObject>) {
-            let i = self.ivars();
-            if let Some(new_content) = list::toggle_checkbox(&FileNoteWriter, &i.file_path, &i.raw_content, &i.item) {
-                (i.on_change)(new_content);
-            }
+impl Checkboxes {
+    /// `item`'s box flipped in the note on disk.
+    fn toggle(&self, item: &ObsidianListItem) {
+        let new = list::toggle_checkbox(&FileNoteWriter, &self.file_path, &self.content.borrow(), item);
+        if let Some(new) = new {
+            *self.content.borrow_mut() = new.clone();
+            (self.on_change)(new);
         }
-    }
-);
-
-impl CheckboxTarget {
-    fn new(mtm: MainThreadMarker, ivars: CheckboxIvars) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(ivars);
-        unsafe { msg_send![super(this), init] }
-    }
-}
-
-define_class!(
-    // ObsidianListBlockView: a vertical stack that keeps its checkboxes'
-    // targets alive (a button holds its target weakly).
-    #[unsafe(super(NSStackView, NSView, objc2_app_kit::NSResponder, NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "LoupeHudListBlockView"]
-    #[ivars = RefCell<Vec<Retained<CheckboxTarget>>>]
-    pub struct ListBlockView;
-);
-
-impl ListBlockView {
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(RefCell::new(Vec::new()));
-        unsafe { msg_send![super(this), initWithFrame: objc2_foundation::NSRect::ZERO] }
-    }
-
-    pub fn checkbox_count(&self) -> usize {
-        self.ivars().borrow().len()
     }
 }
 
 /// ObsidianListBlockView: one row per item, indented 16 points a level; a
-/// checkbox (a borderless symbol button, green when checked) or a marker
+/// checkbox (a symbol that is a button, green when checked) or a marker
 /// ("N." or "•", secondary) at least 14 wide and right aligned, 6 points
 /// before the text; a checked item struck through in secondary.
-pub fn list_view(
-    mtm: MainThreadMarker,
-    items: &[ObsidianListItem],
-    file_path: &str,
-    raw_content: &str,
-    on_change: Rc<dyn Fn(String)>,
-    scale: f64,
-    width: f64,
-) -> Retained<ListBlockView> {
-    let v = ListBlockView::new(mtm);
-    v.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
-    v.setAlignment(NSLayoutAttribute::Leading);
-    v.setSpacing(layout::LIST_SPACING);
+pub fn list_view(mtm: MainThreadMarker, items: &[ObsidianListItem], note: &Rc<Checkboxes>, scale: f64) -> Retained<NSStackView> {
+    let v = wide_column(mtm, layout::LIST_SPACING);
     let body = ns_font(layout::body_font(scale));
     for (index, item) in items.iter().enumerate() {
         let row = stack(mtm, false, layout::MARKER_SPACING);
         row.setAlignment(NSLayoutAttribute::FirstBaseline);
-        let indent = layout::list_indent(item.level);
-        row.setEdgeInsets(NSEdgeInsets { top: 0.0, left: indent, bottom: 0.0, right: 0.0 });
+        row.setDistribution(NSStackViewDistribution::Fill);
+        row.setEdgeInsets(NSEdgeInsets { top: 0.0, left: layout::list_indent(item.level), bottom: 0.0, right: 0.0 });
         let marker: Retained<NSView> = match item.check_state {
             Some(checked) => {
                 let (symbol, color) = layout::checkbox_symbol(checked);
-                let target = CheckboxTarget::new(
-                    mtm,
-                    CheckboxIvars {
-                        file_path: file_path.into(),
-                        raw_content: raw_content.into(),
-                        item: item.clone(),
-                        on_change: on_change.clone(),
-                    },
-                );
                 let image = symbol_image(symbol, Some(body.pointSize())).unwrap_or_else(NSImage::new);
-                let button = unsafe {
-                    NSButton::buttonWithImage_target_action(&image, Some(&target), Some(sel!(toggle:)), mtm)
-                };
-                button.setBordered(false);
-                button.setContentTintColor(Some(&tint(color)));
-                v.ivars().borrow_mut().push(target);
-                Retained::into_super(Retained::into_super(button))
+                let button = symbol_on_baseline(mtm, &image, body.pointSize(), unsafe { NSFontWeightRegular }, &tint(color));
+                let (note, item) = (note.clone(), item.clone());
+                button.stand(Stands::Trailing, None);
+                button.on_press(symbol, move || note.toggle(&item));
+                Retained::into_super(button)
             }
             None => {
                 let field = NSTextField::labelWithString(&NSString::from_str(&list::marker_text(items, index)), mtm);
@@ -535,16 +629,15 @@ pub fn list_view(
                 Retained::into_super(Retained::into_super(field))
             }
         };
+        marker.setContentHuggingPriority_forOrientation(751.0, NSLayoutConstraintOrientation::Horizontal);
         marker.widthAnchor().constraintGreaterThanOrEqualToConstant(layout::MARKER_MIN_WIDTH).setActive(true);
-        let text_width = width - indent - layout::MARKER_MIN_WIDTH - layout::MARKER_SPACING;
-        let s = inline_markdown(&item.text, &body, &NSColor::labelColor(), LinkLook::Highlight);
-        add_line_spacing(&s, layout::LINE_SPACING);
+        let s = highlighted(&item.text, &body, &NSColor::labelColor());
         if item.check_state == Some(true) {
             add_strikethrough(&s);
         }
-        row.addArrangedSubview(&marker);
-        row.addArrangedSubview(&text_field(mtm, &s, text_width, None));
-        v.addArrangedSubview(&row);
+        add(&row, &marker);
+        add(&row, &text_field(mtm, &s, None));
+        add(&v, &row);
     }
     v
 }
@@ -552,7 +645,7 @@ pub fn list_view(
 /// ObsidianImageView: a remote image is not fetched (the photo symbol and
 /// the alt text or URL); a local one is fit to the width with corners of 6;
 /// one that does not load shows a badge and the alt or "Image not found".
-pub fn image_view(mtm: MainThreadMarker, alt: &str, path: &str, width: f64) -> (Retained<NSView>, ImageLook) {
+pub fn image_view(mtm: MainThreadMarker, alt: &str, path: &str) -> (Retained<NSView>, ImageLook) {
     let loaded = if path.contains("://") {
         None
     } else {
@@ -564,14 +657,15 @@ pub fn image_view(mtm: MainThreadMarker, alt: &str, path: &str, width: f64) -> (
             let size = image.size();
             let iv = NSImageView::imageViewWithImage(&image, mtm);
             iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            iv.setWantsLayer(true);
-            if let Some(layer) = iv.layer() {
-                layer.setCornerRadius(layout::IMAGE_CORNER_RADIUS);
-                layer.setMasksToBounds(true);
-            }
+            clip_corners(&iv, layout::IMAGE_CORNER_RADIUS);
             iv.setAccessibilityLabel(Some(&NSString::from_str(accessibility_label)));
-            let height = if size.width > 0.0 { width * size.height / size.width } else { 0.0 };
-            pin_size(&iv, NSSize::new(width, height));
+            // As wide as the column, at its own shape.
+            for o in [NSLayoutConstraintOrientation::Horizontal, NSLayoutConstraintOrientation::Vertical] {
+                iv.setContentHuggingPriority_forOrientation(1.0, o);
+                iv.setContentCompressionResistancePriority_forOrientation(1.0, o);
+            }
+            let shape = if size.width > 0.0 { size.height / size.width } else { 0.0 };
+            iv.heightAnchor().constraintEqualToAnchor_multiplier(&iv.widthAnchor(), shape).setActive(true);
             Retained::into_super(Retained::into_super(iv))
         }
         (ImageLook::Remote { symbol, text }, _) | (ImageLook::Missing { symbol, text }, _) => {
@@ -579,12 +673,13 @@ pub fn image_view(mtm: MainThreadMarker, alt: &str, path: &str, width: f64) -> (
             if let Some(image) = symbol_image(symbol, None) {
                 let iv = NSImageView::imageViewWithImage(&image, mtm);
                 iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-                h.addArrangedSubview(&iv);
+                iv.setContentHuggingPriority_forOrientation(751.0, NSLayoutConstraintOrientation::Horizontal);
+                add(&h, &iv);
             }
-            let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-            field.setFont(Some(&NSFont::systemFontOfSize(layout::CAPTION_SYSTEM_SIZE)));
-            field.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            h.addArrangedSubview(&field);
+            h.setDistribution(NSStackViewDistribution::Fill);
+            let field = plain_text(mtm, text, &NSFont::systemFontOfSize(layout::CAPTION_SYSTEM_SIZE), &NSColor::secondaryLabelColor());
+            field.setSelectable(false);
+            add(&h, &field);
             Retained::into_super(h)
         }
         // `image_look` says Loaded only when an image loaded.
@@ -594,65 +689,97 @@ pub fn image_view(mtm: MainThreadMarker, alt: &str, path: &str, width: f64) -> (
 }
 
 /// One block's view, as ObsidianMarkdownView's `switch` builds it.
-#[allow(clippy::too_many_arguments)]
-fn block_view(
-    mtm: MainThreadMarker,
-    block: &ObsidianBlock,
-    content: &str,
-    file_path: &str,
-    on_change: &Rc<dyn Fn(String)>,
-    scale: f64,
-    width: f64,
-    load_math: bool,
-) -> Retained<NSView> {
+fn block_view(mtm: MainThreadMarker, block: &ObsidianBlock, note: &Rc<Checkboxes>, scale: f64, load_math: bool) -> Retained<NSView> {
     let body = ns_font(layout::body_font(scale));
     match block {
-        ObsidianBlock::Text(text) => Retained::into_super(Retained::into_super(highlighted_text(
-            mtm,
-            &inline::process_inline_for_obsidian(text),
-            &body,
-            &NSColor::labelColor(),
-            width,
-        ))),
-        ObsidianBlock::Table(table) => Retained::into_super(table_view(mtm, table, scale, width)),
-        ObsidianBlock::Code(code) => Retained::into_super(code_view(mtm, code, scale, width)),
-        ObsidianBlock::List(items) => {
-            Retained::into_super(Retained::into_super(list_view(mtm, items, file_path, content, on_change.clone(), scale, width)))
+        ObsidianBlock::Text(text) => {
+            let s = highlighted(&inline::process_inline_for_obsidian(text), &body, &NSColor::labelColor());
+            Retained::into_super(Retained::into_super(text_field(mtm, &s, None)))
         }
+        ObsidianBlock::Table(table) => Retained::into_super(table_view(mtm, table, scale)),
+        ObsidianBlock::Code(code) => Retained::into_super(code_view(mtm, code, scale)),
+        ObsidianBlock::List(items) => Retained::into_super(list_view(mtm, items, note, scale)),
         ObsidianBlock::Math(expr) => {
-            Retained::into_super(Retained::into_super(super::katex::math_block(mtm, expr, scale, width, load_math)))
+            Retained::into_super(Retained::into_super(super::katex::math_block(mtm, expr, scale, load_math)))
         }
         ObsidianBlock::Blockquote(text) => {
-            Retained::into_super(blockquote_view(mtm, &inline::process_inline_for_obsidian(text), scale, width))
+            Retained::into_super(blockquote_view(mtm, &inline::process_inline_for_obsidian(text), scale))
         }
-        ObsidianBlock::HorizontalRule => Retained::into_super(divider(mtm, layout::RULE_OPACITY, width)),
+        ObsidianBlock::HorizontalRule => Retained::into_super(rule(mtm, layout::RULE_OPACITY)),
         ObsidianBlock::Heading(text, level) => {
-            Retained::into_super(heading_view(mtm, &inline::process_inline_for_obsidian(text), *level, scale, width))
+            Retained::into_super(heading_view(mtm, &inline::process_inline_for_obsidian(text), *level, scale))
         }
-        ObsidianBlock::Image { alt, path } => image_view(mtm, alt, path, width).0,
+        ObsidianBlock::Image { alt, path } => image_view(mtm, alt, path).0,
     }
 }
 
-/// ObsidianMarkdownView: the note's blocks, 8 points apart. `on_change`
-/// gets the note's new text after a checkbox is flipped. `load_math` false
-/// builds the math views without loading KaTeX from its CDN (the selftest).
-#[allow(clippy::too_many_arguments)]
-pub fn obsidian_markdown_view(
-    mtm: MainThreadMarker,
-    content: &str,
-    file_path: &str,
-    env: &dyn ImageEnv,
-    on_change: Rc<dyn Fn(String)>,
+/// ObsidianMarkdownView: the note's blocks, 8 points apart, as wide as the
+/// view they stand in.
+pub struct MarkdownView {
+    pub view: Retained<NSStackView>,
+    /// Each block and the column of one that holds its view, so that the view
+    /// can be replaced where it stands.
+    blocks: RefCell<Vec<(ObsidianBlock, Retained<NSStackView>)>>,
+    note: Rc<Checkboxes>,
     scale: f64,
-    width: f64,
     load_math: bool,
-) -> (Retained<NSStackView>, Vec<ObsidianBlock>) {
-    let v = stack(mtm, true, layout::BLOCK_SPACING);
-    let parsed = blocks::parse_blocks(content, file_path, env);
-    for block in &parsed {
-        v.addArrangedSubview(&block_view(mtm, block, content, file_path, &on_change, scale, width, load_math));
+}
+
+impl MarkdownView {
+    /// `on_change` gets the note's new text after a checkbox is flipped.
+    /// `load_math` false builds the math views without loading KaTeX from its
+    /// CDN (the selftest).
+    pub fn new(
+        mtm: MainThreadMarker,
+        content: &str,
+        file_path: &str,
+        env: &dyn ImageEnv,
+        on_change: Rc<dyn Fn(String)>,
+        scale: f64,
+        load_math: bool,
+    ) -> Self {
+        let this = MarkdownView {
+            view: wide_column(mtm, layout::BLOCK_SPACING),
+            blocks: RefCell::new(vec![]),
+            note: Rc::new(Checkboxes { file_path: file_path.into(), content: RefCell::new(String::new()), on_change }),
+            scale,
+            load_math,
+        };
+        this.update(mtm, content, env);
+        this
     }
-    (v, parsed)
+
+    /// The note's text now: only the blocks that differ are drawn again, so
+    /// the rest keep their place, their selection and their loaded math, as
+    /// SwiftUI's do.
+    pub fn update(&self, mtm: MainThreadMarker, content: &str, env: &dyn ImageEnv) {
+        *self.note.content.borrow_mut() = content.to_string();
+        let new = blocks::parse_blocks(content, &self.note.file_path, env);
+        let mut old = self.blocks.borrow_mut();
+        let shared = new.len().min(old.len());
+        for (_, holder) in old.drain(shared..) {
+            self.view.removeArrangedSubview(&holder);
+            holder.removeFromSuperview();
+        }
+        for (i, block) in new.into_iter().enumerate() {
+            let holder = match old.get(i) {
+                Some((same, _)) if *same == block => continue,
+                Some((_, holder)) => holder.clone(),
+                None => {
+                    let holder = wide_column(mtm, 0.0);
+                    add(&self.view, &holder);
+                    holder
+                }
+            };
+            super::header::clear(&holder);
+            add(&holder, &block_view(mtm, &block, &self.note, self.scale, self.load_math));
+            if i < old.len() {
+                old[i].0 = block;
+            } else {
+                old.push((block, holder));
+            }
+        }
+    }
 }
 
 // MARK: - Selftest
@@ -706,7 +833,7 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     }
     lines.push(format!("view markdown.inline: text={:?} runs={runs}", s.string().to_string()));
 
-    let h = heading_view(mtm, "Title with [[a link]]", 1, 1.0, width);
+    let h = heading_view(mtm, "Title with [[a link]]", 1, 1.0);
     let views = h.arrangedSubviews();
     lines.push(format!(
         "view markdown.heading: {} text={:?} divider={}",
@@ -715,7 +842,7 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         views.count() == 2
     ));
 
-    let q = blockquote_view(mtm, "a quoted *line*", 1.0, width);
+    let q = blockquote_view(mtm, "a quoted *line*", 1.0);
     lines.push(format!(
         "view markdown.blockquote: {} text={:?} parts={}",
         class_name(&q),
@@ -723,20 +850,26 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         q.arrangedSubviews().count()
     ));
 
-    let c = code_view(mtm, "let x = 1;\nprint(x)", 1.0, width);
-    lines.push(format!("view markdown.code: {} size={}x{}", class_name(&c), c.frame().size.width, c.frame().size.height));
+    let laid_out = |v: &NSView| {
+        pin_width(v, width);
+        v.layoutSubtreeIfNeeded();
+        v.fittingSize()
+    };
+    let c = code_view(mtm, "let x = 1;\nprint(x)", 1.0);
+    let size = laid_out(&c);
+    lines.push(format!("view markdown.code: {} size={}x{}", class_name(&c), size.width, size.height));
 
     let table = ParsedTable {
         headers: vec!["Name".into(), "Value".into()],
         rows: vec![vec!["a".into(), "1".into()], vec!["b".into(), "2".into()]],
     };
-    let t = table_view(mtm, &table, 1.0, width);
+    let t = table_view(mtm, &table, 1.0);
     lines.push(format!(
         "view markdown.table: {} headers={} rows={} height={}",
         class_name(&t),
         table.headers.len(),
         table.rows.len(),
-        t.frame().size.height
+        laid_out(&t).height
     ));
 
     let items: Vec<ObsidianListItem> = ["1. one", "2. two", "  - [ ] open", "  - [x] done", "- plain"]
@@ -744,15 +877,34 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         .enumerate()
         .map(|(n, l)| list::parse_list_item(l, n))
         .collect();
-    let l = list_view(mtm, &items, "/nonexistent/note.md", "", Rc::new(|_| {}), 1.0, width);
+    let note = Rc::new(Checkboxes { file_path: "/nonexistent/note.md".into(), content: RefCell::new(String::new()), on_change: Rc::new(|_| {}) });
+    let l = list_view(mtm, &items, &note, 1.0);
     let markers: Vec<String> = (0..items.len()).filter(|&i| items[i].check_state.is_none()).map(|i| list::marker_text(&items, i)).collect();
     lines.push(format!(
         "view markdown.list: {} rows={} checkboxes={} markers={:?}",
         class_name(&l),
         l.arrangedSubviews().count(),
-        l.checkbox_count(),
+        items.len() - markers.len(),
         markers
     ));
+
+    // A long text wraps again at each width its column is given.
+    let long = plain_text(mtm, &"some words to wrap ".repeat(20), &ns_font(layout::body_font(1.0)), &NSColor::labelColor());
+    let column = wide_column(mtm, 0.0);
+    add(&column, &long);
+    let w = column.widthAnchor().constraintEqualToConstant(width);
+    w.setActive(true);
+    let heights: Vec<f64> = [width, 2.0 * width, width]
+        .iter()
+        .map(|&at| {
+            w.setConstant(at);
+            for _ in 0..3 {
+                column.layoutSubtreeIfNeeded();
+            }
+            column.fittingSize().height
+        })
+        .collect();
+    lines.push(format!("view markdown.reflow: heights={heights:?} text_width={}", long.frame().size.width));
 
     let dir = std::env::temp_dir().join(format!("loupe-hud-selftest-{}", std::process::id()));
     let png = dir.join("pixel.png");
@@ -763,7 +915,7 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         ("loaded", "a pixel", png.to_string_lossy().into_owned()),
         ("missing", "", dir.join("absent.png").to_string_lossy().into_owned()),
     ] {
-        let (v, look) = image_view(mtm, alt, &path, width);
+        let (v, look) = image_view(mtm, alt, &path);
         lines.push(format!("view markdown.image.{name}: {} look={look:?}", class_name(&v)));
     }
 
@@ -774,11 +926,17 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
         "# Note\n\nSome *text* and [[Other]] with $x^2$.\n\n> quoted\n\n```\ncode\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n- [ ] task\n\n$$\n\\frac{{a}}{{b}}\n$$\n\n***\n\n![[{}]]\n",
         png.to_string_lossy()
     );
-    let (v, parsed) =
-        obsidian_markdown_view(mtm, &note, &dir.join("note.md").to_string_lossy(), &NoVaults, Rc::new(|_| {}), 1.0, width, false);
-    let kinds: Vec<&str> = parsed.iter().map(|b| b.kind()).collect();
-    let classes: Vec<String> = v.arrangedSubviews().iter().map(|s| class_name(&s)).collect();
+    let path = dir.join("note.md").to_string_lossy().into_owned();
+    let m = MarkdownView::new(mtm, &note, &path, &NoVaults, Rc::new(|_| {}), 1.0, false);
+    let shown = || -> Vec<Retained<NSView>> { m.view.arrangedSubviews().iter().map(|h| h.downcast::<NSStackView>().expect("a holder").arrangedSubviews().objectAtIndex(0)).collect() };
+    let before = shown();
+    let kinds: Vec<&str> = m.blocks.borrow().iter().map(|(b, _)| b.kind()).collect();
+    let classes: Vec<String> = before.iter().map(|s| class_name(s)).collect();
     lines.push(format!("view markdown.note: blocks={kinds:?} views={classes:?}"));
+    m.update(mtm, &note.replace("- [ ] task", "- [x] task"), &NoVaults);
+    let after = shown();
+    let redrawn: Vec<&str> = kinds.iter().zip(before.iter().zip(&after)).filter(|(_, (a, b))| !std::ptr::eq(&***a, &***b)).map(|(k, _)| *k).collect();
+    lines.push(format!("view markdown.checkbox: redrawn={redrawn:?}"));
     let _ = std::fs::remove_dir_all(&dir);
     lines
 }
