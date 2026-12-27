@@ -25,7 +25,7 @@ use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAppearance, NSBox, NSClipView, NSColor, NSColorSpace, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSLayoutAttribute,
+    NSAppearance, NSBox, NSClipView, NSColor, NSColorSpace, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSButton, NSImageView, NSLayoutAttribute,
     NSLayoutConstraintOrientation, NSLineBreakMode, NSLineBreakStrategy, NSMutableParagraphStyle, NSParagraphStyle, NSParagraphStyleAttributeName, NSScrollView, NSStackView, NSStackViewDistribution, NSTextField,
     NSEventMask, NSEventType, NSUserInterfaceLayoutOrientation, NSView, NSWindowOrderingMode,
 };
@@ -197,6 +197,10 @@ const VERTICAL: NSLayoutConstraintOrientation = NSLayoutConstraintOrientation::V
 /// scroll view of 1 under it, which take the slack.
 const ROW_HUGGING: f32 = 500.0;
 
+/// Over the stack's own centering, and no more than a wish: the insets and
+/// the row's height come first.
+const MIDDLE: f32 = 999.0;
+
 /// A flexible empty view (SwiftUI's `Spacer()`).
 pub(super) fn spacer(mtm: MainThreadMarker) -> Retained<NSView> {
     let this: Retained<Spacer> = unsafe { msg_send![Spacer::alloc(mtm), initWithFrame: NSRect::ZERO] };
@@ -247,6 +251,14 @@ pub(super) fn add(stack: &NSStackView, view: &NSView) {
     } else {
         view.topAnchor().constraintGreaterThanOrEqualToAnchor_constant(&stack.topAnchor(), insets.top).setActive(true);
         view.bottomAnchor().constraintLessThanOrEqualToAnchor_constant(&stack.bottomAnchor(), -insets.bottom).setActive(true);
+        // A row centers its views in its whole height, SwiftUI's padded
+        // `HStack` between the insets.
+        let below = (insets.top - insets.bottom) / 2.0 + symbol_sinks(view);
+        if below != 0.0 && stack.alignment() == NSLayoutAttribute::CenterY {
+            let middle = view.centerYAnchor().constraintEqualToAnchor_constant(&stack.centerYAnchor(), below);
+            middle.setPriority(MIDDLE);
+            middle.setActive(true);
+        }
     }
     if fills_its_width(stack) {
         stack.setDistribution(NSStackViewDistribution::Fill);
@@ -258,6 +270,23 @@ pub(super) fn add(stack: &NSStackView, view: &NSView) {
             }
         }
     }
+}
+
+// MARK: - Symbols
+
+/// How far below a row's middle AppKit's own centering must put the symbol in
+/// `view` for it to stand where SwiftUI has it, centered by its whole height:
+/// AppKit centers a symbol by its alignment rectangle, which leaves out a
+/// badge or an arrow's tip, so it stood up to a point higher.
+fn symbol_sinks(view: &NSView) -> f64 {
+    let image = match view.downcast_ref::<NSImageView>() {
+        Some(v) => v.image(),
+        None => view.downcast_ref::<NSButton>().and_then(|b| b.image()),
+    };
+    image.map_or(0.0, |i| {
+        let r = i.alignmentRect();
+        i.size().height / 2.0 - (r.origin.y + r.size.height / 2.0)
+    })
 }
 
 // MARK: - Boxes

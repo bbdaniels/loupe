@@ -58,6 +58,9 @@ use crate::vault::service::VaultProjectService;
 /// Turns of the main queue between a change and its picture: the panel's
 /// scale, a tab's scroll to its end and a redraw are each posted there.
 const SETTLE: Duration = Duration::from_millis(150);
+/// Between the editor's text and its spelling marks, which AppKit draws a
+/// moment after it.
+const SPELLING: Duration = Duration::from_millis(1500);
 /// The longest passage of the note the inline editor is drawn with.
 const PASSAGE_LENGTH: usize = 600;
 /// How far back the note window looks for a daily note.
@@ -294,6 +297,7 @@ impl Services {
                 let note = latest_daily_note().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
                 let (_target, v) = super::editor::content_to_draw(mtm, passage(&note, PASSAGE_LENGTH))
                     .ok_or("the editor has no content")?;
+                pump_until(SPELLING, || false);
                 in_its_window(&v, &plain, appearance)
             }
             View::AskBox => {
