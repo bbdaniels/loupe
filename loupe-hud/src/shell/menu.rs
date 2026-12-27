@@ -20,6 +20,10 @@ use crate::vault::service::VaultProjectService;
 use crate::vault::tree::{session_menu, LiveSessionLine, SessionMenuEntry};
 use std::collections::HashMap;
 
+/// The one shortcut that works in every app, kept where Ben looks (Ben,
+/// 2026-12-26: "I totally forgot that I could do global").
+pub const TALK_ANYWHERE: &str = "Talk to Claude anywhere: hold right ⌥ with right ⌘";
+
 /// What a click on an item does. The index is into the list the menu was
 /// built from (the item's `tag` in Swift).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,7 +117,10 @@ pub struct Inputs<'a> {
 
 /// The whole menu, top to bottom.
 pub fn build(i: &Inputs) -> Vec<Entry> {
-    let mut m = vec![Entry::Item(Item::plain("New Claude Session", "n", Action::NewClaudeSession))];
+    let mut m = vec![
+        Entry::Item(Item::plain("New Claude Session", "n", Action::NewClaudeSession)),
+        Entry::Item(Item::header(TALK_ANYWHERE)),
+    ];
     open_sessions(&mut m, i.sessions);
     process_sections(&mut m, i.report, i.now);
     m.push(Entry::Separator);
@@ -477,6 +484,7 @@ mod tests {
             titles(&m),
             [
                 "New Claude Session",
+                "Talk to Claude anywhere: hold right ⌥ with right ⌘",
                 "---",
                 "Open Sessions",
                 "General",
@@ -493,16 +501,17 @@ mod tests {
         );
         let it = items(&m);
         assert_eq!((it[0].key, it[0].action), ("n", Some(Action::NewClaudeSession)));
-        assert!(!it[1].enabled && it[1].action.is_none());
-        assert_eq!(it[2].two_line, Some(TwoLine::new("General", "fix the build · iMac", false)));
-        assert_eq!(it[3].two_line.as_ref().unwrap().dim, true);
-        assert_eq!(it[3].action, Some(Action::OpenListedSession(1)));
-        let job = it[5];
+        assert!(!it[1].enabled && it[1].action.is_none(), "the hold's line is only read");
+        assert!(!it[2].enabled && it[2].action.is_none());
+        assert_eq!(it[3].two_line, Some(TwoLine::new("General", "fix the build · iMac", false)));
+        assert_eq!(it[4].two_line.as_ref().unwrap().dim, true);
+        assert_eq!(it[4].action, Some(Action::OpenListedSession(1)));
+        let job = it[6];
         assert_eq!(job.action, Some(Action::AttachBackgroundJob(0)));
         assert!(job.tooltip.as_ref().unwrap().ends_with(
             "\nClick to open it in a tab of its project's window; closing the tab only detaches."
         ));
-        assert_eq!(it[6].key, "c");
+        assert_eq!(it[7].key, "c");
         let footer = it.last().unwrap();
         assert!(!footer.enabled && footer.action.is_none());
     }
@@ -514,7 +523,8 @@ mod tests {
         let hiding = Hiding::default();
         let m = build(&Inputs { sessions: &[], report: &report, now: NOW, is_covered: true, hiding: &hiding });
         let t = titles(&m);
-        assert_eq!(&t[..4], ["New Claude Session", "---", "Uncover Screen", "Hide Other Menu Bar Items"]);
+        assert_eq!(&t[..5], ["New Claude Session", TALK_ANYWHERE, "---", "Uncover Screen", "Hide Other Menu Bar Items"]);
+        assert_eq!(super::super::status_items::GEM_TOOLTIP, format!("LoupeHUD\n{TALK_ANYWHERE}"));
         assert!(!t.iter().any(|s| s == "Open Sessions" || s == "Background Jobs" || s.starts_with("Orphans")));
     }
 

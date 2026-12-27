@@ -5,7 +5,7 @@
 use crate::system::hotkeys::Shortcut;
 use crate::system::menu_bar_hiding::REVEAL_FOR;
 
-pub const GEM_TOOLTIP: &str = "LoupeHUD";
+pub const GEM_TOOLTIP: &str = "LoupeHUD\nTalk to Claude anywhere: hold right ⌥ with right ⌘";
 pub const CHEVRON_AUTOSAVE_NAME: &str = "LoupeChevron";
 pub const MENU_BAR_LOG_CATEGORY: &str = "MenuBar";
 /// The chevron's symbol, 11 points, semibold, a template
