@@ -422,7 +422,14 @@ impl crate::TermWindow {
                         ElementContent::Children(mut kids) => {
                             if self.config.show_close_tab_button_in_tabs {
                                 if self.config.tab_close_button_at_title_start && !kids.is_empty() {
-                                    let first = kids.remove(0);
+                                    let mut first = kids.remove(0);
+                                    // The mark is drawn larger than the
+                                    // name; its box keeps the bar's height.
+                                    if self.config.tab_title_start_font_scale != 1.0 {
+                                        if let Ok(font) = self.fonts.title_start_font() {
+                                            first.font = font;
+                                        }
+                                    }
                                     let text = kids.first().map(|k| k.colors.text.clone());
                                     kids.insert(
                                         0,

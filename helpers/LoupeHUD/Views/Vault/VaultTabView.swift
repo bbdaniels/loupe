@@ -71,9 +71,19 @@ struct VaultTabView: View {
                     let general = generalSessions
                     let lost = lostTreesByFolder
                     let generalLost = lost[""] ?? []
-                    if (!general.isEmpty || !generalLost.isEmpty) && searchText.isEmpty {
-                        GeneralRowView(lines: LiveSessionLine.lines(general, now: Date()),
-                                       lostTrees: generalLost,
+                    let generalLines = LiveSessionLine.lines(general, now: Date())
+                    let showGeneral = (!general.isEmpty || !generalLost.isEmpty) && searchText.isEmpty
+                    // Tab numbers read 1, 2, 3 down the panel (Ben,
+                    // 2026-12-26), so General stands after the last family
+                    // whose first tab comes before its own; at the top when
+                    // there is none, or when that family's section is shut.
+                    let generalAfter: URL? = sections.first.flatMap { top in
+                        collapsedSections.contains(top.title) ? nil : ProjectTree.lastBefore(
+                            generalLines.compactMap(\.tabNumber).min(), in: top.nodes,
+                            tab: { $0.firstTab { firstTabs[$0] } })?.id
+                    }
+                    if showGeneral && generalAfter == nil {
+                        GeneralRowView(lines: generalLines, lostTrees: generalLost,
                                        sessions: { generalSessions })
                     }
                     if sections.isEmpty {
@@ -128,6 +138,10 @@ struct VaultTabView: View {
                                             lostTrees: lost[child.name] ?? [],
                                             badgeSessionsProvider: { liveSessions(forFolders: [child.name]) }
                                         )
+                                    }
+                                    if showGeneral && node.id == generalAfter {
+                                        GeneralRowView(lines: generalLines, lostTrees: generalLost,
+                                                       sessions: { generalSessions })
                                     }
                                 }
                             }
@@ -306,6 +320,9 @@ struct VaultTabView: View {
         let startOfMonth = cal.date(byAdding: .day, value: -30, to: startOfToday)!
 
         func rank(_ n: ProjectTree.Node) -> Int {
+            // A family with a session in a tab is open now: it stands in the
+            // first section, so the tab numbers read down the panel unbroken.
+            if n.firstTab({ firstTabs[$0] }) != nil { return 0 }
             let d = n.recency(effectiveUpdated)
             if d >= startOfToday { return 0 }
             if d >= startOfWeek { return 1 }

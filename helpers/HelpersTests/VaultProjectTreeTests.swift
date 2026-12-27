@@ -55,6 +55,16 @@ final class VaultProjectTreeTests: XCTestCase {
                        ["Personal", "Cayda", "Mumbai"])
     }
 
+    func testARowOutsideTheListStandsAfterTheLastEarlierTab() {
+        // 0 stands for a row with no tab.
+        let rows = [1, 3, 6, 0]
+        let tab: (Int) -> Int? = { $0 == 0 ? nil : $0 }
+        XCTAssertEqual(ProjectTree.lastBefore(4, in: rows, tab: tab), 3)
+        XCTAssertEqual(ProjectTree.lastBefore(9, in: rows, tab: tab), 6)
+        XCTAssertNil(ProjectTree.lastBefore(1, in: rows, tab: tab))
+        XCTAssertNil(ProjectTree.lastBefore(nil, in: rows, tab: tab))
+    }
+
     // MARK: Frontmatter
 
     func testParentIsReadFromTasksFrontmatter() {

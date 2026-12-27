@@ -511,6 +511,13 @@ pub struct Config {
     #[dynamic(default)]
     pub tab_close_button_at_title_start: bool,
 
+    /// Fancy tab bar only, with `tab_close_button_at_title_start`: the
+    /// first run of the tab title is drawn in the title font at this many
+    /// times its size, so a status mark can be larger than the name beside
+    /// it. The tab bar's height does not change.
+    #[dynamic(default = "default_one_point_oh_f64")]
+    pub tab_title_start_font_scale: f64,
+
     /// macOS: hold fn (Globe) on its own to dictate, in any app, with
     /// Anthropic's speech to text, the service of Claude Code's /voice,
     /// signed in with Claude Code's login. Words are typed as they are

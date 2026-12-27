@@ -716,6 +716,14 @@ enum ProjectTree {
         return roots.map { Node(project: $0, children: childrenOf[$0.name] ?? []) }
     }
 
+    /// The last of `items` (already in tab order) whose tab number comes
+    /// before `tab`: the row a tabbed row outside the list stands after. Nil
+    /// when `tab` is nil or nothing comes before it.
+    static func lastBefore<T>(_ tab: Int?, in items: [T], tab of: (T) -> Int?) -> T? {
+        guard let tab else { return nil }
+        return items.last { item in of(item).map { $0 < tab } ?? false }
+    }
+
     /// `items` with those in a tab first, in the tab bar's order, then the
     /// rest in the order given: the one rule that puts sessions, children
     /// and families in the order of their tab numbers (Ben, 2026-12-26:
