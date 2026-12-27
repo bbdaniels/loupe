@@ -93,7 +93,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         if let button = statusItem?.button {
             button.image = gemIcons.normal
-            button.toolTip = "LoupeHUD"
+            button.toolTip = "LoupeHUD\nTalk to Claude anywhere: hold right ⌥ with right ⌘"
             button.action = #selector(statusItemClicked(_:))
             button.target = self
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -192,6 +192,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(withTitle: "New Claude Session", action: #selector(newClaudeSession), keyEquivalent: "n")
             .target = self
+
+        // The one shortcut that works in every app, kept where Ben looks
+        // (2026-12-26: "I totally forgot that I could do global").
+        menu.addItem(Self.header("Talk to Claude anywhere: hold right ⌥ with right ⌘"))
 
         addSessionSection(to: menu)
         addProcessSections(to: menu)
