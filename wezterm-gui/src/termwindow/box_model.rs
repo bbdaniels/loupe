@@ -249,6 +249,9 @@ pub struct Element {
     pub max_width: Option<Dimension>,
     pub min_width: Option<Dimension>,
     pub min_height: Option<Dimension>,
+    /// A text element narrower than its `min_width` centers its text in
+    /// that width; without this the text stands at the left of it.
+    pub center_text: bool,
 }
 
 impl Element {
@@ -273,7 +276,13 @@ impl Element {
             max_width: None,
             min_width: None,
             min_height: None,
+            center_text: false,
         }
+    }
+
+    pub fn center_text(mut self, center: bool) -> Self {
+        self.center_text = center;
+        self
     }
 
     pub fn with_line(font: &Rc<LoadedFont>, line: &Line, palette: &ColorPalette) -> Self {
@@ -518,7 +527,19 @@ struct Rects {
 
 impl Element {
     fn compute_rects(&self, context: &LayoutContext, content_rect: RectF) -> Rects {
-        let padding = self.padding.to_pixels(context);
+        self.compute_rects_padded(context, content_rect, 0.)
+    }
+
+    /// `extra` pixels of padding are added on the left and on the right.
+    fn compute_rects_padded(
+        &self,
+        context: &LayoutContext,
+        content_rect: RectF,
+        extra: f32,
+    ) -> Rects {
+        let mut padding = self.padding.to_pixels(context);
+        padding.left += extra;
+        padding.right += extra;
         let margin = self.margin.to_pixels(context);
         let border = self.border.to_pixels(context);
 
@@ -681,14 +702,21 @@ impl super::TermWindow {
                     }
                 }
 
+                // Centered text keeps its own width, and the rest of the
+                // minimum width is shared between its two sides.
+                let (content_width, slack) = if element.center_text {
+                    (pixel_width, ((min_width - pixel_width) / 2.).max(0.))
+                } else {
+                    (pixel_width.max(min_width), 0.)
+                };
                 let content_rect = euclid::rect(
                     0.,
                     0.,
-                    pixel_width.max(min_width),
+                    content_width,
                     context.height.pixel_cell.max(min_height),
                 );
 
-                let rects = element.compute_rects(context, content_rect);
+                let rects = element.compute_rects_padded(context, content_rect, slack);
 
                 Ok(ComputedElement {
                     item_type: element.item_type.clone(),

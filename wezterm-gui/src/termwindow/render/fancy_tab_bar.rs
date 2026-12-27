@@ -637,8 +637,11 @@ fn collect_tab_rects(element: &ComputedElement, out: &mut Vec<RectF>) {
 
 /// With `tab_title_start_bubble`, the first run of the tab title is drawn
 /// as a capsule in its own background color, as tall as the text line and
-/// round for a single character, set off from the tab's edge and the name.
-/// A run with no background color of its own is left as it is.
+/// a circle for a single character, set off from the tab's edge and the
+/// name. Its width is at least its height, with the text centered in it:
+/// the four corners are each half the height square, so a narrower box
+/// would overlap them into a pointed shape. A run with no background color
+/// of its own is left as it is.
 fn title_start_bubble(first: Element, metrics: &RenderMetrics) -> Element {
     let fill = match &first.colors.bg {
         InheritableColor::Color(c) => *c,
@@ -648,7 +651,7 @@ fn title_start_bubble(first: Element, metrics: &RenderMetrics) -> Element {
     let h = metrics.cell_size.height as f32;
     let w = metrics.cell_size.width as f32;
     let r = Dimension::Pixels(h / 2.);
-    let pad = Dimension::Pixels(((h - w) / 2.).max(0.));
+    let pad = h * 0.22;
     let zero = Dimension::Pixels(0.);
     let corner = |poly| SizedPoly {
         poly,
@@ -663,11 +666,13 @@ fn title_start_bubble(first: Element, metrics: &RenderMetrics) -> Element {
     first
         .colors(colors)
         .padding(BoxDimension {
-            left: pad,
-            right: pad,
+            left: Dimension::Pixels(pad),
+            right: Dimension::Pixels(pad),
             top: zero,
             bottom: zero,
         })
+        .min_width(Some(Dimension::Pixels(h - 2. * pad)))
+        .center_text(true)
         .margin(BoxDimension {
             left: Dimension::Pixels(w * 0.6),
             right: Dimension::Pixels(w * 0.7),
