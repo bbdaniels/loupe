@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{define_class, AllocAnyThread, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityButtonRole, NSBackingStoreType, NSBox, NSButton, NSColor, NSControlTextEditingDelegate,
     NSFont, NSFontWeight, NSFontWeightBold, NSFontWeightRegular, NSFontWeightSemibold,
@@ -47,7 +47,7 @@ use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSEvent, NSMenuDidBeginTrackingNotification,
     NSMenuDidEndTrackingNotification, NSStrikethroughStyleAttributeName, NSTextFieldBezelStyle,
     NSTextField, NSTextFieldDelegate, NSTrackingArea,
-    NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
+    NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSAttributedString, NSEdgeInsets, NSNotification, NSNotificationCenter, NSNumber, NSObject,
@@ -399,7 +399,8 @@ struct Tables {
     lines: Vec<(SessionLineModel, usize)>,
     placed: Vec<Placed>,
     clicks: Vec<(Retained<NSView>, Click)>,
-    /// Each tracking area, the view it tracks and the look it changes.
+    /// Each tracking area, the view it lies on (`kit::hover_area`) and the
+    /// look it changes.
     hovers: Vec<(Retained<NSTrackingArea>, Retained<NSView>, Hover)>,
 }
 
@@ -1013,9 +1014,7 @@ impl ProjectsTarget {
         let tracked: Vec<(Retained<NSView>, Hover)> =
             self.ivars().tables.borrow().hovers.iter().map(|(_, v, h)| (v.clone(), h.clone())).collect();
         for (view, h) in tracked {
-            let p = view.convertPoint_fromView(in_window, None);
-            let r = view.visibleRect();
-            if model::under_pointer((r.origin.x, r.origin.y), (r.size.width, r.size.height), (p.x, p.y), view.isFlipped()) {
+            if super::kit::pointer_on(&view, in_window) {
                 apply_hover(&h, true);
             }
         }
@@ -1051,20 +1050,8 @@ impl ProjectsTarget {
     /// `onHover`: a tracking area over `view`, its bounds as laid out, live
     /// while the panel is not key (the HUD rarely is).
     fn track(&self, view: &NSView, h: Hover) {
-        let options = NSTrackingAreaOptions::MouseEnteredAndExited
-            | NSTrackingAreaOptions::ActiveAlways
-            | NSTrackingAreaOptions::InVisibleRect;
-        let area = unsafe {
-            NSTrackingArea::initWithRect_options_owner_userInfo(
-                NSTrackingArea::alloc(),
-                NSRect::ZERO,
-                options,
-                Some(self.any()),
-                None,
-            )
-        };
-        view.addTrackingArea(&area);
-        self.ivars().tables.borrow_mut().hovers.push((area, view.retain(), h));
+        let (area, pad) = super::kit::hover_area(self.mtm(), view, self.any());
+        self.ivars().tables.borrow_mut().hovers.push((area, pad, h));
     }
 
     fn hover_event(&self, event: &NSEvent, inside: bool) {
@@ -1941,6 +1928,24 @@ pub fn selftest_lines(mtm: MainThreadMarker) -> Vec<String> {
     out
 }
 
+/// Which lights a pointer turns into a ×: on a light, its own alone; on
+/// the line beside it, none. `plain` counts the lights whose own visible
+/// rect, which a tracking area on the view would follow, reaches past them.
+fn pointer_line(target: &ProjectsTarget) -> String {
+    let t = target.ivars().tables.borrow();
+    let pads: Vec<&Retained<NSView>> = t.hovers.iter().filter(|(_, _, h)| matches!(h, Hover::Stop { .. })).map(|(_, p, _)| p).collect();
+    let lit = |at: NSPoint| pads.iter().filter(|p| super::kit::pointer_on(p, at)).count();
+    let (mut own, mut beside, mut plain) = (0, 0, 0);
+    for p in &pads {
+        let b = p.bounds();
+        let at = |x: f64| p.convertPoint_toView(NSPoint::new(x, b.size.height / 2.0), None);
+        own += usize::from(lit(at(b.size.width / 2.0)) == 1);
+        beside += lit(at(b.size.width + 40.0));
+        plain += usize::from(unsafe { p.superview() }.is_some_and(|v| v.visibleRect().size.width > v.bounds().size.width + 1.0));
+    }
+    format!("projects pointer: lights={} own={own} beside={beside} plain={plain}", pads.len())
+}
+
 /// The list in a window that is never shown: a section folded with its
 /// animation leaves the rows that stay where a plain redraw puts them, and
 /// a rebuilt tab keeps its scroll, its search and the typing in it.
@@ -1973,6 +1978,7 @@ fn fold_lines(mtm: MainThreadMarker, target: &ProjectsTarget, m: &TabModel) -> V
 
     target.rebuild(m);
     view.layoutSubtreeIfNeeded();
+    out.push(pointer_line(target));
     let field = target.ivars().search_field.borrow().clone().expect("the field");
     field.setStringValue(&NSString::from_str("alpha"));
     window.makeFirstResponder(Some(&field));

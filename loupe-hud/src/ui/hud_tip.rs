@@ -28,10 +28,9 @@ use std::cell::{Cell, RefCell};
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
-use objc2::{define_class, AllocAnyThread, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSAutoresizingMaskOptions, NSBox, NSEvent, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowOrderingMode,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSAutoresizingMaskOptions, NSBox, NSEvent, NSView, NSWindow, NSWindowOrderingMode,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect};
 use objc2_quartz_core::{kCAMediaTimingFunctionEaseInEaseOut, CAMediaTimingFunction};
@@ -43,6 +42,8 @@ use crate::system::panel::Rect;
 pub struct OwnerIvars {
     tip: RefCell<HoverTip>,
     view: Weak<NSView>,
+    /// What its pointer area lies on ([`super::kit::hover_area`]).
+    pad: RefCell<Option<Weak<NSView>>>,
     /// Not yet settled after it was made.
     fresh: Cell<bool>,
     /// The window it was in when it last armed.
@@ -77,6 +78,7 @@ impl TipOwner {
         let this = Self::alloc(mtm).set_ivars(OwnerIvars {
             tip: RefCell::new(HoverTip::new(text)),
             view: Weak::from(view),
+            pad: RefCell::new(None),
             fresh: Cell::new(true),
             armed_in: RefCell::new(None),
         });
@@ -163,13 +165,9 @@ thread_local! {
 /// tracking area does not keep its owner).
 pub fn hud_tip(mtm: MainThreadMarker, view: &NSView, text: &str) {
     let owner = TipOwner::new(mtm, text, view);
-    let options =
-        NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways | NSTrackingAreaOptions::InVisibleRect;
     let any: &AnyObject = owner.as_ref();
-    let area = unsafe {
-        NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), NSRect::ZERO, options, Some(any), None)
-    };
-    view.addTrackingArea(&area);
+    let (_, pad) = super::kit::hover_area(mtm, view, any);
+    *owner.ivars().pad.borrow_mut() = Some(Weak::from(&*pad));
     // Owners of views gone are kept until the settle, which reads whether
     // they were armed.
     OWNERS.with(|o| o.borrow_mut().push(owner));
@@ -209,9 +207,8 @@ fn settle(mtm: MainThreadMarker) {
         if let Some(c) = window.contentView() {
             c.layoutSubtreeIfNeeded();
         }
-        let p = view.convertPoint_fromView(window.convertPointFromScreen(pointer), None);
-        let r = view.visibleRect();
-        let on = crate::projects::model::under_pointer((r.origin.x, r.origin.y), (r.size.width, r.size.height), (p.x, p.y), view.isFlipped());
+        let Some(pad) = owner.ivars().pad.borrow().as_ref().and_then(|p| p.load()) else { continue };
+        let on = super::kit::pointer_on(&pad, window.convertPointFromScreen(pointer));
         let here = removed_armed_in.iter().any(|w| std::ptr::eq(&**w, &*window));
         let text = owner.ivars().tip.borrow().text.clone();
         match tooltip::settle(on, here, &text) {

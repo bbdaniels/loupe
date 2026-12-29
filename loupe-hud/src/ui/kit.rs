@@ -16,17 +16,22 @@
 //!   line, so rows stood apart and their texts low: [`label`] and the others
 //!   hold the lines ([`line_height`]);
 //! - a scroll view starts at the bottom of a short document and moves it
-//!   under the title bar: [`scrolling`] starts at the top.
+//!   under the title bar: [`scrolling`] starts at the top;
+//! - since macOS 14 a view does not clip to its bounds, so its visible rect,
+//!   which a tracking area follows, reaches over its neighbors, and the
+//!   pointer anywhere in the list turned every tab number into a × (Ben,
+//!   2026-12-28): [`hover_area`] ends at the view's own edges.
 
 use std::cell::RefCell;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
-use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly, Message};
+use objc2::runtime::AnyObject;
+use objc2::{define_class, msg_send, AllocAnyThread, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAppearance, NSBox, NSClipView, NSColor, NSColorSpace, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSButton, NSImageView, NSLayoutAttribute,
-    NSLayoutConstraintOrientation, NSLineBreakMode, NSLineBreakStrategy, NSMutableParagraphStyle, NSParagraphStyle, NSParagraphStyleAttributeName, NSScrollView, NSStackView, NSStackViewDistribution, NSTextField,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSLineBreakStrategy, NSMutableParagraphStyle, NSParagraphStyle, NSParagraphStyleAttributeName, NSScrollView, NSStackView, NSStackViewDistribution, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
     NSEventMask, NSEventType, NSUserInterfaceLayoutOrientation, NSView, NSWindowOrderingMode,
 };
 use objc2_foundation::{
@@ -557,4 +562,53 @@ impl Place {
             editor.setSelectedRange(range);
         }
     }
+}
+
+// MARK: - The pointer
+
+define_class!(
+    // What a tracked view's pointer area lies on: exactly over the view,
+    // clipped to it, never hit.
+    #[unsafe(super(NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LoupeHudHoverPad"]
+    struct HoverPad;
+
+    impl HoverPad {
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
+            None
+        }
+    }
+);
+
+/// SwiftUI's `onHover` on `view`: `owner` gets `mouseEntered:` and
+/// `mouseExited:` at the view's own edges, also while the panel is not key.
+/// Answers the area and the view it lies on, whose visible rect is the part
+/// of `view` that shows ([`pointer_on`]).
+pub(super) fn hover_area(mtm: MainThreadMarker, view: &NSView, owner: &AnyObject) -> (Retained<NSTrackingArea>, Retained<NSView>) {
+    let pad: Retained<HoverPad> = unsafe { msg_send![HoverPad::alloc(mtm), initWithFrame: NSRect::ZERO] };
+    let pad: Retained<NSView> = Retained::into_super(pad);
+    pad.setClipsToBounds(true);
+    pad.setTranslatesAutoresizingMaskIntoConstraints(false);
+    view.addSubview(&pad);
+    pad.leadingAnchor().constraintEqualToAnchor(&view.leadingAnchor()).setActive(true);
+    pad.trailingAnchor().constraintEqualToAnchor(&view.trailingAnchor()).setActive(true);
+    pad.topAnchor().constraintEqualToAnchor(&view.topAnchor()).setActive(true);
+    pad.bottomAnchor().constraintEqualToAnchor(&view.bottomAnchor()).setActive(true);
+    let options =
+        NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways | NSTrackingAreaOptions::InVisibleRect;
+    let area = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), NSRect::ZERO, options, Some(owner), None)
+    };
+    pad.addTrackingArea(&area);
+    (area, pad)
+}
+
+/// Whether a point of the window is on the part of `pad` that shows
+/// ([`crate::projects::model::under_pointer`]).
+pub(super) fn pointer_on(pad: &NSView, in_window: NSPoint) -> bool {
+    let p = pad.convertPoint_fromView(in_window, None);
+    let r = pad.visibleRect();
+    crate::projects::model::under_pointer((r.origin.x, r.origin.y), (r.size.width, r.size.height), (p.x, p.y), pad.isFlipped())
 }
