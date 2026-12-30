@@ -8,12 +8,12 @@
 # stays at ~/.config/wezterm, so upstream merges stay clean and `wezterm cli`
 # keeps working.
 #
-# Loupe.app holds its helpers (2026-11-08): LoupeHUD, the Rust program in
-# loupe-hud/ since 2026-12-29 (Ben: "ready to swap out for now"), and Loupe
-# Launcher, the Swift one in helpers/ (merged in from bbdaniels/claudehud on
-# 2026-11-08, history kept), are built here and nested in
-# Contents/Helpers, and Loupe launches them and keeps them alive
-# (wezterm-gui/src/helpers.rs). This script is
+# Loupe.app holds its helpers (2026-11-08): LoupeHUD and Loupe Launcher, the
+# Rust programs in loupe-hud/ since 2026-12-29 and 2026-12-30 (Ben), are
+# built here and nested in Contents/Helpers, and Loupe launches them and
+# keeps them alive (wezterm-gui/src/helpers.rs). The Swift ones they
+# replaced are in helpers/ (merged in from bbdaniels/claudehud on
+# 2026-11-08, history kept). This script is
 # the one way either is built and installed; it replaced
 # ~/Library/Caches/hud-install.sh.
 #
@@ -43,10 +43,9 @@
 #   ./loupe-build.sh --helper launcher [<folder> | <Loupe Launcher.app>]
 #                                  the same for Loupe Launcher (once a full
 #                                  build has installed a Loupe that has it)
-#   LOUPE_LAUNCHER=rust ./loupe-build.sh ...
-#                                  any of these with the Rust Loupe Launcher
-#                                  of loupe-hud/; the Swift one is installed
-#                                  until Ben rules (2026-12-30)
+#   LOUPE_LAUNCHER=swift ./loupe-build.sh ...
+#                                  any of these with the Swift Loupe Launcher
+#                                  of helpers/ in place of the Rust one
 #
 # Signing: every binary with the "Loupe Dev" certificate and the hardened
 # runtime, inside out and without --deep (which would stamp Loupe's
@@ -66,8 +65,9 @@
 # ~/Library/Caches/loupe-build/install.log (install_staged). The
 # config goes in after the app because config_builder() rejects keys an
 # older build does not know. Config: bbdaniels/personal, deploy/mac/wezterm.
-# The Swift helpers' tests (helpers/, HelpersTests) must pass, or nothing is
-# built or installed; the Rust LoupeHUD's run on the iMac (loupe-hud/README.md).
+# When a Swift helper is asked for, the Swift helpers' tests (helpers/,
+# HelpersTests) must pass, or nothing is built or installed; the Rust
+# helpers' tests run on the iMac (loupe-hud/README.md).
 set -euo pipefail
 cd "${0:A:h}"
 export PATH="$HOME/.cargo/bin:$PATH" CARGO_NET_GIT_FETCH_WITH_CLI=true
@@ -75,9 +75,10 @@ STAGE=target/loupe/Loupe.app
 APP=/Applications/Loupe.app
 CONFIG_INSTALLER=$HOME/Projects/personal/deploy/mac/wezterm/install-wezterm.sh
 IDENTITY="Loupe Dev"
-# The helpers' source, and the last commit that changed it (HelpersCommit).
+# The Swift helpers' source, and the last commit that changed either
+# helpers' source, Swift or Rust (HelpersCommit).
 HELPERS_DIR=$PWD/helpers
-HELPERS_COMMIT=$(git log -1 --format=%h -- helpers)
+HELPERS_COMMIT=$(git log -1 --format=%h -- helpers loupe-hud)
 HELPERS_BUILD=/tmp/loupe-helpers-build
 HUD_KIND=${LOUPE_HUD:-rust}
 [[ $HUD_KIND == (rust|swift) ]] || { echo "LOUPE_HUD is rust or swift, not $HUD_KIND" >&2; exit 2; }
@@ -87,7 +88,7 @@ else
   HUD_BUILT=/tmp/loupe-hud-bundles/LoupeHUD.app
 fi
 HUD_IN=Contents/Helpers/LoupeHUD.app
-LAUNCHER_KIND=${LOUPE_LAUNCHER:-swift}
+LAUNCHER_KIND=${LOUPE_LAUNCHER:-rust}
 [[ $LAUNCHER_KIND == (rust|swift) ]] || { echo "LOUPE_LAUNCHER is rust or swift, not $LAUNCHER_KIND" >&2; exit 2; }
 if [[ $LAUNCHER_KIND == swift ]]; then
   LAUNCHER_BUILT="$HELPERS_BUILD/Build/Products/Release/Loupe Launcher.app"
@@ -376,8 +377,7 @@ case ${1:-} in
     rustup update stable ;;
 esac
 
-build_helpers
-
+[[ $HUD_KIND == rust && $LAUNCHER_KIND == rust ]] || build_helpers
 [[ $HUD_KIND == swift && $LAUNCHER_KIND == swift ]] || build_rust_helpers ${PREBUILT:-}
 
 BINS=(wezterm wezterm-mux-server wezterm-gui strip-ansi-escapes)
