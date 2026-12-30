@@ -8,9 +8,14 @@
 use loupe_hud::launcher::app::{self, Command};
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Lossy: an argument that is not UTF-8 must not stop the launcher.
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match app::parse_args(&args) {
         Command::Help => print!("{}", app::USAGE),
+        Command::Misused => {
+            eprint!("{}", app::USAGE);
+            std::process::exit(2)
+        }
         command => {
             if let Command::Run { ignored } = &command {
                 if let Some(line) = app::ignored_line(ignored) {
@@ -27,6 +32,8 @@ fn run(command: Command) -> i32 {
     use loupe_hud::launcher::appkit;
     match command {
         Command::Selftest => appkit::selftest(),
+        Command::Render(folder) => appkit::look::render(&folder),
+        Command::Timings => appkit::look::timings(),
         _ => {
             appkit::run();
             0

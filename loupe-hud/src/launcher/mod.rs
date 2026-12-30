@@ -23,6 +23,7 @@ pub mod app_index;
 #[cfg(target_os = "macos")]
 pub mod appkit;
 pub mod hotkeys;
+pub mod look;
 pub mod matcher;
 pub mod panel;
 pub mod queue;

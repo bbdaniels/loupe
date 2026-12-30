@@ -182,6 +182,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSBitmapImageRep",
     "NSImageRep",
     "NSGraphicsContext",
+    # Typing into the held back Launcher (launcher/appkit/look.rs).
+    "NSTextInputClient",
     # The pictures of `--render` (ui/render.rs): the background fill.
     "NSBezierPath",
 ] }

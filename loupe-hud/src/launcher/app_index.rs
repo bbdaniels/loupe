@@ -53,7 +53,10 @@ pub fn scopes(home: &Path) -> Vec<PathBuf> {
 
 /// `URL(fileURLWithPath:).standardizedFileURL.path` for an absolute path:
 /// "." and ".." segments resolved, repeated and trailing slashes dropped.
-/// Symbolic links are not resolved, as `standardized` does not. (A relative
+/// Symbolic links are not resolved, as `standardized` does not; but
+/// `/private` goes where the path without it is there too, so an app run from
+/// `/private/var/folders` is one with `/var/folders`. (Foundation does
+/// resolve the links of a path with ".." in it, which no caller has. A relative
 /// path would be taken against the working directory by Foundation; every
 /// path here comes from Spotlight or NSWorkspace and is absolute.)
 pub fn standardized(path: &str) -> String {
@@ -67,7 +70,13 @@ pub fn standardized(path: &str) -> String {
             s => parts.push(s),
         }
     }
-    format!("/{}", parts.join("/"))
+    let path = format!("/{}", parts.join("/"));
+    for prefix in ["/private/var/automount", "/var/automount", "/private"] {
+        if let Some(rest) = path.strip_prefix(prefix).filter(|r| r.starts_with('/') && Path::new(r).exists()) {
+            return rest.to_string();
+        }
+    }
+    path
 }
 
 /// `URL(fileURLWithPath:).deletingLastPathComponent().path`.
@@ -237,6 +246,11 @@ impl AppIndex {
         &self.candidates
     }
 
+    /// How many came from Spotlight, without the running apps added to them.
+    pub fn indexed(&self) -> usize {
+        self.indexed.len()
+    }
+
     pub fn running(&self) -> &HashSet<String> {
         &self.running
     }
@@ -328,6 +342,8 @@ mod tests {
     fn paths_are_standardized_and_nested_bundles_left_out() {
         assert_eq!(standardized("/Applications/./Foo.app/"), "/Applications/Foo.app");
         assert_eq!(standardized("/Applications//X/../Foo.app"), "/Applications/Foo.app");
+        assert_eq!(standardized("/private/tmp/"), "/tmp");
+        assert_eq!(standardized("/private/none/Foo.app"), "/private/none/Foo.app", "nothing is at /none");
         assert!(is_top_level("/Applications/Foo.app"));
         assert!(!is_top_level("/Applications/Foo.app/Contents/Helpers/Bar.app"));
         assert_eq!(scopes(Path::new("/Users/x"))[2], PathBuf::from("/Users/x/Applications"));
@@ -441,5 +457,35 @@ mod tests {
         idx.indexed_built(vec![Candidate::new("Mail", "/Applications/Mail.app")], &running);
         let names: Vec<&str> = idx.candidates().iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["Mail", "Tool"], "the running app from elsewhere is merged after the built ones");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod foundation_tests {
+    use super::standardized;
+    use objc2_foundation::{NSString, NSURL};
+
+    /// `URL(fileURLWithPath:).standardizedFileURL.path` itself.
+    #[test]
+    fn a_path_is_standardized_as_foundation_does() {
+        for path in [
+            "/Applications/Safari.app",
+            "/Applications/./Safari.app/",
+            "/private/tmp",
+            "/private/var/tmp",
+            "/private/var/folders/",
+            "/private/etc/hosts",
+            "/private/var/no such folder/A.app",
+            "/private",
+            "/private/",
+            "/tmp",
+            "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app",
+            "/System/Volumes/Data/Applications/Helium.app",
+            "/",
+        ] {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+            let theirs = url.URLByStandardizingPath().and_then(|u| u.path()).map(|p| p.to_string());
+            assert_eq!(Some(standardized(path)), theirs, "{path}");
+        }
     }
 }

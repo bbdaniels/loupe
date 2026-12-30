@@ -17,41 +17,43 @@
 //! `try_borrow_mut`: AppKit sends `windowDidResignKey:` from inside the
 //! controller's own `hide`.
 
+pub mod look;
 pub mod panel;
+mod selftest;
 
-use std::cell::{Cell, RefCell};
+pub use selftest::selftest;
+
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use std::time::Duration;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent, NSImage, NSScreen, NSTableViewStyle,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent, NSImage, NSScreen,
 };
 use objc2_foundation::{NSFileManager, NSNotification, NSObject, NSObjectProtocol, NSProcessInfo, NSString};
 
-use self::panel::{ready_icon, AppKitPanel, PanelEvent, Rows};
+use self::panel::{ready_icon, AppKitPanel, PanelEvent, Rows, Showing};
 use super::app::{self, Level, Shell, BUNDLE_ID, IconGate};
-use super::app_index::{self, candidates, indexed_line, AppIndex, DisplayNames, InfoPlistFiles};
-use super::hotkeys::{HotKeyCenter, OsStatus, NO_ERR};
-use super::matcher::{self, Candidate, Frecency};
-use super::panel::{self as plain, LauncherController, PanelWindow, WorkspaceOpener};
+use super::app_index::{self, candidates, indexed_line, AppIndex, InfoPlistFiles};
+use super::hotkeys::{HotKeyCenter, OsStatus};
+use super::matcher::Defaults;
+use super::panel::{self as plain, AppOpener, LauncherController, WorkspaceOpener};
 use super::queue::SerialQueue;
-use super::snap_layout::{self, Chord, Rect};
-use super::snapper::{self, Snapper, MAGNET};
+use super::snap_layout::{Chord, Rect};
+use super::snapper::{self, Snapper};
 use super::Action;
-use crate::platform::accessibility::{self, SystemPermissions};
+use crate::platform::accessibility::SystemPermissions;
 use crate::platform::carbon::{self, CarbonEvents};
-use crate::platform::checks::{pump_until, Report};
 use crate::platform::defaults::UserDefaults;
 use crate::platform::launcher::{self as system, FinderNames, RunningWatch, SpotlightApps, SystemSnap};
 use crate::platform::logger::Logger;
 use crate::platform::main_thread;
-use crate::procs::{parent_watch, permission_report};
+use crate::procs::parent_watch;
 
-type Controller = LauncherController<AppKitPanel, WorkspaceOpener, UserDefaults>;
+type Controller = LauncherController<AppKitPanel, Box<dyn AppOpener>, Box<dyn Defaults>>;
 type Center = Rc<RefCell<HotKeyCenter<Action, CarbonEvents>>>;
 
 fn log(category: &str, level: Level, line: &str) {
@@ -62,6 +64,26 @@ fn log(category: &str, level: Level, line: &str) {
 /// job, as GCD drains one around each block.
 fn autorelease(job: &mut dyn FnMut()) {
     objc2::rc::autoreleasepool(|_| job())
+}
+
+unsafe extern "C" {
+    fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+}
+
+/// `qos: .userInitiated`, for the index.
+fn user_initiated() {
+    unsafe { pthread_set_qos_class_self_np(0x19, 0) };
+}
+
+/// `qos: .utility`, for the icons: they give way to typing.
+fn utility() {
+    unsafe { pthread_set_qos_class_self_np(0x11, 0) };
+}
+
+/// `ProcessInfo.processInfo.environment`. Lossy, as Foundation is: a variable
+/// that is not UTF-8 must not stop the launcher.
+fn environment() -> HashMap<String, String> {
+    std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect()
 }
 
 /// `FileManager.default.homeDirectoryForCurrentUser`, which reads
@@ -123,18 +145,37 @@ fn update_live(f: impl FnOnce(&mut Live)) {
     })
 }
 
+/// The parts callbacks reach, made anew: an empty index and `center`.
+fn start_live(center: Option<Center>) {
+    LIVE.with(|l| {
+        *l.borrow_mut() = Some(Live {
+            index: Rc::new(RefCell::new(AppIndex::default())),
+            center,
+            controller: None,
+            rows: None,
+            on_change: None,
+            snapper: Rc::new(RefCell::new(Snapper::default())),
+        })
+    });
+}
+
 // MARK: - The hot key actions
+
+/// The pointer, each screen's frame, and the main screen's.
+fn pointer_and_screens(mtm: MainThreadMarker) -> ((f64, f64), Vec<Rect>, Option<Rect>) {
+    let mouse = NSEvent::mouseLocation();
+    let screens = NSScreen::screens(mtm).iter().map(|s| frame_rect(s.frame())).collect();
+    ((mouse.x, mouse.y), screens, NSScreen::mainScreen(mtm).map(|s| frame_rect(s.frame())))
+}
 
 /// `controller.toggle()`, and the Timing line when it showed.
 fn toggle_panel(mtm: MainThreadMarker) {
     let Some(controller) = live().and_then(|l| l.controller) else { return };
     let Ok(mut c) = controller.try_borrow_mut() else { return };
     let started = uptime();
-    let mouse = NSEvent::mouseLocation();
-    let screens: Vec<Rect> = NSScreen::screens(mtm).iter().map(|s| frame_rect(s.frame())).collect();
-    let main = NSScreen::mainScreen(mtm).map(|s| frame_rect(s.frame()));
+    let (mouse, screens, main) = pointer_and_screens(mtm);
     let was_shown = c.is_shown();
-    c.toggle((mouse.x, mouse.y), &screens, main);
+    c.toggle(mouse, &screens, main);
     if !was_shown && c.is_shown() {
         log(plain::TIMING_CATEGORY, Level::Info, &plain::shown_line(uptime() - started));
     }
@@ -179,8 +220,8 @@ fn panel_events(controller: Weak<RefCell<Controller>>, index: Rc<RefCell<AppInde
                 false
             }
             PanelEvent::Command(key) => c.key(key, now()),
-            PanelEvent::Clicked(row) => {
-                c.clicked(row, now());
+            PanelEvent::Clicked => {
+                c.clicked(now());
                 false
             }
             PanelEvent::ResignedKey => {
@@ -207,7 +248,7 @@ fn preload_icons(index: &AppIndex, rows: &Rc<RefCell<Rows>>) {
     let paths = plain::icons_to_preload(index.candidates(), |p| rows.borrow().icons.contains_key(p));
     // A queue for this one job: dropped here, its thread ends when the job
     // does. Without a thread the icons are drawn here, on the main thread.
-    let (queue, error) = SerialQueue::new("loupe-launcher icons", autorelease);
+    let (queue, error) = SerialQueue::new("loupe-launcher icons", utility, autorelease);
     if let Some(e) = error {
         log(plain::LOG_CATEGORY, Level::Error, &format!("the icon thread did not start, drawing on the main thread: {e}"));
     }
@@ -227,7 +268,7 @@ fn preload_icons(index: &AppIndex, rows: &Rc<RefCell<Rows>>) {
 /// AppIndex's `work` queue. Without its thread, the candidates are built
 /// on the main thread, so the index still fills.
 fn index_queue() -> SerialQueue {
-    let (queue, error) = SerialQueue::new(app_index::QUEUE_LABEL, autorelease);
+    let (queue, error) = SerialQueue::new(app_index::QUEUE_LABEL, user_initiated, autorelease);
     if let Some(e) = error {
         log(app_index::LOG_CATEGORY, Level::Error, &format!("the index queue did not start, building on the main thread: {e}"));
     }
@@ -258,6 +299,7 @@ fn index_gathering(queue: &SerialQueue, paths: Vec<String>) {
 /// parent watch, the Spotlight query and the two workspace watches.
 struct AppKitShell {
     mtm: MainThreadMarker,
+    showing: Showing,
     delegate: Option<Retained<LauncherDelegate>>,
     parent_watch: Option<parent_watch::Watch>,
     spotlight: Option<SpotlightApps>,
@@ -265,19 +307,32 @@ struct AppKitShell {
     snap_watch: Option<RunningWatch>,
 }
 
+impl AppKitShell {
+    fn new(mtm: MainThreadMarker, showing: Showing) -> Self {
+        AppKitShell { mtm, showing, delegate: None, parent_watch: None, spotlight: None, index_watch: None, snap_watch: None }
+    }
+
+    /// The controller over the panel, wired to the live index: it opens
+    /// through `opener` and keeps the uses in `defaults`.
+    fn wire_controller(&mut self, opener: Box<dyn AppOpener>, defaults: Box<dyn Defaults>) {
+        let Some(live) = live() else { return };
+        // Swift's warm-up rank runs here, before the index starts, so over
+        // no candidates; kept.
+        let window = AppKitPanel::build(self.mtm, live.index.clone(), self.showing);
+        let rows = window.rows.clone();
+        let controller = Rc::new(RefCell::new(LauncherController::new(window, opener, defaults)));
+        let events = panel_events(Rc::downgrade(&controller), live.index.clone(), self.mtm);
+        controller.borrow().window().set_events(events);
+        update_live(|l| {
+            l.controller = Some(controller);
+            l.rows = Some(rows);
+        });
+    }
+}
+
 impl Shell for AppKitShell {
     fn make_delegate(&mut self) {
-        let center = carbon::center(run_action);
-        LIVE.with(|l| {
-            *l.borrow_mut() = Some(Live {
-                index: Rc::new(RefCell::new(AppIndex::default())),
-                center: Some(center),
-                controller: None,
-                rows: None,
-                on_change: None,
-                snapper: Rc::new(RefCell::new(Snapper::default())),
-            })
-        });
+        start_live(Some(carbon::center(run_action)));
         let delegate = LauncherDelegate::new(self.mtm);
         NSApplication::sharedApplication(self.mtm).setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         self.delegate = Some(delegate);
@@ -303,18 +358,7 @@ impl Shell for AppKitShell {
     }
 
     fn make_controller(&mut self) {
-        let Some(live) = live() else { return };
-        // Swift's warm-up rank runs here, before the index starts, so over
-        // no candidates; kept.
-        let window = AppKitPanel::build(self.mtm, live.index.clone(), true);
-        let rows = window.rows.clone();
-        let controller = Rc::new(RefCell::new(LauncherController::new(window, WorkspaceOpener, UserDefaults::standard())));
-        let events = panel_events(Rc::downgrade(&controller), live.index.clone(), self.mtm);
-        controller.borrow().window().set_events(events);
-        update_live(|l| {
-            l.controller = Some(controller);
-            l.rows = Some(rows);
-        });
+        self.wire_controller(Box::new(WorkspaceOpener), Box::new(UserDefaults::standard()));
     }
 
     fn arm_icon_preload(&mut self) {
@@ -380,8 +424,7 @@ define_class!(
         fn did_finish_launching(&self, _n: &NSNotification) {
             // Taken out while it runs, so nothing it calls finds it borrowed.
             let Some(mut shell) = SHELL.with(|s| s.borrow_mut().take()) else { return };
-            let environment: HashMap<String, String> = std::env::vars().collect();
-            app::did_finish_launching(&mut shell, &environment, &SystemPermissions);
+            app::did_finish_launching(&mut shell, &environment(), &SystemPermissions);
             SHELL.with(|s| *s.borrow_mut() = Some(shell));
         }
     }
@@ -400,190 +443,8 @@ pub fn run() {
         eprintln!("loupe-launcher: not on the main thread");
         return;
     };
-    let mut shell = AppKitShell { mtm, delegate: None, parent_watch: None, spotlight: None, index_watch: None, snap_watch: None };
+    let mut shell = AppKitShell::new(mtm, Showing::OnScreen);
     app::before_run(&mut shell);
     SHELL.with(|s| *s.borrow_mut() = Some(shell));
     NSApplication::sharedApplication(mtm).run();
-}
-
-// MARK: - The selftest
-
-/// Three rows the selftest shows, apps every Mac has.
-fn sample_rows() -> Vec<Candidate> {
-    vec![
-        Candidate::new("Calculator", "/System/Applications/Calculator.app"),
-        Candidate::new("Calendar", "/System/Applications/Calendar.app"),
-        Candidate::new("Finder", "/System/Library/CoreServices/Finder.app"),
-    ]
-}
-
-/// Builds the panel and the index as `run` does, and reads each system
-/// source once, without showing a window, registering a hot key or moving a
-/// window; one line per part. Returns the number of failed checks.
-pub fn selftest() -> i32 {
-    let Some(mtm) = MainThreadMarker::new() else {
-        eprintln!("loupe-launcher: not on the main thread");
-        return 1;
-    };
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let mut r = Report::default();
-    let environment: HashMap<String, String> = std::env::vars().collect();
-
-    r.info("bundle", format!("{BUNDLE_ID} ({}) {}", app::NAME, app::SHORT_VERSION));
-    r.info("permissions", permission_report::line(&SystemPermissions));
-    r.info("parent", match parent_watch::parent_pid(&environment) {
-        Some(pid) => format!("LOUPE_PID {pid}: would quit when it exits"),
-        None => "no LOUPE_PID: runs alone".to_string(),
-    });
-
-    // The panel, built without the warm-up (which orders it in off screen).
-    let index = Rc::new(RefCell::new(AppIndex::default()));
-    let mut window = AppKitPanel::build(mtm, index.clone(), false);
-    r.info("classes", panel::class_names().join(", "));
-    let frame = window.panel.frame();
-    r.check(
-        "panel",
-        frame.size.width == plain::WIDTH
-            && frame.size.height == plain::FIELD_HEIGHT
-            && window.panel.level() == plain::LEVEL_AFTER_FLOATING
-            && window.panel.styleMask().0 == plain::STYLE_MASK
-            && window.panel.collectionBehavior().0 == plain::COLLECTION_BEHAVIOR
-            && !window.panel.isVisible(),
-        format!(
-            "{}x{}, level {}, style mask {:#x}, collection behavior {:#x}, visible {}",
-            frame.size.width,
-            frame.size.height,
-            window.panel.level(),
-            window.panel.styleMask().0,
-            window.panel.collectionBehavior().0,
-            window.panel.isVisible()
-        ),
-    );
-    let font_size = window.field.font().map_or(0.0, |f| f.pointSize());
-    let placeholder = window.field.placeholderString().map(|s| s.to_string()).unwrap_or_default();
-    r.check(
-        "field",
-        font_size == plain::FIELD_FONT_SIZE && placeholder == plain::PLACEHOLDER,
-        format!("{font_size} pt, placeholder {placeholder:?}"),
-    );
-    let column_width = window.table.tableColumns().firstObject().map_or(0.0, |c| c.width());
-    r.check(
-        "table",
-        window.table.rowHeight() == plain::ROW_HEIGHT
-            && column_width == plain::COLUMN_WIDTH
-            && window.table.style() == NSTableViewStyle::Plain,
-        format!("row height {}, column width {column_width}, style {:?}", window.table.rowHeight(), window.table.style()),
-    );
-
-    let sample = sample_rows();
-    window.show_rows(&sample, Some(0));
-    let height = window.panel.frame().size.height;
-    r.check(
-        "rows",
-        window.table.numberOfRows() == 3
-            && window.table.selectedRow() == 0
-            && height == plain::layout(3).height
-            && !window.panel.isVisible(),
-        format!("{} rows, row {} selected, {height} high, visible {}", window.table.numberOfRows(), window.table.selectedRow(), window.panel.isVisible()),
-    );
-    window.select(2);
-    r.check("selection", window.table.selectedRow() == 2, format!("row {} after selecting 2", window.table.selectedRow()));
-    match window.target.cell(&window.table, 0) {
-        Some(cell) => {
-            let name = unsafe { cell.textField() }.map(|f| f.stringValue().to_string()).unwrap_or_default();
-            let has_icon = unsafe { cell.imageView() }.is_some_and(|v| v.image().is_some());
-            let state = cell.viewWithTag(plain::STATE_TAG).is_some();
-            r.check(
-                "cell",
-                name == sample[0].name && has_icon && state,
-                format!("name {name:?}, icon {has_icon}, state label {state}"),
-            );
-        }
-        None => r.check("cell", false, "the data source made no cell for row 0"),
-    }
-    let icon = ready_icon(&sample[0].path);
-    let pixels = icon.representations().firstObject().map_or(0, |rep| rep.pixelsWide());
-    r.check(
-        "icon",
-        pixels == plain::ICON_PIXELS && icon.size().width == plain::ICON_POINTS,
-        format!("{} pt drawn into {pixels} px", icon.size().width),
-    );
-
-    // The index: Spotlight gathered once, built as the queue builds it.
-    let scopes = app_index::scopes(&home());
-    r.info("scopes", scopes.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
-    let gathered: Rc<RefCell<Option<Vec<String>>>> = Rc::new(RefCell::new(None));
-    let slot = gathered.clone();
-    let query = SpotlightApps::start(&scopes, move |paths| {
-        slot.borrow_mut().get_or_insert(paths);
-    });
-    let came = pump_until(Duration::from_secs(20), || gathered.borrow().is_some());
-    drop(query);
-    let paths = gathered.borrow_mut().take().unwrap_or_default();
-    r.check("spotlight", came && !paths.is_empty(), format!("{} application bundles found", paths.len()));
-    let running = system::running_apps();
-    // Built on the index queue, inside its autorelease pool, as `run` does.
-    let (send, receive) = std::sync::mpsc::channel();
-    index_queue().run(Box::new(move || {
-        let thread = std::thread::current().name().unwrap_or_default().to_string();
-        let _ = send.send((thread, candidates(&paths, &InfoPlistFiles, &FinderNames)));
-    }));
-    let (thread, built) = receive.recv_timeout(Duration::from_secs(20)).unwrap_or_default();
-    r.check("index queue", thread == app_index::QUEUE_LABEL, format!("built on thread {thread:?}"));
-    let count = built.len();
-    index.borrow_mut().indexed_built(built, &running);
-    index.borrow_mut().running_changed(&running);
-    r.check("index", count > 0, indexed_line(count));
-    r.check(
-        "running",
-        !running.is_empty(),
-        format!("{} running apps, {} of them in the index's running set", running.len(), index.borrow().running().len()),
-    );
-    let fired = Rc::new(Cell::new(0));
-    let counter = fired.clone();
-    let watch = RunningWatch::start(move || counter.set(counter.get() + 1));
-    r.check("running watch", fired.get() == 1, format!("fired {} time(s) on start", fired.get()));
-    drop(watch);
-    let ranked = matcher::rank("calc", index.borrow().candidates(), matcher::DEFAULT_LIMIT, |_| 0);
-    r.check(
-        "rank",
-        ranked.first().is_some_and(|c| c.name == "Calculator"),
-        format!("\"calc\" gives {:?}", ranked.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()),
-    );
-    let finder = FinderNames.display_name("/System/Applications/Calculator.app");
-    r.check("display name", !finder.is_empty(), format!("{finder:?}"));
-
-    // The Snapper's system, read and not acted on.
-    r.info("magnet", format!("{MAGNET} running: {}", system::is_running(MAGNET)));
-    let screens = system::screens(mtm);
-    r.check(
-        "screens",
-        !screens.is_empty(),
-        screens
-            .iter()
-            .map(|s| format!("{:?} {}x{}", snap_layout::orientation(&s.visible), s.visible.width, s.visible.height))
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
-    if accessibility::is_trusted() {
-        use super::snapper::SnapSystem;
-        let frame = SystemSnap::new(mtm).focused_window().and_then(|w| w.frame());
-        r.info("front window", frame.map_or("none".to_string(), |f| NSString::from_rect(ns_rect(&f)).to_string()));
-    } else {
-        r.info("front window", "no Accessibility grant: not read");
-    }
-
-    // The center installs its handler; no chord is registered.
-    let center = carbon::center::<Action>(|_| {});
-    let status = center.borrow().install_status();
-    r.check("hot keys", status == NO_ERR, format!("handler installed with status {status}, no chord registered"));
-    drop(center);
-
-    // An unbundled binary's defaults domain is its process name, not the
-    // bundle identifier; inside Loupe Launcher.app it is BUNDLE_ID.
-    let uses = Frecency::from_defaults(&UserDefaults::standard());
-    r.info("frecency", format!("{} apps with uses in {}", uses.uses().len(), Frecency::DEFAULTS_KEY));
-
-    r.failures
 }

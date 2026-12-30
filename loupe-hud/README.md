@@ -54,6 +54,22 @@ A picture differs from the screen in these ways:
 - A formula in a note is shown as its fallback.
 - The Remote Control row says only whether the server is installed.
 
+## The Launcher
+
+    loupe-launcher [--selftest | --timings | --render FOLDER]
+
+With no flag it is the real launcher: it binds Command-Space, and the snapping chords when Magnet is not running. **It ignores an argument it does not know, as the Swift one does, and starts for real**, so a mistyped flag beside the installed launcher leaves two of them answering the same keys.
+
+| Flag | What it does |
+|---|---|
+| `--render FOLDER` | Draws the panel into PNG files in FOLDER and exits |
+| `--timings` | Times the index, the match, the rows, a keystroke and `show()`, prints a line for each, and exits |
+| `--selftest` | Uses the panel as a person does (types, composes an accent, moves, opens, clicks, leaves), reads each system source once, says what came of it, and exits. The exit code is the number of failures |
+
+None of the three shows a window, binds a hotkey, moves a window, opens an app or writes the record of uses.
+
+`--render` draws 13 views, each in light and in dark, at two pixels a point: the empty panel, one, two and eight rows, another row selected, no result, long names and a long query. FOLDER holds them as the views draw themselves; `composited/` holds the same ones as Core Animation puts the layers together, nearer the screen. `index.tsv` lists the apps in order with their recency. The pictures and the list hold the real apps and their use, so treat them as private. The blur behind the panel is a plain color, there is no shadow, and the insertion point is caught at some moment of its blink. The names, queries and measurements are in `src/launcher/look.rs`; the same were made of the Swift launcher on 2026-12-29.
+
 ## Build and test, on the iMac
 
     source ~/.cargo/env

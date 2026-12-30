@@ -207,6 +207,13 @@ impl SpotlightApps {
     }
 }
 
+impl SpotlightApps {
+    /// The bundles found so far.
+    pub fn paths(&self) -> Vec<String> {
+        result_paths(&self.query)
+    }
+}
+
 impl Drop for SpotlightApps {
     fn drop(&mut self) {
         self.query.stopQuery();

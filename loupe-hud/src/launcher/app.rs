@@ -122,15 +122,25 @@ pub enum Command {
     /// Build the panel and the index, show nothing, bind nothing, move
     /// nothing; one line per part.
     Selftest,
+    /// Draw the panel into PNG files in the folder and exit.
+    Render(std::path::PathBuf),
+    /// Measure the index, the matching and the drawing, and exit.
+    Timings,
     Help,
+    /// `--render` without its folder: the usage on standard error, exit 2.
+    Misused,
 }
 
 // Written without line continuations, which would strip the indentation.
 pub const USAGE: &str = concat!(
-    "usage: loupe-launcher [--selftest | --help]\n",
+    "usage: loupe-launcher [--render FOLDER | --timings | --selftest | --help]\n",
     "\n",
     "  (no argument)  run Loupe Launcher: Command-Space opens the panel, and\n",
     "                 Magnet's snapping chords are bound while Magnet is not running\n",
+    "  --render FOLDER\n",
+    "                 draw the panel into PNG files in FOLDER, showing no window\n",
+    "  --timings      measure the index, the matching and the drawing, showing no\n",
+    "                 window\n",
     "  --selftest     build the panel and the app index without showing a window,\n",
     "                 binding a hot key or moving a window; one line per part\n",
     "  --help, -h     print this text\n",
@@ -139,13 +149,16 @@ pub const USAGE: &str = concat!(
     "passed at launch (an AppKit -NS default) cannot stop it starting.\n",
 );
 
-/// The arguments after the program name. Only a lone `--selftest` or
-/// `--help` chooses something else than running: an argument nobody
+/// The arguments after the program name. Only a flag of its own, alone,
+/// chooses something else than running: an argument nobody
 /// expected must not stop the program at launch, where Loupe's supervisor
 /// would relaunch it into the same stop.
 pub fn parse_args(args: &[String]) -> Command {
     match args {
         [a] if a == "--selftest" => Command::Selftest,
+        [a] if a == "--timings" => Command::Timings,
+        [a, folder] if a == "--render" => Command::Render(folder.into()),
+        [a] if a == "--render" => Command::Misused,
         [a] if a == "--help" || a == "-h" => Command::Help,
         _ => Command::Run { ignored: args.to_vec() },
     }
@@ -340,6 +353,9 @@ mod tests {
         let a = |v: &[&str]| parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(a(&[]), Command::Run { ignored: vec![] });
         assert_eq!(a(&["--selftest"]), Command::Selftest);
+        assert_eq!(a(&["--timings"]), Command::Timings);
+        assert_eq!(a(&["--render", "/tmp/x"]), Command::Render("/tmp/x".into()));
+        assert_eq!(a(&["--render"]), Command::Misused, "a picture asked for never starts the launcher");
         assert_eq!(a(&["-h"]), Command::Help);
         assert_eq!(a(&["--help"]), Command::Help);
         assert_eq!(ignored_line(&[]), None);
@@ -363,17 +379,20 @@ mod tests {
     #[test]
     fn the_usage_keeps_its_columns() {
         let lines: Vec<&str> = USAGE.lines().collect();
-        assert_eq!(lines[0], "usage: loupe-launcher [--selftest | --help]");
+        assert_eq!(lines[0], "usage: loupe-launcher [--render FOLDER | --timings | --selftest | --help]");
         assert_eq!(lines[1], "");
         // Each option starts two spaces in; each description, and its
         // wrapped line, starts at column 17.
-        for line in &lines[2..7] {
+        for line in lines[2..].iter().take_while(|l| !l.is_empty()) {
             assert!(line.starts_with("  "), "{line:?} is not indented");
+            if *line == "  --render FOLDER" {
+                continue;
+            }
             assert_eq!(line.char_indices().nth(17).map(|(_, c)| c != ' '), Some(true), "{line:?}");
             assert_eq!(&line[15..17], "  ", "{line:?}");
         }
         assert!(lines[3].starts_with("                 Magnet's snapping chords"));
-        assert!(lines[5].starts_with("                 binding a hot key"));
+        assert!(lines[9].starts_with("                 binding a hot key"));
         assert!(USAGE.ends_with("cannot stop it starting.\n"));
     }
 }

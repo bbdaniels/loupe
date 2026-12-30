@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSBitmapImageRep, NSBox, NSBoxType, NSColor, NSControl,
@@ -84,6 +84,43 @@ define_class!(
     }
 );
 
+/// Whether the panel may come on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Showing {
+    OnScreen,
+    /// Never: for `--render`, `--timings` and `--selftest`. `show` does all
+    /// but order the panel in.
+    HeldBack,
+}
+
+/// The panel answers that it is key though it is never shown, so that its
+/// field draws the insertion point and the selection as on screen. Only in
+/// a run that holds it back.
+pub fn look_key() {
+    extern "C-unwind" fn yes(_this: &AnyObject, _cmd: Sel) -> Bool {
+        Bool::YES
+    }
+    let imp: extern "C-unwind" fn(&AnyObject, Sel) -> Bool = yes;
+    let class = LauncherPanel::class();
+    for name in [
+        c"isKeyWindow", c"hasKeyAppearance", c"hasMainAppearance", c"_hasActiveAppearance", c"_hasKeyAppearance", c"_hasActiveControls",
+    ] {
+        let sel = Sel::register(name);
+        if class.instance_method(sel).is_some() {
+            // SAFETY: each is a getter of a BOOL ("B@:") that the class
+            // already answers, and `yes` has that signature.
+            unsafe {
+                objc2::ffi::class_replaceMethod(
+                    class as *const AnyClass as *mut AnyClass,
+                    sel,
+                    std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel) -> Bool, Imp>(imp),
+                    c"B@:".as_ptr(),
+                )
+            };
+        }
+    }
+}
+
 impl RowView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         unsafe { msg_send![Self::alloc(mtm), init] }
@@ -104,8 +141,8 @@ pub enum PanelEvent {
     TextChanged,
     /// The field editor's command; the answer is whether it was taken.
     Command(Key),
-    /// The table's action, with its selected row (None for -1).
-    Clicked(Option<usize>),
+    /// The table's action.
+    Clicked,
     /// `windowDidResignKey:`.
     ResignedKey,
 }
@@ -181,12 +218,8 @@ define_class!(
 
     impl PanelTarget {
         #[unsafe(method(clicked:))]
-        fn clicked(&self, sender: Option<&AnyObject>) {
-            let row = sender
-                .and_then(|s| s.downcast_ref::<NSTableView>())
-                .map(|t| t.selectedRow())
-                .and_then(|r| usize::try_from(r).ok());
-            self.send(PanelEvent::Clicked(row));
+        fn clicked(&self, _sender: Option<&AnyObject>) {
+            self.send(PanelEvent::Clicked);
         }
     }
 );
@@ -283,23 +316,7 @@ pub fn ready_icon(path: &str) -> Retained<NSImage> {
     let image = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path));
     image.setSize(NSSize::new(plain::ICON_POINTS, plain::ICON_POINTS));
     let px = plain::ICON_PIXELS;
-    // SAFETY: no planes are passed, so AppKit allocates the bitmap itself.
-    let rep = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),
-            std::ptr::null_mut(),
-            px,
-            px,
-            8,
-            4,
-            true,
-            false,
-            NSDeviceRGBColorSpace,
-            0,
-            0,
-        )
-    };
-    let Some(rep) = rep else { return image };
+    let Some(rep) = bitmap(px, px) else { return image };
     let Some(context) = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep) else { return image };
     NSGraphicsContext::saveGraphicsState_class();
     NSGraphicsContext::setCurrentContext(Some(&context));
@@ -308,6 +325,26 @@ pub fn ready_icon(path: &str) -> Retained<NSImage> {
     let ready = NSImage::initWithSize(NSImage::alloc(), NSSize::new(plain::ICON_POINTS, plain::ICON_POINTS));
     ready.addRepresentation(&rep);
     ready
+}
+
+/// An empty bitmap of 8 bit RGBA in the device's colors.
+pub fn bitmap(wide: isize, high: isize) -> Option<Retained<NSBitmapImageRep>> {
+    // SAFETY: no planes are passed, so AppKit allocates the bitmap itself.
+    unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            wide,
+            high,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            0,
+            0,
+        )
+    }
 }
 
 /// The panel and its views, kept for the program's life.
@@ -319,14 +356,15 @@ pub struct AppKitPanel {
     pub divider: Retained<NSBox>,
     pub target: Retained<PanelTarget>,
     pub rows: Rc<RefCell<Rows>>,
+    showing: Showing,
 }
 
 impl AppKitPanel {
-    /// `init` and `build()`. `warm_up` orders the panel in once off screen
-    /// at alpha 0 and out again, and ranks [`plain::WARM_UP_QUERY`] once, as
-    /// Swift does at every launch; the selftest passes false, since that
-    /// puts a window on screen, if an invisible one.
-    pub fn build(mtm: MainThreadMarker, index: Rc<RefCell<AppIndex>>, warm_up: bool) -> Self {
+    /// `init` and `build()`. The panel is ordered in once off screen at
+    /// alpha 0 and out again, and [`plain::WARM_UP_QUERY`] ranked once, as
+    /// Swift does at every launch; not when it is held back, since that puts
+    /// a window on screen, if an invisible one.
+    pub fn build(mtm: MainThreadMarker, index: Rc<RefCell<AppIndex>>, showing: Showing) -> Self {
         let rows = Rc::new(RefCell::new(Rows::default()));
         let target = PanelTarget::new(mtm, rows.clone(), index.clone());
         let panel: Retained<LauncherPanel> = unsafe {
@@ -403,9 +441,9 @@ impl AppKitPanel {
         scroll.setVerticalScrollElasticity(NSScrollElasticity::None);
         effect.addSubview(&scroll);
 
-        let this = Self { panel, field, table, scroll, divider, target, rows };
+        let this = Self { panel, field, table, scroll, divider, target, rows, showing };
         this.layout(0);
-        if warm_up {
+        if showing == Showing::OnScreen {
             // Warm the window server and the drawing path once, off screen
             // and invisible, so the first hotkey costs no more than the others.
             this.panel.setAlphaValue(0.0);
@@ -454,7 +492,9 @@ impl PanelWindow for AppKitPanel {
             self.panel.setFrameTopLeftPoint(NSPoint::new(x, y));
         }
         self.panel.setAlphaValue(1.0);
-        self.panel.makeKeyAndOrderFront(None);
+        if self.showing == Showing::OnScreen {
+            self.panel.makeKeyAndOrderFront(None);
+        }
         self.panel.makeFirstResponder(Some(&self.field));
     }
 
@@ -476,6 +516,10 @@ impl PanelWindow for AppKitPanel {
     fn select(&mut self, row: usize) {
         self.select_row(row);
         self.table.scrollRowToVisible(row as isize);
+    }
+
+    fn selected_row(&self) -> Option<usize> {
+        usize::try_from(self.table.selectedRow()).ok()
     }
 }
 

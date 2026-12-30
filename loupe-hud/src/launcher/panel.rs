@@ -224,11 +224,20 @@ pub trait PanelWindow {
     fn show_rows(&mut self, rows: &[Candidate], selected: Option<usize>);
     /// `move`: select the row and scroll it into view, no reload.
     fn select(&mut self, row: usize);
+    /// `table.selectedRow`, None for -1. The table alone knows it: VoiceOver
+    /// selects a row, or a press let go outside does, with no action sent.
+    fn selected_row(&self) -> Option<usize>;
 }
 
 /// Opens an app bundle, bringing it forward.
 pub trait AppOpener {
     fn open_application(&mut self, path: &str);
+}
+
+impl<T: AppOpener + ?Sized> AppOpener for Box<T> {
+    fn open_application(&mut self, path: &str) {
+        (**self).open_application(path)
+    }
 }
 
 /// What Swift logs when Launch Services cannot open the app.
@@ -271,15 +280,13 @@ pub struct LauncherController<W: PanelWindow, O: AppOpener, D: Defaults> {
     defaults: D,
     frecency: Frecency,
     results: Vec<Candidate>,
-    /// `table.selectedRow`, None for -1.
-    selected: Option<usize>,
     shown: bool,
 }
 
 impl<W: PanelWindow, O: AppOpener, D: Defaults> LauncherController<W, O, D> {
     pub fn new(window: W, opener: O, defaults: D) -> Self {
         let frecency = Frecency::from_defaults(&defaults);
-        Self { window, opener, defaults, frecency, results: Vec::new(), selected: None, shown: false }
+        Self { window, opener, defaults, frecency, results: Vec::new(), shown: false }
     }
 
     pub fn is_shown(&self) -> bool {
@@ -289,10 +296,14 @@ impl<W: PanelWindow, O: AppOpener, D: Defaults> LauncherController<W, O, D> {
         &self.results
     }
     pub fn selected(&self) -> Option<usize> {
-        self.selected
+        self.window.selected_row()
     }
     pub fn window(&self) -> &W {
         &self.window
+    }
+    /// The window itself, for a measurement of it alone (`--timings`).
+    pub fn window_mut(&mut self) -> &mut W {
+        &mut self.window
     }
     pub fn frecency(&self) -> &Frecency {
         &self.frecency
@@ -310,7 +321,6 @@ impl<W: PanelWindow, O: AppOpener, D: Defaults> LauncherController<W, O, D> {
     /// The query clears on each show.
     pub fn show(&mut self, mouse: (f64, f64), screens: &[Rect], main: Option<Rect>) {
         self.results.clear();
-        self.selected = None;
         self.window.show(screen_for_mouse(mouse, screens, main).map(|s| top_left(&s)));
         self.shown = true;
     }
@@ -332,8 +342,7 @@ impl<W: PanelWindow, O: AppOpener, D: Defaults> LauncherController<W, O, D> {
     pub fn text_changed(&mut self, query: &str, index: &AppIndex, now: f64) {
         let f = &self.frecency;
         self.results = matcher::rank(query, index.candidates(), MAX_ROWS, |c| f.bonus(&c.path, now));
-        self.selected = if self.results.is_empty() { None } else { Some(0) };
-        self.window.show_rows(&self.results, self.selected);
+        self.window.show_rows(&self.results, (!self.results.is_empty()).then_some(0));
     }
 
     /// True when the panel took the key.
@@ -349,8 +358,7 @@ impl<W: PanelWindow, O: AppOpener, D: Defaults> LauncherController<W, O, D> {
     }
 
     /// A click on a row (the table's action, after it selected the row).
-    pub fn clicked(&mut self, row: Option<usize>, now: f64) {
-        self.selected = row;
+    pub fn clicked(&mut self, now: f64) {
         self.open_selected(now);
     }
 
@@ -358,14 +366,13 @@ impl<W: PanelWindow, O: AppOpener, D: Defaults> LauncherController<W, O, D> {
         if self.results.is_empty() {
             return;
         }
-        let current = self.selected.map_or(-1, |s| s as i64);
+        let current = self.selected().map_or(-1, |s| s as i64);
         let row = (current + by).clamp(0, self.results.len() as i64 - 1) as usize;
-        self.selected = Some(row);
         self.window.select(row);
     }
 
     fn open_selected(&mut self, now: f64) {
-        let Some(c) = self.selected.and_then(|r| self.results.get(r)).cloned() else { return };
+        let Some(c) = self.selected().and_then(|r| self.results.get(r)).cloned() else { return };
         self.hide();
         self.frecency.record(&c.path, now);
         self.frecency.save_to(&mut self.defaults);
@@ -425,19 +432,27 @@ mod tests {
     #[derive(Default)]
     struct Window {
         calls: Vec<String>,
+        /// The table's own selection.
+        row: Option<usize>,
     }
     impl PanelWindow for Window {
         fn show(&mut self, top_left: Option<(f64, f64)>) {
             self.calls.push(format!("show {top_left:?}"));
+            self.row = None;
         }
         fn hide(&mut self) {
             self.calls.push("hide".into());
         }
         fn show_rows(&mut self, rows: &[Candidate], selected: Option<usize>) {
             self.calls.push(format!("rows {} {selected:?}", rows.len()));
+            self.row = selected;
         }
         fn select(&mut self, row: usize) {
             self.calls.push(format!("select {row}"));
+            self.row = Some(row);
+        }
+        fn selected_row(&self) -> Option<usize> {
+            self.row
         }
     }
     #[test]
@@ -548,8 +563,30 @@ mod tests {
         p.show((10.0, 10.0), &[SCREEN], None);
         p.text_changed("ma", &idx, 0.0);
         assert_eq!(p.results()[0].name, "Maps", "a recorded use ranks Maps over Mail");
-        p.clicked(Some(1), 0.0);
+        p.window.row = Some(1);
+        p.clicked(0.0);
         assert_eq!(p.opener.0, ["/Applications/Mail.app"]);
+    }
+
+    #[test]
+    fn return_opens_the_row_the_table_has_selected_whoever_selected_it() {
+        let idx = index();
+        let mut p = LauncherController::new(Window::default(), Opener::default(), Suite::default());
+        p.show((10.0, 10.0), &[SCREEN], None);
+        p.text_changed("ma", &idx, 0.0);
+        // VoiceOver selects the second row: the table sends no action.
+        p.window.row = Some(1);
+        p.key(Key::Down, 0.0);
+        assert_eq!(p.selected(), Some(2), "the arrow goes on from there");
+        p.window.row = Some(1);
+        p.key(Key::Return, 0.0);
+        assert_eq!(p.opener.0, ["/Applications/Maps.app"]);
+        // A click below the last row leaves none selected, and opens none.
+        p.show((10.0, 10.0), &[SCREEN], None);
+        p.text_changed("ma", &idx, 0.0);
+        p.window.row = None;
+        p.clicked(0.0);
+        assert!(p.is_shown() && p.opener.0.len() == 1);
     }
 
     #[test]

@@ -99,31 +99,54 @@ impl Candidate {
 ///
 /// Width: the Halfwidth and Fullwidth Forms block (U+FF00 to U+FFEF) and the
 /// ideographic space take their compatibility forms, which for those
-/// characters are exactly the width mappings. Case: Foundation's
-/// case-insensitive folding is full Unicode case folding with no context, so
-/// "ß" is "ss" and both "Σ" and the final "ς" are "σ" wherever they stand;
-/// ICU4X's `fold_string` is that folding. (A plain `to_lowercase` would keep
-/// "ß", and would give "ς" for a final "Σ" of the whole query but "σ" for the
-/// same letter folded alone in [`Candidate::new`], so a name typed exactly
-/// would not match.) Diacritics: decomposed, the combining marks dropped,
-/// recomposed. Then Swift's `lowercased()`, which puts back the few letters
-/// whose folded form is upper case (Cherokee); after the fold no "Σ" is left,
-/// so its final-sigma rule never applies.
+/// characters are exactly the width mappings. Diacritics: Foundation drops
+/// the marks of Latin, Greek and Cyrillic letters only ([`takes_accents`]);
+/// "ガ" is not "カ", and Arabic, Hebrew, Thai and Devanagari keep theirs.
+/// Case: Foundation's case-insensitive folding is full Unicode case folding
+/// with no context, so "ß" is "ss" and both "Σ" and the final "ς" are "σ"
+/// wherever they stand; ICU4X's `fold_string` is that folding. (A plain
+/// `to_lowercase` would keep "ß", and would give "ς" for a final "Σ" of the
+/// whole query but "σ" for the same letter folded alone in
+/// [`Candidate::new`], so a name typed exactly would not match.) It comes
+/// after the marks, or a Greek iota subscript would stay as a letter. Then
+/// Swift's `lowercased()`, which puts back the few letters whose folded form
+/// is upper case (Cherokee); after the fold no "Σ" is left, so its
+/// final-sigma rule never applies. Compared with Foundation's own answer for
+/// every letter on a Mac (`foundation_tests`).
 pub fn fold(s: &str) -> Vec<String> {
-    let widened: String = s
-        .chars()
-        .flat_map(|c| {
-            if ('\u{FF00}'..='\u{FFEF}').contains(&c) || c == '\u{3000}' {
-                std::iter::once(c).nfkc().collect::<Vec<_>>()
-            } else {
-                vec![c]
+    let widened = s.chars().flat_map(|c| {
+        if ('\u{FF00}'..='\u{FFEF}').contains(&c) || c == '\u{3000}' {
+            std::iter::once(c).nfkc().collect::<Vec<_>>()
+        } else {
+            vec![c]
+        }
+    });
+    let mut accents = false;
+    let bare: String = widened
+        .nfd()
+        .filter(|&c| {
+            if !is_combining_mark(c) {
+                accents = takes_accents(c);
             }
+            !(accents && is_nonspacing_mark(c))
         })
         .collect();
-    let folded = icu_casemap::CaseMapper::new().fold_string(&widened);
-    let bare: String = folded.nfd().filter(|c| !is_combining_mark(*c)).nfc().collect();
-    let lower = bare.to_lowercase();
+    let folded = icu_casemap::CaseMapper::new().fold_string(&bare);
+    let lower: String = folded.nfc().collect::<String>().to_lowercase();
     lower.graphemes(true).map(str::to_string).collect()
+}
+
+/// The marks Foundation drops: the nonspacing ones, and the few others that
+/// Unicode has extend a letter as those do (Grapheme_Extend).
+fn is_nonspacing_mark(c: char) -> bool {
+    use icu_properties::props::GraphemeExtend;
+    use icu_properties::CodePointSetData;
+    !c.is_ascii() && CodePointSetData::new::<GraphemeExtend>().contains(c)
+}
+
+/// Whether a decomposed letter loses its marks: the scripts before Armenian.
+fn takes_accents(base: char) -> bool {
+    base < '\u{0510}'
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -232,6 +255,8 @@ fn localized_standard_cmp(a: &str, b: &str) -> Ordering {
         .get_or_init(|| make(Strength::Secondary))
         .compare(a, b)
         .then_with(|| TERTIARY.get_or_init(|| make(Strength::Tertiary)).compare(a, b))
+        // "7", "07" and "007" collate alike: the shorter first.
+        .then_with(|| a.chars().count().cmp(&b.chars().count()))
         .then_with(|| a.cmp(b))
 }
 
@@ -245,6 +270,15 @@ const REFERENCE_DATE_SINCE_1970: f64 = 978_307_200.0;
 pub trait Defaults {
     fn data(&self, key: &str) -> Option<Vec<u8>>;
     fn set_data(&mut self, key: &str, data: Vec<u8>);
+}
+
+impl<T: Defaults + ?Sized> Defaults for Box<T> {
+    fn data(&self, key: &str) -> Option<Vec<u8>> {
+        (**self).data(key)
+    }
+    fn set_data(&mut self, key: &str, data: Vec<u8>) {
+        (**self).set_data(key, data)
+    }
 }
 
 /// One app's uses: how many, and the last, in seconds since 1970.
@@ -503,6 +537,17 @@ mod tests {
     }
 
     #[test]
+    fn only_latin_greek_and_cyrillic_letters_lose_their_marks() {
+        assert_eq!(fold("Öй"), ["o", "и"]);
+        assert_eq!(fold("ᾳ"), ["α"]);
+        // Foundation keeps the voicing of kana and the points of Hebrew.
+        assert_eq!(fold("ガ"), ["ガ"]);
+        assert_eq!(tier(&fold("か"), &c("がくしゅう")), None);
+        assert_eq!(fold("ئ"), ["ئ"]);
+        assert_eq!(fold("ｶﾞ"), ["ガ"]);
+    }
+
+    #[test]
     fn cherokee_stays_lower_case_after_the_fold() {
         // Case folding maps Cherokee small letters to capitals; Swift's
         // `lowercased()` after the folding brings them back.
@@ -513,5 +558,74 @@ mod tests {
     #[test]
     fn fullwidth_letters_fold_to_their_ascii_forms() {
         assert_eq!(fold("ＳＡＦＡＲＩ"), fold("safari"));
+    }
+}
+
+/// The matcher against Foundation itself (macOS only): the folding and the
+/// order Swift's launcher asks it for.
+#[cfg(all(test, target_os = "macos"))]
+mod foundation_tests {
+    use super::*;
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::NSString;
+
+    /// `s.folding(options: [.caseInsensitive, .diacriticInsensitive,
+    /// .widthInsensitive], locale: nil).lowercased()`.
+    fn foundation_fold(s: &str) -> Vec<String> {
+        let options: usize = 1 | 128 | 256;
+        let s = NSString::from_str(s);
+        let none: Option<&AnyObject> = None;
+        let folded: Retained<NSString> = unsafe { msg_send![&s, stringByFoldingWithOptions: options, locale: none] };
+        folded.to_string().to_lowercase().graphemes(true).map(|g| g.nfc().collect()).collect()
+    }
+
+    #[test]
+    fn every_letter_folds_as_foundation_folds_it() {
+        let mut wrong = Vec::new();
+        for c in ('\u{20}'..='\u{1FFFF}').filter(|c| c.is_alphanumeric()) {
+            // Not followed, as no app is named with them: the manuscript
+            // variants of Cyrillic, which Foundation does not fold, and an
+            // Indic vowel sign of two parts written after a Latin letter.
+            let two_parts = is_combining_mark(c) && std::iter::once(c).nfd().count() > 1;
+            if ('\u{1C80}'..='\u{1C88}').contains(&c) || two_parts {
+                continue;
+            }
+            for s in [c.to_string(), format!("a{c}")] {
+                let (ours, theirs) = (fold(&s), foundation_fold(&s));
+                if ours != theirs {
+                    wrong.push(format!("U+{:04X} {s:?}: {ours:?}, Foundation {theirs:?}", c as u32));
+                }
+            }
+        }
+        for w in &wrong { println!("{w}"); }
+        assert!(wrong.is_empty(), "{} differ", wrong.len());
+    }
+
+    #[test]
+    fn names_stand_in_finders_order() {
+        let mut names = vec![
+            "Mail", "mail", "Maps", "MAPS", "App 2", "App 10", "app 2", "App2", "App-2", "App_2", "Café", "Cafe", "cafe", "Cafè",
+            "Öffnen", "Offnen", "zebra", "Ångström", "Angstrom", "1Password", "1password", "7", "07", "007", "Ｍａｉｌ", "微信", "企业微信",
+            "Яндекс", "ウェブ", "うぇぶ", "ｳｪﾌﾞ", "العربية", "עברית", "R", "r", "Σ", "σ", "ß", "ss", "SS", "æ", "ae", "A+", "A-", "A.", "A B", "AB", "a b",
+        ];
+        if let Ok(dir) = std::fs::read_dir("/System/Applications") {
+            for e in dir.flatten() {
+                names.push(Box::leak(e.file_name().to_string_lossy().into_owned().into_boxed_str()));
+            }
+        }
+        let mut wrong = Vec::new();
+        for a in &names {
+            for b in &names {
+                let theirs: isize = unsafe { msg_send![&NSString::from_str(a), localizedStandardCompare: &*NSString::from_str(b)] };
+                let ours = localized_standard_cmp(a, b) as isize;
+                if ours != theirs {
+                    wrong.push(format!("{a:?} {b:?}: {ours}, Foundation {theirs}"));
+                }
+            }
+        }
+        for w in &wrong { println!("{w}"); }
+        assert!(wrong.is_empty(), "{} differ", wrong.len());
     }
 }
