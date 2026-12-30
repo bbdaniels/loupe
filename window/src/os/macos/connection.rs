@@ -1,7 +1,7 @@
 // let () = msg_send! is a common pattern for objc
 #![allow(clippy::let_unit_value)]
 
-use super::nsstring_to_str;
+use super::{nsstring, nsstring_to_str};
 use super::window::WindowInner;
 use crate::connection::ConnectionOps;
 use crate::macos::from_yes_no;
@@ -10,7 +10,7 @@ use crate::screen::{ScreenInfo, Screens};
 use crate::spawn::*;
 use crate::Appearance;
 use cocoa::appkit::{NSApp, NSApplication, NSApplicationActivationPolicyRegular, NSScreen};
-use cocoa::base::{id, nil};
+use cocoa::base::{id, nil, NO};
 use cocoa::foundation::{NSArray, NSInteger};
 use objc::runtime::Object;
 use objc::*;
@@ -27,6 +27,21 @@ pub struct Connection {
     pub(crate) gl_connection: RefCell<Option<Rc<crate::egl::GlConnection>>>,
 }
 
+/// Keep macOS AutoFill out of Loupe's windows. It takes any view with text
+/// input for a form field, and its helper joins the chain that receives the
+/// keys to look for one-time codes; on 2026-12-27 Enter then stopped
+/// reaching a tab. AppKit reads this default once, at its first use, so it
+/// is registered before the application object exists. The name is macOS
+/// 27's (read in 27.3's AppKit); `NSAutoFillHeuristicControllerEnabled`,
+/// which other apps set for macOS 26, has no effect there.
+unsafe fn turn_off_autofill() {
+    let off: id = msg_send![class!(NSNumber), numberWithBool: NO];
+    let key = nsstring("NSAutoFillHeuristicsEnabled");
+    let defaults: id = msg_send![class!(NSUserDefaults), standardUserDefaults];
+    let values: id = msg_send![class!(NSDictionary), dictionaryWithObject: off forKey: *key];
+    let () = msg_send![defaults, registerDefaults: values];
+}
+
 impl Connection {
     pub(crate) fn create_new() -> anyhow::Result<Self> {
         // Ensure that the SPAWN_QUEUE is created; it will have nothing
@@ -34,6 +49,7 @@ impl Connection {
         SPAWN_QUEUE.run();
 
         unsafe {
+            turn_off_autofill();
             let ns_app = NSApp();
             ns_app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
 
