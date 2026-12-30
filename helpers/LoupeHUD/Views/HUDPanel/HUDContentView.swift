@@ -95,9 +95,9 @@ enum FixedTab: String, CaseIterable {
     // Tab order is the enum declaration order. History first.
     //
     // Killed tabs kept inert in services (push notif, permission watcher,
-    // AgentsService standalone tab, obsidian
-    // Notes tab — Daily Notes are now in Today; the Claude tab, which
-    // browsed skills, agents, hooks and settings, went 2026-11-11). Raw
+    // obsidian Notes tab — Daily Notes are now in Today; the Claude tab, which
+    // browsed skills, agents, hooks and settings, went 2026-11-11; the Agents
+    // tab, deleted 2026-12-30). Raw
     // values stay so hiddenTabs UserDefaults entries from older builds keep
     // meaning; a saved raw value with no case is dropped on read.
     case history

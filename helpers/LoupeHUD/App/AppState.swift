@@ -31,8 +31,7 @@ class AppState: ObservableObject {
         // Reap stale background sessions. The daemon never flushes a terminal
         // state when a worker dies abnormally, so `~/.claude/jobs` fills with
         // sessions frozen at "blocked" that `claude agents` renders as
-        // awaiting input forever. Scan and delete run off-main; doing it here
-        // rather than only on Agents-tab open is what makes it automatic.
+        // awaiting input forever. Scan and delete run off-main.
         AgentsService.reapStaleAtLaunch()
 
         // Live sessions from launch, not from the first look at the panel:

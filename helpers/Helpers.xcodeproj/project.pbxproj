@@ -79,7 +79,6 @@
 		82B8552BEA941E2A6E618CE5 /* VaultAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB4E9127D4A13D3BC4C65F90 /* VaultAccess.swift */; };
 		82D473316F4D5139FE345E70 /* SessionFiling.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1FE848611F85F85EA518E26 /* SessionFiling.swift */; };
 		833FE3D10B67FFB097E0008E /* PanelPlacement.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D040C326EFCD8DCF451CB8E /* PanelPlacement.swift */; };
-		83685F9C7C0310B641A14364 /* AgentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59167C32D2BA6FB4876D2FF9 /* AgentsView.swift */; };
 		8374C2533A8AD7823D34B0F1 /* ScreenCoverService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AB8A6EF27A4E0BA8F01594B /* ScreenCoverService.swift */; };
 		85D4F04627E94F912A95BC08 /* AppMatcherTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99C9C15C0C01355419E81C86 /* AppMatcherTests.swift */; };
 		88B3961736176566A7114A33 /* SSEMCPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF44C9C7E4CC7F43EE776328 /* SSEMCPClient.swift */; };
@@ -102,7 +101,6 @@
 		AD669C033A8806C6D5120318 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 318CD23D7198E573C18BE956 /* Assets.xcassets */; };
 		AFCC608F5F945980DD2C33F1 /* VaultTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 069A63D47B62C6AB31D06D3A /* VaultTabView.swift */; };
 		B1C63591847530257CD235AD /* VaultSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD5CDD3FCD31C2C3C3A788FE /* VaultSettings.swift */; };
-		B26B181587F1BE14F2DE4EFB /* hud-slack-mcp.py in Resources */ = {isa = PBXBuildFile; fileRef = 3D466E3700800BAF3EAB477F /* hud-slack-mcp.py */; };
 		B55F63F4F91F3DACC7F234D5 /* AppMatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = B65E80FEB403AF2F9F277476 /* AppMatcher.swift */; };
 		B56BBF7686CF8E6F4CDEABB9 /* SessionLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1950B0FEAAFD630865DD1C04 /* SessionLinkTests.swift */; };
 		B5BF29B605521D0E0900FC5F /* PanelToggle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60D84D554A99093C2EDB7D42 /* PanelToggle.swift */; };
@@ -172,7 +170,6 @@
 		3A37BD3A986597F734CDA18E /* StdioMCPClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StdioMCPClient.swift; sourceTree = "<group>"; };
 		3B1F9747B50546AE206D06C9 /* ObsidianMarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObsidianMarkdownView.swift; sourceTree = "<group>"; };
 		3BE2BB7420A38F7A92819EB3 /* MCPServerManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPServerManager.swift; sourceTree = "<group>"; };
-		3D466E3700800BAF3EAB477F /* hud-slack-mcp.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = "hud-slack-mcp.py"; sourceTree = "<group>"; };
 		3F7FC7C3E0A609FD941C2BBB /* UsageService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageService.swift; sourceTree = "<group>"; };
 		40B48E28CF5F1E2CD5269F2E /* HelpersTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = HelpersTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		469D7F4A0B398A6682E8DB9E /* SecretsVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretsVault.swift; sourceTree = "<group>"; };
@@ -186,7 +183,6 @@
 		57B89F5E6AC246FF151E650E /* Tooltip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tooltip.swift; sourceTree = "<group>"; };
 		580CF47DBD1461EBF72BFD53 /* VaultProjectTreeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultProjectTreeTests.swift; sourceTree = "<group>"; };
 		58F038711063F4CDE2D1E335 /* LoupeHUD.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LoupeHUD.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		59167C32D2BA6FB4876D2FF9 /* AgentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsView.swift; sourceTree = "<group>"; };
 		5A4725432474A01A0120D3D8 /* SnapLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnapLayout.swift; sourceTree = "<group>"; };
 		5E2E4FDD7E89486553A0A080 /* EditorPanelManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorPanelManager.swift; sourceTree = "<group>"; };
 		6081467374463A1A45B42A8F /* DictationLight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictationLight.swift; sourceTree = "<group>"; };
@@ -392,7 +388,6 @@
 			isa = PBXGroup;
 			children = (
 				318CD23D7198E573C18BE956 /* Assets.xcassets */,
-				3D466E3700800BAF3EAB477F /* hud-slack-mcp.py */,
 				A18EECBC4C5FFA141A508694 /* Info.plist */,
 				9044B75335D90B34D9069B82 /* ntfy-notify.sh */,
 				790814F8021C730BEF93828D /* permission-watcher.sh */,
@@ -446,7 +441,6 @@
 			isa = PBXGroup;
 			children = (
 				F18B2FE6C93EF40DB0E0DEF2 /* StripHosting.swift */,
-				B82AC7104E4523F6A34A9A46 /* Agents */,
 				A30EBC3600D6EEA3FE6E46EB /* Ask */,
 				28977C22CE7A106EF21D977F /* Editor */,
 				32D3D0D6EC1271CEDC089C5B /* HUDPanel */,
@@ -494,14 +488,6 @@
 				0F5FE2BE02484A94F7EBD12D /* LoupeKit */,
 			);
 			name = Packages;
-			sourceTree = "<group>";
-		};
-		B82AC7104E4523F6A34A9A46 /* Agents */ = {
-			isa = PBXGroup;
-			children = (
-				59167C32D2BA6FB4876D2FF9 /* AgentsView.swift */,
-			);
-			path = Agents;
 			sourceTree = "<group>";
 		};
 		D42AE725838F0FE8D3FB67B3 /* Models */ = {
@@ -676,7 +662,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				AD669C033A8806C6D5120318 /* Assets.xcassets in Resources */,
-				B26B181587F1BE14F2DE4EFB /* hud-slack-mcp.py in Resources */,
 				77FB2895A0A9FCCF862AA32F /* ntfy-notify.sh in Resources */,
 				4F039756CBE4964EB79EBD90 /* permission-watcher.sh in Resources */,
 			);
@@ -767,7 +752,6 @@
 				C339BD85AACF240F71C97386 /* ActiveTasks.swift in Sources */,
 				F42B7F926E7D17F4D5CB45B7 /* AgentModels.swift in Sources */,
 				4B83B8C0636BA4649CF1326C /* AgentsService.swift in Sources */,
-				83685F9C7C0310B641A14364 /* AgentsView.swift in Sources */,
 				2F469110213C347EACEA6B36 /* AppState.swift in Sources */,
 				1DD3624BBB9C400B4E756173 /* AskBox.swift in Sources */,
 				A21B7BF9AF82AB59104E1F93 /* AskBoxWatch.swift in Sources */,

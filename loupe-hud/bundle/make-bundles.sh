@@ -30,9 +30,8 @@
 #                       (<asset>.png, <asset>@2x.png, <asset>@3x.png, which
 #                       loupe-hud/src/assets.rs reads), the app icon as
 #                       AppIcon.icns (the appiconset's PNGs, unchanged, in
-#                       an icns container), and the three scripts Xcode
-#                       copies (hud-slack-mcp.py, ntfy-notify.sh,
-#                       permission-watcher.sh). There is no Assets.car:
+#                       an icns container), and the two scripts Xcode
+#                       copies (ntfy-notify.sh, permission-watcher.sh). There is no Assets.car:
 #                       Linux has no asset catalog compiler.
 #
 #   Loupe Launcher.app/Contents/
@@ -94,7 +93,7 @@ HUD_RESOURCES=$HELPERS/LoupeHUD/Resources
 CATALOG=$HUD_RESOURCES/Assets.xcassets
 # The files Xcode copies into LoupeHUD's Resources besides the catalog
 # (Helpers.xcodeproj, the LoupeHUD target's Resources phase).
-HUD_SCRIPTS=(hud-slack-mcp.py ntfy-notify.sh permission-watcher.sh)
+HUD_SCRIPTS=(ntfy-notify.sh permission-watcher.sh)
 
 [[ -d $BIN ]] || { echo "No binaries folder $BIN." >&2; exit 2; }
 mkdir -p "$OUT"

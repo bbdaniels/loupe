@@ -69,7 +69,7 @@ fn both_bundles_have_the_swift_builds_layout() {
     let icns = std::fs::read(resources.join("AppIcon.icns")).unwrap();
     assert_eq!(&icns[..4], b"icns");
     assert_eq!(u32::from_be_bytes(icns[4..8].try_into().unwrap()) as usize, icns.len());
-    for script in ["hud-slack-mcp.py", "ntfy-notify.sh", "permission-watcher.sh"] {
+    for script in ["ntfy-notify.sh", "permission-watcher.sh"] {
         assert!(resources.join(script).is_file(), "{script}");
     }
     let resolved = assets::resources_dir_for(&hud.join("Contents/MacOS/LoupeHUD"));

@@ -1,6 +1,5 @@
 //! `AgentsService` (helpers/LoupeHUD/Services/AgentsService.swift): the
-//! live session list of the Agents tab and the Projects lines, the verbs on
-//! a Mac daemon session (dispatch, stop, respawn, rm, logs), the stale
+//! live session list behind the Projects lines and the menu, the stale
 //! session reaper, a session's end through its machine's gate, and THE way a
 //! click opens a session (a Loupe tab, its claude.ai page, or an adoption on
 //! the iMac).
@@ -8,7 +7,7 @@
 //! The decisions are plain functions over their inputs: the attach keys and
 //! [`scan_attaches`], [`resolve_name`] and [`first_user_prompt`],
 //! [`build_rows`] (the whole of `reload` but its effects), [`tab_lights`],
-//! [`dispatch_args`], [`stale_debris_ids`], [`end_command`] and
+//! [`stale_debris_ids`], [`end_command`] and
 //! [`link_row`]. [`AgentsService`] holds the effects: the gate caches
 //! ([`GateLive`], [`HostProcs`]), Loupe's command line, the lights file, the
 //! two second poll, the `claude` verbs and the open routing.
@@ -520,32 +519,7 @@ pub fn mac_tabs(rows: &[AgentSession]) -> (Vec<wezterm::MacTab>, HashMap<String,
     (tabs, by_key)
 }
 
-// MARK: The verbs
-
-/// `dispatch(prompt:name:directory:)`'s arguments, else the error it shows.
-/// Without a folder the daemon would root the session at the HUD's cwd, so
-/// one is required; an empty name lets the daemon name it.
-pub fn dispatch_args(prompt: &str, name: &str, directory: &str) -> Result<Vec<String>, String> {
-    let p = trim_ws(prompt);
-    if crate::sessions::char_count(p) < 4 {
-        return Err("Prompt too short.".into());
-    }
-    if !Path::new(directory).is_dir() {
-        return Err(format!("Dispatch target is not a directory: {directory}"));
-    }
-    let mut args = vec!["--bg".to_string()];
-    let n = trim_ws(name);
-    if !n.is_empty() {
-        args.extend(["--name".to_string(), n.to_string()]);
-    }
-    args.push(p.to_string());
-    Ok(args)
-}
-
-/// What a failed verb leaves in `lastError`.
-pub fn verb_failure(args: &[String], output: &str) -> String {
-    format!("claude {} failed: {}", args.first().map(String::as_str).unwrap_or(""), prefix(output, 160))
-}
+// MARK: Running `claude`
 
 /// `AgentsService.runCapture`: `claude` (through `/usr/bin/env` when the
 /// path is not absolute) with stdout and stderr together, capped, in `cwd`
@@ -999,44 +973,6 @@ impl AgentsService {
         }
     }
 
-    /// Fire a `claude` verb on a thread, then reload once it returns.
-    fn run(&self, args: Vec<String>, cwd: Option<String>) {
-        let claude = claude_path(&self.deps.home);
-        let me = self.me.clone();
-        std::thread::spawn(move || {
-            let (code, output) = claude_capture(&claude, &args, cwd.as_deref());
-            let Some(s) = me.upgrade() else { return };
-            if code != 0 {
-                s.set_error(Some(verb_failure(&args, &output)));
-            }
-            s.reload();
-        });
-    }
-
-    pub fn dispatch(&self, prompt: &str, name: &str, directory: &str) {
-        match dispatch_args(prompt, name, directory) {
-            Ok(args) => self.run(args, Some(directory.to_string())),
-            Err(e) => self.set_error(Some(e)),
-        }
-    }
-
-    pub fn stop(&self, id: &str) {
-        self.run(vec!["stop".into(), id.into()], None);
-    }
-
-    pub fn respawn(&self, id: &str) {
-        self.run(vec!["respawn".into(), id.into()], None);
-    }
-
-    pub fn remove(&self, id: &str) {
-        self.run(vec!["rm".into(), id.into()], None);
-    }
-
-    /// `fetchLogs`: recent output for the logs sheet. Blocks.
-    pub fn fetch_logs(&self, id: &str) -> String {
-        claude_capture(&claude_path(&self.deps.home), &["logs".to_string(), id.to_string()], None).1
-    }
-
     /// `reapStale()`: `claude rm` every stale row, in turn on one thread.
     /// Returns how many it will try.
     ///
@@ -1162,7 +1098,7 @@ impl AgentsService {
         true
     }
 
-    /// `open(id:)`: for the Agents tab and the menu bar, which hold an id.
+    /// `open(id:)`: for the menu bar, which holds an id.
     pub fn open_id(&self, id: &str) -> bool {
         let found = self.state().agents.into_iter().find(|a| a.id == id);
         found.is_some_and(|a| self.open(&a))
@@ -1502,17 +1438,6 @@ mod tests {
     }
 
     #[test]
-    fn a_dispatch_needs_a_prompt_of_four_characters_and_a_folder() {
-        let d = TempDir::new("agents-dispatch");
-        let dir = d.str();
-        assert_eq!(dispatch_args("  abc ", "", &dir), Err("Prompt too short.".into()));
-        assert_eq!(dispatch_args("abcd", "", "/no/such"), Err("Dispatch target is not a directory: /no/such".into()));
-        assert_eq!(dispatch_args(" do it ", "", &dir), Ok(vec!["--bg".to_string(), "do it".to_string()]));
-        assert_eq!(dispatch_args("do it", " n ", &dir).unwrap(), ["--bg", "--name", "n", "do it"]);
-        assert_eq!(verb_failure(&["stop".to_string()], &"x".repeat(200)), format!("claude stop failed: {}", "x".repeat(160)));
-    }
-
-    #[test]
     fn a_claude_that_is_not_a_path_runs_through_env_in_its_folder() {
         let d = TempDir::new("agents-capture");
         let dir = d.str();
@@ -1799,9 +1724,9 @@ mod tests {
             let st = weak.upgrade().map(|s| s.state()).unwrap_or_default();
             log.lock().unwrap().push((st.last_refresh.is_some(), st.last_error));
         }));
-        // A verb refused before it runs publishes its error at once.
-        service.dispatch("", "", "");
-        assert_eq!(*seen.lock().unwrap(), [(false, Some("Prompt too short.".to_string()))]);
+        // An error is published at once.
+        service.set_error(Some("no".into()));
+        assert_eq!(*seen.lock().unwrap(), [(false, Some("no".to_string()))]);
         // The reload's own list comes next: the reloads its fetches start
         // wait for it to end.
         service.reload();

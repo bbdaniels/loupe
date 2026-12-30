@@ -6,7 +6,7 @@ import os
 private let logger = Logger(subsystem: "com.bbdaniels.loupe.hud", category: "AgentsService")
 
 /// Reads the Claude Code daemon's on-disk state and exposes it as live
-/// `AgentSession` rows, plus the documented scriptable management verbs.
+/// `AgentSession` rows, and opens, ends and sweeps them.
 ///
 /// Sources (see https://code.claude.com/docs/en/agent-view):
 ///   ~/.claude/daemon/roster.json   → workers currently alive (pid, cwd)
@@ -22,7 +22,6 @@ final class AgentsService: ObservableObject {
     /// (`HostProcs`), each listed under its project with a stop button.
     @Published private(set) var lostTrees: [StrayTree] = []
     @Published private(set) var lastError: String?
-    @Published private(set) var lastRefresh: Date?
 
     private var pollTimer: DispatchSourceTimer?
     /// Throttles the automatic sweep — `start()` fires on every tab
@@ -412,7 +411,6 @@ final class AgentsService: ObservableObject {
         }, now: now)
 
         self.agents = result
-        self.lastRefresh = Date()
         reopenMacTabs(result)
         self.lastError = result.isEmpty && jobDirs.isEmpty ? "No daemon jobs found in ~/.claude/jobs." : nil
     }
@@ -465,31 +463,6 @@ final class AgentsService: ObservableObject {
         return nil
     }
 
-    // MARK: - Manage (documented scriptable verbs)
-
-    /// Dispatch a new background session in `directory` (the chosen project's
-    /// repo root). Without a directory the daemon would root the session at
-    /// LoupeHUD's cwd (`/`), so a target is required. Empty name → daemon
-    /// auto-names it.
-    func dispatch(prompt: String, name: String, directory: String) {
-        let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard p.count >= 4 else { lastError = "Prompt too short."; return }
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: directory, isDirectory: &isDir), isDir.boolValue else {
-            lastError = "Dispatch target is not a directory: \(directory)"
-            return
-        }
-        var args = ["--bg"]
-        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !n.isEmpty { args += ["--name", n] }
-        args.append(p)
-        run(args, cwd: directory)
-    }
-
-    func stop(_ id: String)    { run(["stop", id], cwd: nil) }
-    func respawn(_ id: String) { run(["respawn", id], cwd: nil) }
-    func remove(_ id: String)  { run(["rm", id], cwd: nil) }
-
     // MARK: - Reap stale sessions
 
     /// How long a dead-but-non-terminal session is kept before the reaper
@@ -519,8 +492,7 @@ final class AgentsService: ObservableObject {
     /// Disk-only scan for stale ids, applying the same predicate as `reapable`
     /// but reading just the four fields it needs. No `ps` spawn, no transcript
     /// reads, no name resolution — cheap enough to run off-main at launch,
-    /// which is what makes the reaper autonomous rather than something that
-    /// only happens when you remember to open the Agents tab.
+    /// which is what makes the reaper autonomous.
     nonisolated static func staleDebrisIDs(olderThan cutoff: Date) -> [String] {
         let fm = FileManager.default
         let alive = readRoster()
@@ -552,8 +524,7 @@ final class AgentsService: ObservableObject {
     }
 
     /// Launch-time sweep: scan and delete entirely off the main actor. Called
-    /// from `AppState.setup()`, so debris is cleared even in a session where
-    /// the Agents tab is never opened.
+    /// from `AppState.setup()`.
     nonisolated static func reapStaleAtLaunch() {
         Task.detached(priority: .utility) {
             let cutoff = Date().addingTimeInterval(-staleReapAge)
@@ -713,8 +684,8 @@ final class AgentsService: ObservableObject {
         return WezTerm.activateApp()
     }
 
-    /// Open the session with this id through `open`. For the Agents tab and
-    /// the menu bar, which hold an id, not a session. A session opened with
+    /// Open the session with this id through `open`. For the menu bar,
+    /// which holds an id, not a session. A session opened with
     /// `claude attach` only detaches when its tab closes.
     @discardableResult
     func open(id: String) -> Bool {
@@ -763,25 +734,6 @@ final class AgentsService: ObservableObject {
         alert.informativeText = detail
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
-    }
-
-    /// Fetch recent output for the logs sheet.
-    func fetchLogs(_ id: String) async -> String {
-        await Self.runCapture(Self.resolveClaude(), ["logs", id], cwd: nil).output
-    }
-
-    /// Fire a claude verb, then refresh once it returns.
-    private func run(_ args: [String], cwd: String?) {
-        let claude = Self.resolveClaude()
-        Task.detached {
-            let r = await Self.runCapture(claude, args, cwd: cwd)
-            await MainActor.run {
-                if r.code != 0 {
-                    self.lastError = "claude \(args.first ?? "") failed: \(r.output.prefix(160))"
-                }
-                self.reload()
-            }
-        }
     }
 
     nonisolated private static func resolveClaude() -> String {

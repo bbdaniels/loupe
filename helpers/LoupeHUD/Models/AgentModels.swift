@@ -133,32 +133,6 @@ enum AgentDisplayState: Equatable {
         }
     }
 
-    var systemImage: String {
-        switch self {
-        case .working: return "circle.dotted.circle"
-        case .needsInput: return "questionmark.circle.fill"
-        case .idle: return "pause.circle"
-        case .completed: return "checkmark.circle.fill"
-        case .failed: return "xmark.octagon.fill"
-        case .stopped: return "stop.circle"
-        case .detached: return "moon.zzz"
-        case .other: return "circle"
-        }
-    }
-
-    var color: Color {
-        switch self {
-        case .working: return .blue
-        case .needsInput: return .yellow
-        case .idle: return .secondary
-        case .completed: return .green
-        case .failed: return .red
-        case .stopped: return .gray
-        case .detached: return .secondary
-        case .other: return .secondary
-        }
-    }
-
     /// Group buckets. Open work that needs you floats to the top; sessions
     /// not open in any window sink to the very bottom (`.detached`, rank 4),
     /// below even Completed — they are alive but demand nothing from you.
@@ -169,16 +143,6 @@ enum AgentDisplayState: Equatable {
         case .idle: return 2
         case .completed, .failed, .stopped, .other: return 3
         case .detached: return 4
-        }
-    }
-
-    var groupTitle: String {
-        switch self {
-        case .needsInput: return "Needs input"
-        case .working: return "Working"
-        case .idle: return "Idle"
-        case .completed, .failed, .stopped, .other: return "Completed"
-        case .detached: return "Detached"
         }
     }
 }
@@ -281,14 +245,6 @@ struct AgentSession: Identifiable, Equatable {
                 transcriptMtime: transcriptMtime)
     }
 
-    /// True iff the transcript was touched in the last 30s — used by the
-    /// row as a "moving right now" hint independent of the bucketed state,
-    /// since the daemon's snapshot can lag well past that.
-    var hasRecentTranscriptActivity: Bool {
-        guard let m = transcriptMtime else { return false }
-        return Date().timeIntervalSince(m) < 30
-    }
-
     /// True iff this row is stale debris the reaper may delete.
     ///
     /// The daemon writes `state.json` event-driven and never flushes a
@@ -349,7 +305,7 @@ struct AgentSession: Identifiable, Equatable {
     /// or not; nil for a dead one. What the Projects rows show and count:
     /// every running session is a line under its project (Ben, 2026-11-03:
     /// one list of every session, matching the phone and claude.ai). `bucket`
-    /// keeps the Agents tab's `.detached` grouping on top of it.
+    /// adds `.detached` on top of it.
     var liveState: AgentDisplayState? {
         guard isAlive else { return nil }
         switch display {
@@ -383,8 +339,4 @@ struct AgentSession: Identifiable, Equatable {
         guard !c.isEmpty else { return "—" }
         return URL(fileURLWithPath: c).lastPathComponent
     }
-
-    /// Process-liveness glyph, like the icon *shape* in agent view
-    /// (`✻` alive vs `∙` exited).
-    var livenessLabel: String { isAlive ? "alive" : "exited" }
 }

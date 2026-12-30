@@ -2,10 +2,6 @@
 //! and the dot on its Projects line (`SessionLight.of`). Ported from
 //! helpers/LoupeHUD/Models/AgentModels.swift and, for `SessionLight.of` and
 //! `tabbedFirst`, helpers/LoupeHUD/Services/VaultProjectTree.swift.
-//!
-//! The colors are SwiftUI's; here they are named (`StateColor`) for the
-//! panel to draw. The SF Symbol names are kept as strings: drawing them
-//! needs AppKit, which is the panel's work.
 
 use super::trim_spaces;
 use crate::lights::Light;
@@ -26,17 +22,6 @@ pub enum AgentDisplayState {
     /// Presentation only: alive and not terminal, with no terminal open.
     Detached,
     Other(String),
-}
-
-/// SwiftUI's colors as the rows use them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StateColor {
-    Blue,
-    Yellow,
-    Secondary,
-    Green,
-    Red,
-    Gray,
 }
 
 impl AgentDisplayState {
@@ -123,32 +108,6 @@ impl AgentDisplayState {
         }
     }
 
-    /// The SF Symbol's name.
-    pub fn system_image(&self) -> &'static str {
-        match self {
-            Self::Working => "circle.dotted.circle",
-            Self::NeedsInput => "questionmark.circle.fill",
-            Self::Idle => "pause.circle",
-            Self::Completed => "checkmark.circle.fill",
-            Self::Failed => "xmark.octagon.fill",
-            Self::Stopped => "stop.circle",
-            Self::Detached => "moon.zzz",
-            Self::Other(_) => "circle",
-        }
-    }
-
-    pub fn color(&self) -> StateColor {
-        match self {
-            Self::Working => StateColor::Blue,
-            Self::NeedsInput => StateColor::Yellow,
-            Self::Idle => StateColor::Secondary,
-            Self::Completed => StateColor::Green,
-            Self::Failed => StateColor::Red,
-            Self::Stopped => StateColor::Gray,
-            Self::Detached | Self::Other(_) => StateColor::Secondary,
-        }
-    }
-
     pub fn group_rank(&self) -> i32 {
         match self {
             Self::NeedsInput => 0,
@@ -156,16 +115,6 @@ impl AgentDisplayState {
             Self::Idle => 2,
             Self::Completed | Self::Failed | Self::Stopped | Self::Other(_) => 3,
             Self::Detached => 4,
-        }
-    }
-
-    pub fn group_title(&self) -> &'static str {
-        match self {
-            Self::NeedsInput => "Needs input",
-            Self::Working => "Working",
-            Self::Idle => "Idle",
-            Self::Completed | Self::Failed | Self::Stopped | Self::Other(_) => "Completed",
-            Self::Detached => "Detached",
         }
     }
 }
@@ -262,11 +211,6 @@ impl AgentSession {
         )
     }
 
-    /// The transcript was written under 30 s before `now`.
-    pub fn has_recent_transcript_activity(&self, now: f64) -> bool {
-        self.transcript_mtime.is_some_and(|m| now - m < 30.0)
-    }
-
     pub fn is_stale_debris(&self, cutoff: f64) -> bool {
         Self::is_stale_debris_rule(
             &self.raw_state,
@@ -360,10 +304,6 @@ impl AgentSession {
         }
         last_path_component(c)
     }
-
-    pub fn liveness_label(&self) -> &'static str {
-        if self.is_alive { "alive" } else { "exited" }
-    }
 }
 
 /// `SessionLight.holdingAfter`.
@@ -434,7 +374,6 @@ mod tests {
     fn labels_fold_other_states_and_groups_rank_detached_last() {
         assert_eq!(AgentDisplayState::Other(String::new()).label(), "Unknown");
         assert_eq!(AgentDisplayState::Other("on HOLD".into()).label(), "On Hold");
-        assert_eq!(AgentDisplayState::Other("x".into()).group_title(), "Completed");
         assert_eq!(AgentDisplayState::Detached.group_rank(), 4);
         assert_eq!(AgentDisplayState::NeedsInput.group_rank(), 0);
     }
@@ -488,9 +427,6 @@ mod tests {
         assert_eq!(s.project_name(), "—");
         s.cwd = " /Users/x/Projects/loupe ".into();
         assert_eq!(s.project_name(), "loupe");
-        s.transcript_mtime = Some(100.0);
-        assert!(s.has_recent_transcript_activity(129.0));
-        assert!(!s.has_recent_transcript_activity(130.0));
     }
 
     #[test]

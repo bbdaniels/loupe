@@ -7,7 +7,7 @@ LoupeHUD and Loupe Launcher as Rust programs. They are written to replace the Sw
 | `loupe-hud` | LoupeHUD | The gem in the menu bar and its menu, the main panel (Projects, Sessions, Today and Ask), note windows, the inline editor, the ask box, the hotkeys, the screen cover, the menu bar hiding, and the services behind them |
 | `loupe-launcher` | Loupe Launcher | The application launcher (Command-Space) and the window snapping |
 
-Left out on purpose: the Agents tab, which the Swift app no longer shows, and the MCP and Slack code. The remaining differences from Swift are named in the comments where they are made: AppKit does not draw everything as SwiftUI does.
+Left out on purpose: the unused MCP client in `helpers/LoupeHUD/MCP`. The remaining differences from Swift are named in the comments where they are made: AppKit does not draw everything as SwiftUI does.
 
 ## Run
 
