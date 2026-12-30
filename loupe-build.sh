@@ -8,8 +8,9 @@
 # stays at ~/.config/wezterm, so upstream merges stay clean and `wezterm cli`
 # keeps working.
 #
-# Loupe.app holds its helpers (2026-11-08): LoupeHUD and Loupe Launcher, both
-# from helpers/ in this repository (merged in from bbdaniels/claudehud on
+# Loupe.app holds its helpers (2026-11-08): LoupeHUD, the Rust program in
+# loupe-hud/ since 2026-12-29 (Ben: "ready to swap out for now"), and Loupe
+# Launcher, the Swift one in helpers/ (merged in from bbdaniels/claudehud on
 # 2026-11-08, history kept), are built here and nested in
 # Contents/Helpers, and Loupe launches them and keeps them alive
 # (wezterm-gui/src/helpers.rs). This script is
@@ -24,12 +25,18 @@
 #                                  from <folder> and compile no Rust here: they
 #                                  are cross-built on the iMac (Technical
 #                                  Notes, 2026-12-25) and must be arm64 and
-#                                  report this checkout's commit
+#                                  report this checkout's commit; the folder
+#                                  must hold loupe-hud and loupe-launcher too
 #   ./loupe-build.sh --install     install the staged app: quit Loupe, replace
 #                                  /Applications/Loupe.app, install the config
 #                                  from ~/Projects/personal, reopen Loupe
-#   ./loupe-build.sh --helper hud
-#                                  rebuild the helpers, replace LoupeHUD inside
+#   LOUPE_HUD=swift ./loupe-build.sh ...
+#                                  any of these with the Swift LoupeHUD of
+#                                  helpers/ in place of the Rust one
+#   ./loupe-build.sh --helper hud [<folder> | <LoupeHUD.app>]
+#                                  build LoupeHUD, or take it from <folder>
+#                                  (the iMac's loupe-hud and loupe-launcher)
+#                                  or a finished bundle, replace it inside
 #                                  the installed Loupe.app, re-sign that, and
 #                                  end the running LoupeHUD so Loupe relaunches
 #                                  the new one; Loupe keeps running
@@ -55,8 +62,8 @@
 # ~/Library/Caches/loupe-build/install.log (install_staged). The
 # config goes in after the app because config_builder() rejects keys an
 # older build does not know. Config: bbdaniels/personal, deploy/mac/wezterm.
-# The helpers' tests (helpers/, HelpersTests, both helpers') must pass, or nothing is
-# built or installed.
+# The Swift helpers' tests (helpers/, HelpersTests) must pass, or nothing is
+# built or installed; the Rust LoupeHUD's run on the iMac (loupe-hud/README.md).
 set -euo pipefail
 cd "${0:A:h}"
 export PATH="$HOME/.cargo/bin:$PATH" CARGO_NET_GIT_FETCH_WITH_CLI=true
@@ -68,7 +75,13 @@ IDENTITY="Loupe Dev"
 HELPERS_DIR=$PWD/helpers
 HELPERS_COMMIT=$(git log -1 --format=%h -- helpers)
 HELPERS_BUILD=/tmp/loupe-helpers-build
-HUD_BUILT=$HELPERS_BUILD/Build/Products/Release/LoupeHUD.app
+HUD_KIND=${LOUPE_HUD:-rust}
+[[ $HUD_KIND == (rust|swift) ]] || { echo "LOUPE_HUD is rust or swift, not $HUD_KIND" >&2; exit 2; }
+if [[ $HUD_KIND == swift ]]; then
+  HUD_BUILT=$HELPERS_BUILD/Build/Products/Release/LoupeHUD.app
+else
+  HUD_BUILT=/tmp/loupe-hud-bundles/LoupeHUD.app
+fi
 HUD_IN=Contents/Helpers/LoupeHUD.app
 LAUNCHER_BUILT="$HELPERS_BUILD/Build/Products/Release/Loupe Launcher.app"
 LAUNCHER_IN="Contents/Helpers/Loupe Launcher.app"
@@ -76,8 +89,19 @@ LOGS=$HOME/Library/Caches/loupe-build
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 mkdir -p $LOGS
 
-# Test, then build LoupeHUD and Loupe Launcher (Release) into $HUD_BUILT
-# and $LAUNCHER_BUILT.
+# Assemble the Rust LoupeHUD into $HUD_BUILT, from the binaries in $1 if
+# given, else built here.
+build_rust_hud() {
+  local bins=${1:-}
+  if [[ -z $bins ]]; then
+    nice -n 10 cargo build --release -j 2 -p loupe-hud --bins
+    bins=target/release
+  fi
+  loupe-hud/bundle/make-bundles.sh $bins ${HUD_BUILT:h}
+}
+
+# Test the Swift helpers, then build Loupe Launcher, and the Swift LoupeHUD
+# when it is the one asked for, into $LAUNCHER_BUILT and $HUD_BUILT.
 build_helpers() {
   ( cd $HELPERS_DIR
     xcodebuild test -scheme HelpersTests -destination platform=macOS -jobs 2 \
@@ -88,12 +112,14 @@ build_helpers() {
       echo "The helpers' tests failed ($LOGS/helpers-test.log); nothing built." >&2
       exit 1
     fi
-    nice -n 10 xcodebuild -scheme LoupeHUD -configuration Release \
-      -derivedDataPath $HELPERS_BUILD -jobs 2 build > $LOGS/hud-build.log 2>&1 || true
-    if ! /usr/bin/grep -q "\*\* BUILD SUCCEEDED \*\*" $LOGS/hud-build.log; then
-      /usr/bin/grep -E " error:" $LOGS/hud-build.log | tail -20
-      echo "LoupeHUD did not build ($LOGS/hud-build.log)." >&2
-      exit 1
+    if [[ $HUD_KIND == swift ]]; then
+      nice -n 10 xcodebuild -scheme LoupeHUD -configuration Release \
+        -derivedDataPath $HELPERS_BUILD -jobs 2 build > $LOGS/hud-build.log 2>&1 || true
+      if ! /usr/bin/grep -q "\*\* BUILD SUCCEEDED \*\*" $LOGS/hud-build.log; then
+        /usr/bin/grep -E " error:" $LOGS/hud-build.log | tail -20
+        echo "LoupeHUD did not build ($LOGS/hud-build.log)." >&2
+        exit 1
+      fi
     fi
     nice -n 10 xcodebuild -scheme LoupeLauncher -configuration Release \
       -derivedDataPath $HELPERS_BUILD -jobs 2 build > $LOGS/launcher-build.log 2>&1 || true
@@ -278,8 +304,8 @@ install_staged() {
   (( applied )) || exit 1
 }
 
-# Replace helper $1 (hud or launcher) inside the
-# installed Loupe.app and have Loupe relaunch it.
+# Replace helper $1 (hud or launcher) inside the installed Loupe.app and
+# have Loupe relaunch it. $2, for hud, is a folder of binaries or a bundle.
 install_helper() {
   local name inside
   case $1 in
@@ -292,7 +318,14 @@ install_helper() {
   pgrep -aqf $APP/Contents/MacOS/wezterm-gui || { echo "Loupe is not running, so nothing would relaunch $name." >&2; exit 1; }
   local hud_want=$(designated $APP/$HUD_IN) launcher_want=
   [[ -d $APP/$LAUNCHER_IN ]] && launcher_want=$(designated $APP/$LAUNCHER_IN)
-  build_helpers
+  if [[ $1 == hud && ${2:-} == *.app ]]; then
+    [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' $2/Contents/Info.plist) == com.bbdaniels.loupe.hud ]] || { echo "$2 is not a LoupeHUD." >&2; exit 1; }
+    HUD_BUILT=$2
+  elif [[ $1 == hud && $HUD_KIND == rust ]]; then
+    build_rust_hud ${2:-}
+  else
+    build_helpers
+  fi
   if [[ $name == LoupeHUD ]]; then nest_hud $APP; else nest_launcher $APP; fi
   sign_loupe $APP
   verify $APP "$hud_want" "$launcher_want"
@@ -309,15 +342,15 @@ install_helper() {
     echo "Loupe has not relaunched $name after 20 s." >&2
     exit 1
   fi
-  echo "$name $HELPERS_COMMIT is running inside $APP (pid $new)."
+  echo "$name is running inside $APP (pid $new)."
   permissions $since $1 || exit 1
 }
 
 case ${1:-} in
   --install) install_staged; exit 0 ;;
   --helper)
-    [[ ${2:-} == (hud|launcher) ]] || { echo "usage: $0 --helper hud|launcher" >&2; exit 2; }
-    install_helper $2; exit 0 ;;
+    [[ ${2:-} == (hud|launcher) ]] || { echo "usage: $0 --helper hud [<folder>|<app>] | launcher" >&2; exit 2; }
+    install_helper $2 ${3:-}; exit 0 ;;
   --prebuilt)
     PREBUILT=${2:?usage: $0 --prebuilt <folder>}
     [[ -d $PREBUILT ]] || { echo "$PREBUILT is not a folder" >&2; exit 2; } ;;
@@ -329,6 +362,8 @@ case ${1:-} in
 esac
 
 build_helpers
+
+[[ $HUD_KIND == swift ]] || build_rust_hud ${PREBUILT:-}
 
 BINS=(wezterm wezterm-mux-server wezterm-gui strip-ansi-escapes)
 PKGS=(); for b in $BINS; do PKGS+=(-p $b); done

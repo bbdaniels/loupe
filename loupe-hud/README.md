@@ -1,6 +1,6 @@
 # loupe-hud
 
-LoupeHUD and Loupe Launcher as Rust programs. They are written to replace the Swift helpers in `helpers/LoupeHUD` and `helpers/LoupeLauncher`, whose source is the specification. They call AppKit directly through the objc2 crates, are cross-compiled on the iMac for `aarch64-apple-darwin`, and run as their own processes beside Loupe.
+LoupeHUD and Loupe Launcher as Rust programs. They are written to replace the Swift helpers in `helpers/LoupeHUD` and `helpers/LoupeLauncher`, whose source is the specification. Since 2026-12-29 `loupe-build.sh` installs this LoupeHUD in Loupe.app (`LOUPE_HUD=swift` puts the Swift one back); Loupe Launcher is still the Swift one. They call AppKit directly through the objc2 crates, are cross-compiled on the iMac for `aarch64-apple-darwin`, and run as their own processes beside Loupe.
 
 | Binary | Replaces | What it is |
 |---|---|---|
