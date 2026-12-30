@@ -198,10 +198,10 @@ fn contains(hay: &[String], needle: &[String]) -> bool {
     needle.len() <= hay.len() && hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// `CharacterSet.whitespaces`: the space separators (Zs) and tab, not the
-/// line breaks.
+/// `CharacterSet.whitespaces`: the space separators (Zs), the zero width
+/// space and tab, not the line breaks (asked of Foundation, 2026-12-30).
 fn is_swift_whitespace(c: char) -> bool {
-    matches!(c, '\t' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}')
+    matches!(c, '\t' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200B}' | '\u{202F}' | '\u{205F}' | '\u{3000}')
 }
 
 /// The launcher shows at most this many rows (the Swift default `limit`).
@@ -409,6 +409,8 @@ mod tests {
     fn a_blank_query_matches_nothing() {
         assert!(names("", &[c("Safari")], none).is_empty());
         assert!(names("   ", &[c("Safari")], none).is_empty());
+        assert!(names("\u{200B}\u{A0}\t", &[c("Safari")], none).is_empty());
+        assert_eq!(names(" saf\u{200B}", &[c("Safari")], none), ["Safari"]);
     }
 
     #[test]

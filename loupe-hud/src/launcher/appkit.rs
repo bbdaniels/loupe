@@ -284,7 +284,10 @@ fn index_gathering(queue: &SerialQueue, paths: Vec<String>) {
         main_thread::post(Box::new(move || {
             let Some(live) = live() else { return };
             let count = built.len();
-            live.index.borrow_mut().indexed_built(built, &system::running_apps());
+            // Read before the index is borrowed: nothing AppKit does then
+            // may find it held.
+            let running = system::running_apps();
+            live.index.borrow_mut().indexed_built(built, &running);
             if let Some(f) = live.on_change {
                 f()
             }
@@ -343,7 +346,10 @@ impl Shell for AppKitShell {
     }
 
     fn log(&mut self, category: &str, level: Level, line: String) {
-        log(category, level, &line);
+        // Held back, "Command-Space bound" would be untrue.
+        if self.showing == Showing::OnScreen {
+            log(category, level, &line);
+        }
     }
 
     fn watch_parent(&mut self, pid: i32) {
@@ -379,7 +385,8 @@ impl Shell for AppKitShell {
         // the query, as `AppIndex.start()`.
         self.index_watch = Some(RunningWatch::start(|| {
             let Some(live) = live() else { return };
-            live.index.borrow_mut().running_changed(&system::running_apps());
+            let running = system::running_apps();
+            live.index.borrow_mut().running_changed(&running);
             if let Some(f) = live.on_change {
                 f()
             }
@@ -392,11 +399,19 @@ impl Shell for AppKitShell {
 
     fn register_toggle(&mut self, chord: Chord) -> Result<(), OsStatus> {
         let Some(center) = live().and_then(|l| l.center) else { return Err(super::hotkeys::EVENT_NOT_HANDLED_ERR) };
+        if self.showing == Showing::HeldBack {
+            // The action, with no chord bound to it.
+            center.borrow_mut().add(Action::TogglePanel);
+            return Ok(());
+        }
         let id = center.borrow_mut().register(chord.key_code, chord.modifiers, Action::TogglePanel);
         id.map(|_| ())
     }
 
     fn start_snapper(&mut self) {
+        if self.showing == Showing::HeldBack {
+            return;
+        }
         // Swift's Snapper init observes first, then calls `appsChanged()`
         // once; RunningWatch's first call is that one.
         let mtm = self.mtm;
@@ -443,7 +458,12 @@ pub fn run() {
         eprintln!("loupe-launcher: not on the main thread");
         return;
     };
-    let mut shell = AppKitShell::new(mtm, Showing::OnScreen);
+    run_shell(mtm, Showing::OnScreen);
+}
+
+/// The program itself; held back, it shows nothing and binds no chord.
+fn run_shell(mtm: MainThreadMarker, showing: Showing) {
+    let mut shell = AppKitShell::new(mtm, showing);
     app::before_run(&mut shell);
     SHELL.with(|s| *s.borrow_mut() = Some(shell));
     NSApplication::sharedApplication(mtm).run();

@@ -11,16 +11,16 @@ use std::time::Duration;
 use objc2::rc::Retained;
 use objc2::{msg_send, sel, MainThreadMarker};
 use objc2_app_kit::{
-    NSAppearanceCustomization, NSApplication, NSColor, NSColorSpace, NSScreen, NSTableCellView, NSTableViewStyle, NSTextField, NSTextInputClient,
+    NSAppearanceCustomization, NSApplication, NSApplicationWillTerminateNotification, NSColor, NSColorSpace, NSEventModifierFlags, NSScreen, NSTableCellView, NSTableViewStyle, NSTextField, NSTextInputClient,
 };
-use objc2_foundation::{NSArray, NSObject, NSRange, NSString};
+use objc2_foundation::{NSArray, NSNotification, NSNotificationCenter, NSObject, NSRange, NSString};
 
-use super::look::{appearance, Held, ReadOnly};
+use super::look::{appearance, guard, Held, ReadOnly};
 use super::panel::{self, ready_icon, AppKitPanel, Showing};
-use super::{environment, frame_rect, home, index_queue, ns_rect, toggle_panel};
+use super::{environment, frame_rect, home, index_queue, live, ns_rect, run_shell, toggle_panel};
 use crate::launcher::app::{self, BUNDLE_ID};
 use crate::launcher::app_index::{self, candidates, indexed_line, AppIndex, DisplayNames, InfoPlistFiles, RunningApp};
-use crate::launcher::hotkeys::NO_ERR;
+use crate::launcher::hotkeys::{NO_ERR, SIGNATURE};
 use crate::launcher::matcher::{self, Candidate, Defaults, Frecency};
 use crate::launcher::panel::{self as plain, AppOpener, PanelWindow};
 use crate::launcher::snap_layout::{self, Rect};
@@ -30,6 +30,7 @@ use crate::platform::accessibility::{self, SystemPermissions};
 use crate::platform::carbon;
 use crate::platform::checks::{pump_until, Report};
 use crate::platform::launcher::{self as system, FinderNames, RunningWatch, SpotlightApps, SystemSnap};
+use crate::platform::timers::RunLoopTimer;
 use crate::procs::{parent_watch, permission_report};
 
 /// What the panel opened, in order.
@@ -191,6 +192,40 @@ fn behavior(r: &mut Report, mtm: MainThreadMarker) {
         sent && opened.0.borrow().last().is_some_and(|p| p.ends_with("/Mail.app")) && !shown(),
         format!("opened {:?}", opened.0.borrow().last()),
     );
+    // The same through the panel's own events: keys, then the mouse.
+    let plain_key = NSEventModifierFlags::empty();
+    let arrow = NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
+    held.show();
+    held.press("m", 46, plain_key);
+    held.press("a", 0, plain_key);
+    let typed = query();
+    held.press("\u{F701}", 125, arrow);
+    held.press("\u{F701}", 125, arrow);
+    held.press("\u{F700}", 126, arrow);
+    let after_arrows = row();
+    held.press("n", 45, NSEventModifierFlags::Control);
+    let after_control_n = row();
+    held.press("\r", 36, plain_key);
+    r.check(
+        "keys",
+        typed == "ma" && after_arrows == 1 && after_control_n == 2 && !shown() && opened.0.borrow().len() == 3,
+        format!("m, a gives {typed:?}; down, down, up: row {after_arrows}; Control-N: row {after_control_n}; Return opened {:?}", opened.0.borrow().last()),
+    );
+    held.show();
+    held.press("m", 46, plain_key);
+    held.press("\u{1B}", 53, plain_key);
+    r.check("escape key", !shown(), format!("hidden {}", !shown()));
+    held.show();
+    held.type_text("ma");
+    let third = names()[2].clone();
+    held.panel.contentView().inspect(|v| v.layoutSubtreeIfNeeded());
+    let before = opened.0.borrow().len();
+    held.click(2);
+    r.check(
+        "mouse",
+        !shown() && opened.0.borrow()[before..] == [format!("/Applications/{third}.app")],
+        format!("pressed on {third}, opened {:?}", &opened.0.borrow()[before..]),
+    );
     let count = opened.0.borrow().len();
     held.show();
     held.type_text("zzz");
@@ -244,6 +279,7 @@ pub fn selftest() -> i32 {
         eprintln!("loupe-launcher: not on the main thread");
         return 1;
     };
+    guard();
     let mut r = Report::default();
     behavior(&mut r, mtm);
 
@@ -400,5 +436,66 @@ pub fn selftest() -> i32 {
     let uses = Frecency::from_defaults(&ReadOnly::new());
     r.info("frecency", format!("{} apps with uses in {}", uses.uses().len(), Frecency::DEFAULTS_KEY));
 
-    r.failures
+    launched(r, mtm)
+}
+
+/// The program itself, started as Loupe starts it, but held back: AppKit
+/// calls the delegate, Spotlight fills the index, a press of the chord's hot
+/// key shows and hides the panel, and it quits when Loupe does. Loupe here is
+/// a `sleep` of this run's own. Ends the process.
+fn launched(r: Report, mtm: MainThreadMarker) -> i32 {
+    let loupe = match std::process::Command::new("/bin/sleep").arg("60").spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            println!("FAIL  launch: no /bin/sleep: {e}");
+            return r.failures + 1;
+        }
+    };
+    std::env::set_var("LOUPE_PID", loupe.id().to_string());
+    let (report, stage) = (Rc::new(RefCell::new(r)), Rc::new(Cell::new(false)));
+    let (last, killed) = (report.clone(), stage.clone());
+    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+        last.borrow_mut().check("quits with Loupe", killed.get(), "terminated when the process in LOUPE_PID exited");
+        std::process::exit(last.borrow().failures);
+    });
+    let _observer = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationWillTerminateNotification),
+            None,
+            None,
+            &block,
+        )
+    };
+    let started = std::time::Instant::now();
+    let loupe = RefCell::new(loupe);
+    // A timer, not the main queue: the index comes through that queue, which
+    // waits while one of its own jobs runs.
+    let _timer = RunLoopTimer::repeating(mtm, 0.02, None, move || {
+        let Some(live) = live().filter(|_| !stage.get()) else { return };
+        let filled = live.index.borrow().indexed() > 0;
+        if !filled && started.elapsed() < Duration::from_secs(20) {
+            return;
+        }
+        stage.set(true);
+        report.borrow_mut().check(
+            "launch",
+            filled,
+            format!("{} applications {} ms after the start", live.index.borrow().candidates().len(), started.elapsed().as_millis()),
+        );
+        let shown = || live.controller.as_ref().is_some_and(|c| c.borrow().is_shown());
+        // The panel's action is the center's first.
+        let first = carbon::press(1, SIGNATURE);
+        let on = shown();
+        let second = carbon::press(1, SIGNATURE);
+        report.borrow_mut().check(
+            "hot key",
+            first == NO_ERR && second == NO_ERR && on && !shown(),
+            format!("pressed once, shown {on}; again, hidden {}; handled {first}, {second}", !shown()),
+        );
+        let _ = loupe.borrow_mut().kill();
+        let _ = loupe.borrow_mut().wait();
+    });
+    run_shell(mtm, Showing::HeldBack);
+    println!("FAIL  launch: the run loop ended by itself");
+    1
 }

@@ -203,14 +203,10 @@ pub fn center<A: Clone + 'static>(run: impl Fn(A) + 'static) -> Rc<RefCell<HotKe
     center
 }
 
-#[cfg(test)]
-mod tests {
-    //! HotKeyCenterTests.swift through Carbon itself (macOS only): a hot
-    //! key event made by hand and sent to the application target reaches
-    //! the action, as the window server's would.
-    use super::*;
-    use crate::launcher::hotkeys::SIGNATURE;
-
+/// A hot key press made by hand and sent to the application target of this
+/// process, as the window server's would come: for the tests and the
+/// selftest. The handler's answer.
+pub fn press(id: u32, signature: u32) -> OsStatus {
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
         fn CreateEvent(alloc: *const c_void, class: u32, kind: u32, when: f64, flags: u32, out: *mut EventRef) -> OsStatus;
@@ -218,27 +214,33 @@ mod tests {
         fn SendEventToEventTarget(event: EventRef, target: EventTargetRef) -> OsStatus;
         fn ReleaseEvent(event: EventRef);
     }
-
-    fn press(id: u32, signature: u32) -> OsStatus {
-        unsafe {
-            let mut event: EventRef = std::ptr::null_mut();
-            assert_eq!(CreateEvent(std::ptr::null(), K_EVENT_CLASS_KEYBOARD, K_EVENT_HOT_KEY_PRESSED, 0.0, 0, &mut event), NO_ERR);
-            let hk = EventHotKeyID { signature, id };
-            assert_eq!(
-                SetEventParameter(
-                    event,
-                    K_EVENT_PARAM_DIRECT_OBJECT,
-                    TYPE_EVENT_HOT_KEY_ID,
-                    std::mem::size_of::<EventHotKeyID>(),
-                    &hk as *const EventHotKeyID as *const c_void
-                ),
-                NO_ERR
-            );
-            let status = SendEventToEventTarget(event, GetApplicationEventTarget());
-            ReleaseEvent(event);
-            status
+    unsafe {
+        let mut event: EventRef = std::ptr::null_mut();
+        let made = CreateEvent(std::ptr::null(), K_EVENT_CLASS_KEYBOARD, K_EVENT_HOT_KEY_PRESSED, 0.0, 0, &mut event);
+        if made != NO_ERR || event.is_null() {
+            return EVENT_NOT_HANDLED_ERR;
         }
+        let hk = EventHotKeyID { signature, id };
+        SetEventParameter(
+            event,
+            K_EVENT_PARAM_DIRECT_OBJECT,
+            TYPE_EVENT_HOT_KEY_ID,
+            std::mem::size_of::<EventHotKeyID>(),
+            &hk as *const EventHotKeyID as *const c_void,
+        );
+        let status = SendEventToEventTarget(event, GetApplicationEventTarget());
+        ReleaseEvent(event);
+        status
     }
+}
+
+#[cfg(test)]
+mod tests {
+    //! HotKeyCenterTests.swift through Carbon itself (macOS only): a hot
+    //! key event made by hand and sent to the application target reaches
+    //! the action, as the window server's would.
+    use super::*;
+    use crate::launcher::hotkeys::SIGNATURE;
 
     fn recording() -> (Rc<RefCell<Vec<&'static str>>>, Rc<RefCell<HotKeyCenter<&'static str, CarbonEvents>>>) {
         let fired = Rc::new(RefCell::new(Vec::new()));

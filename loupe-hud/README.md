@@ -64,7 +64,7 @@ With no flag it is the real launcher: it binds Command-Space, and the snapping c
 |---|---|
 | `--render FOLDER` | Draws the panel into PNG files in FOLDER and exits |
 | `--timings` | Times the index, the match, the rows, a keystroke and `show()`, prints a line for each, and exits |
-| `--selftest` | Uses the panel as a person does (types, composes an accent, moves, opens, clicks, leaves), reads each system source once, says what came of it, and exits. The exit code is the number of failures |
+| `--selftest` | Uses the panel as a person does (types, composes an accent, moves, opens, clicks, leaves), reads each system source once, then starts the whole program as Loupe does, sends itself the hot key and quits when a stand-in for Loupe exits. It says what came of each step. The exit code is the number of failures |
 
 None of the three shows a window, binds a hotkey, moves a window, opens an app or writes the record of uses.
 

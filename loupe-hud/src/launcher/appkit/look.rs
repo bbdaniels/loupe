@@ -157,6 +157,47 @@ impl Held {
         }
     }
 
+    /// A key going down, handed to the panel itself, in this process only, as
+    /// NSApplication hands on the keyboard's.
+    pub(super) fn press(&self, characters: &str, key_code: u16, flags: NSEventModifierFlags) {
+        let s = NSString::from_str(characters);
+        let e = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::new(0.0, 0.0),
+            flags,
+            uptime(),
+            self.panel.windowNumber(),
+            None,
+            &s,
+            &s,
+            false,
+            key_code,
+        );
+        if let Some(e) = e {
+            self.panel.sendEvent(&e);
+        }
+    }
+
+    /// The mouse button down and up on `row`, in this process only. The down
+    /// goes to the view under the pointer, since a window that is not on
+    /// screen passes no press on; the up waits in the program's own queue,
+    /// where the table looks for it.
+    pub(super) fn click(&self, row: usize) {
+        let r = self.table.rectOfRow(row as isize);
+        let middle = NSPoint::new(r.origin.x + r.size.width / 2.0, r.origin.y + r.size.height / 2.0);
+        let p = self.table.convertPoint_toView(middle, None);
+        let event = |kind| {
+            NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                kind, p, NSEventModifierFlags::empty(), uptime(), self.panel.windowNumber(), None, 0, 1, 1.0,
+            )
+        };
+        if let (Some(down), Some(up)) = (event(NSEventType::LeftMouseDown), event(NSEventType::LeftMouseUp)) {
+            let Some(under) = self.content().hitTest(p) else { return };
+            NSApplication::sharedApplication(self.mtm).postEvent_atStart(&up, true);
+            under.mouseDown(&down);
+        }
+    }
+
     fn content(&self) -> Retained<NSView> {
         self.panel.contentView().expect("the panel has a content view")
     }
@@ -188,7 +229,7 @@ impl Held {
 }
 
 /// Ends a run that is stuck.
-fn guard() {
+pub(super) fn guard() {
     std::thread::spawn(|| {
         std::thread::sleep(RUN_LIMIT);
         eprintln!("loupe-launcher: not finished in {} seconds", RUN_LIMIT.as_secs());
